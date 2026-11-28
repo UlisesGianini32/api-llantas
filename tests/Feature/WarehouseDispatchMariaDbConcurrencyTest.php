@@ -27,18 +27,20 @@ use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
 use PDO;
 use Symfony\Component\Process\Process;
-use Tests\Support\StagingDatabaseGuard;
+use Tests\Support\WarehouseDispatchMariaDbGuard;
 use Tests\TestCase;
 
 /**
- * Real MariaDB 10.5.29 / InnoDB (REPEATABLE READ) concurrency suite for M01–M12 (H04).
+ * Real MariaDB 10.5.29 / InnoDB (REPEATABLE READ) concurrency suite for Group A + M01–M12 (H04).
  *
  * Strictly opt-in via WAREHOUSE_DISPATCH_MARIADB_TEST_HOST (never touches production;
- * guarded by StagingDatabaseGuard). Distinguishes acceptance tests (M01–M06, M11–M12)
- * from diagnostic legacy-writer tests (M07–M10).
+ * guarded by self-contained WarehouseDispatchMariaDbGuard). Distinguishes Group A
+ * (apply_ledger=false), Group B acceptance tests (M01–M06, M11–M12), and diagnostic
+ * legacy-writer tests (M07–M10).
  */
 class WarehouseDispatchMariaDbConcurrencyTest extends TestCase
 {
@@ -52,17 +54,18 @@ class WarehouseDispatchMariaDbConcurrencyTest extends TestCase
         $host = trim((string) (getenv('WAREHOUSE_DISPATCH_MARIADB_TEST_HOST') ?: ''));
         if ($host === '') {
             $this->markTestSkipped(
-                'MariaDB 10.5.29 concurrency suite (M01–M12) requires WAREHOUSE_DISPATCH_MARIADB_TEST_HOST on an isolated local MariaDB instance.'
+                'MariaDB 10.5.29 concurrency suite (Group A + M01–M12) requires WAREHOUSE_DISPATCH_MARIADB_TEST_HOST on an isolated local MariaDB instance.'
             );
         }
 
-        $port = (string) (getenv('WAREHOUSE_DISPATCH_MARIADB_TEST_PORT') ?: StagingDatabaseGuard::AUTHORIZED_PORT);
-        $database = (string) (getenv('WAREHOUSE_DISPATCH_MARIADB_TEST_DATABASE') ?: StagingDatabaseGuard::AUTHORIZED_DATABASE);
-        $username = (string) (getenv('WAREHOUSE_DISPATCH_MARIADB_TEST_USERNAME') ?: 'root');
+        $port = (string) (getenv('WAREHOUSE_DISPATCH_MARIADB_TEST_PORT') ?: WarehouseDispatchMariaDbGuard::AUTHORIZED_PORT);
+        $database = (string) (getenv('WAREHOUSE_DISPATCH_MARIADB_TEST_DATABASE') ?: WarehouseDispatchMariaDbGuard::AUTHORIZED_DATABASE);
+        $username = (string) (getenv('WAREHOUSE_DISPATCH_MARIADB_TEST_USERNAME') ?: 'wd_test_user');
         $password = (string) (getenv('WAREHOUSE_DISPATCH_MARIADB_TEST_PASSWORD') ?: '');
 
-        StagingDatabaseGuard::assertAuthorized('mariadb', $host, $port, $database, 'testing');
+        WarehouseDispatchMariaDbGuard::assertAuthorized('mariadb', $host, $port, $database, $password, 'testing');
         Http::preventStrayRequests();
+        Queue::fake();
 
         $this->connectionConfig = [
             'driver' => 'mariadb',
@@ -92,13 +95,63 @@ class WarehouseDispatchMariaDbConcurrencyTest extends TestCase
 
     /**
      * GROUP A (Operation WITHOUT deduction — apply_ledger=false):
-     * Validates InnoDB migrations, documentary idempotency, concurrent folios, edit vs confirm,
-     * confirm vs cancel, and strictly ZERO rows written to inventory_movements.
+     * Validates InnoDB migrations (tables, engines, PKs, uniques, FKs, delete rules),
+     * real parallel DB connections, documentary idempotency per user, concurrent folios,
+     * edit vs confirm, confirm vs cancel, 0 queue jobs, 0 HTTP calls, and strictly ZERO
+     * rows written to inventory_movements.
      */
     public function test_group_a_record_only_migrations_idempotency_folios_edit_cancel_and_zero_movements(): void
     {
         config()->set('inventory.warehouse_dispatches.apply_ledger', false);
+
+        // 1. Verify InnoDB engine, PKs, uniques, FKs & delete rules via INFORMATION_SCHEMA
+        $dbName = (string) $this->connectionConfig['database'];
+        $expectedTables = [
+            'inventory_dispatch_destinations',
+            'inventory_provisional_items',
+            'inventory_dispatches',
+            'inventory_dispatch_items',
+            'inventory_dispatch_events',
+        ];
+        $tableEngines = DB::select(
+            'SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN (?, ?, ?, ?, ?)',
+            [$dbName, ...$expectedTables],
+        );
+        $this->assertCount(5, $tableEngines);
+        foreach ($tableEngines as $row) {
+            $this->assertSame('InnoDB', $row->ENGINE, "Table {$row->TABLE_NAME} must use InnoDB.");
+        }
+
+        $uniques = collect(DB::select(
+            "SELECT TABLE_NAME, INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND NON_UNIQUE = 0 AND INDEX_NAME != 'PRIMARY'",
+            [$dbName],
+        ))->pluck('INDEX_NAME')->unique()->all();
+        foreach ([
+            'inv_disp_dest_code_uq',
+            'inv_prov_items_code_uq',
+            'inv_disp_number_uq',
+            'inv_disp_create_idem_uq',
+            'inv_disp_confirm_idem_uq',
+            'inv_disp_item_ext_key_uq',
+        ] as $uq) {
+            $this->assertContains($uq, $uniques, "Missing unique index {$uq}.");
+        }
+
+        $fkRules = collect(DB::select(
+            'SELECT TABLE_NAME, CONSTRAINT_NAME, DELETE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME IN (?, ?, ?, ?, ?)',
+            [$dbName, ...$expectedTables],
+        ));
+        $this->assertGreaterThanOrEqual(15, $fkRules->count());
+        $this->assertTrue($fkRules->every(fn ($fk): bool => in_array($fk->DELETE_RULE, ['RESTRICT', 'SET NULL'], true)));
+
         [$admin, $dest, $loc, $prod] = $this->seedBaseScenario(10);
+        $otherUser = new User;
+        $otherUser->forceFill([
+            'name' => 'Otro Usuario GA1',
+            'email' => 'mariadb-ga1-other-'.uniqid().'@example.test',
+            'password' => Hash::make('secret-password'),
+            'role' => User::ROLE_OPERATIONS,
+        ])->save();
         $initialMovementCount = InventoryMovement::count();
 
         $createPayload = [
@@ -118,41 +171,68 @@ class WarehouseDispatchMariaDbConcurrencyTest extends TestCase
             ['action' => 'create_draft', 'apply_ledger' => false, 'user_id' => $admin->id, 'data' => $createPayload],
         ]);
         $folios = array_values(array_filter(array_column($created, 'dispatch_number')));
+        $createConnIds = array_values(array_unique(array_filter(array_column($created, 'connection_id'))));
         $this->assertCount(3, array_unique($folios));
+        $this->assertCount(3, $createConnIds, 'Parallel workers must use 3 independent MariaDB CONNECTION_IDs.');
 
         $draftA = InventoryDispatch::findOrFail((int) $created[0]['id']);
         $draftB = InventoryDispatch::findOrFail((int) $created[1]['id']);
 
-        $this->runWorkersConcurrently([
+        $raceResults = $this->runWorkersConcurrently([
             ['action' => 'confirm_dispatch', 'apply_ledger' => false, 'user_id' => $admin->id, 'dispatch_id' => $draftA->id, 'confirm_key' => 'ga-k1', 'expected_draft_version' => 1],
             ['action' => 'confirm_dispatch', 'apply_ledger' => false, 'user_id' => $admin->id, 'dispatch_id' => $draftA->id, 'confirm_key' => 'ga-k1', 'expected_draft_version' => 1],
+            ['action' => 'confirm_dispatch', 'apply_ledger' => false, 'user_id' => $otherUser->id, 'dispatch_id' => $draftA->id, 'confirm_key' => 'ga-k1', 'expected_draft_version' => 1],
             ['action' => 'edit_draft', 'apply_ledger' => false, 'user_id' => $admin->id, 'dispatch_id' => $draftA->id, 'data' => [...$createPayload, 'expected_draft_version' => 1]],
             ['action' => 'confirm_dispatch', 'apply_ledger' => false, 'user_id' => $admin->id, 'dispatch_id' => $draftB->id, 'confirm_key' => 'ga-k2', 'expected_draft_version' => 1],
             ['action' => 'cancel_draft', 'apply_ledger' => false, 'user_id' => $admin->id, 'dispatch_id' => $draftB->id],
         ]);
+        $raceConnIds = array_values(array_unique(array_filter(array_column($raceResults, 'connection_id'))));
+        $this->assertCount(6, $raceConnIds, 'All 6 concurrent race workers must use distinct MariaDB connections.');
 
         $this->assertSame($initialMovementCount, InventoryMovement::count());
         $this->assertSame(0, InventoryMovement::where('type', InventoryMovement::DISPATCH_OUT)->count());
+        Queue::assertNothingPushed();
+        Http::assertNothingSent();
     }
 
     /**
      * GROUP A (Operation WITHOUT deduction — apply_ledger=false):
-     * Validates concurrent provisional merge and link with zero cycles and zero ledger movements.
+     * Validates concurrent provisional merge and link with independent connections,
+     * zero cycles, preserved original provisional_item_id, exact historical quantities,
+     * and zero ledger movements.
      */
     public function test_group_a_record_only_concurrent_provisional_link_and_merge_with_zero_movements(): void
     {
         config()->set('inventory.warehouse_dispatches.apply_ledger', false);
-        [$admin, , , $prod] = $this->seedBaseScenario(10);
+        [$admin, $dest, $loc, $prod] = $this->seedBaseScenario(10);
         $initialMovementCount = InventoryMovement::count();
         $linkSvc = app(ProvisionalItemLinkService::class);
+        $dispatchSvc = app(WarehouseDispatchService::class);
         $provA = $linkSvc->createProvisional(['name' => 'Group A Prov 1', 'brand' => 'Wella', 'tone' => '8/1'], $admin);
         $provB = $linkSvc->createProvisional(['name' => 'Group A Prov 2', 'brand' => 'Wella', 'tone' => '8-1'], $admin);
 
-        $this->runWorkersConcurrently([
+        // Seed confirmed historical deliveries before concurrent merge/link
+        $d1 = $dispatchSvc->createDraft([
+            'destination_id' => $dest->id,
+            'operation_type' => InventoryDispatch::OP_INTERNAL_CONSUMPTION,
+            'items' => [['kind' => 'provisional', 'provisional_item_id' => $provA->id, 'inventory_location_id' => $loc->id, 'captured_quantity' => 4]],
+        ], $admin);
+        $dispatchSvc->confirm($d1, $admin, 'ga2-d1', $d1->draft_version);
+
+        $d2 = $dispatchSvc->createDraft([
+            'destination_id' => $dest->id,
+            'operation_type' => InventoryDispatch::OP_INTERNAL_CONSUMPTION,
+            'items' => [['kind' => 'provisional', 'provisional_item_id' => $provB->id, 'inventory_location_id' => $loc->id, 'captured_quantity' => 6]],
+        ], $admin);
+        $dispatchSvc->confirm($d2, $admin, 'ga2-d2', $d2->draft_version);
+
+        $results = $this->runWorkersConcurrently([
             ['action' => 'merge_provisional', 'apply_ledger' => false, 'user_id' => $admin->id, 'source_id' => $provA->id, 'target_id' => $provB->id],
             ['action' => 'merge_provisional', 'apply_ledger' => false, 'user_id' => $admin->id, 'source_id' => $provB->id, 'target_id' => $provA->id],
             ['action' => 'link_provisional', 'apply_ledger' => false, 'user_id' => $admin->id, 'provisional_id' => $provB->id, 'product_id' => $prod->id],
         ]);
+        $connIds = array_values(array_unique(array_filter(array_column($results, 'connection_id'))));
+        $this->assertCount(3, $connIds, 'All 3 provisional race workers must use distinct MariaDB connections.');
 
         $provA->refresh();
         $provB->refresh();
@@ -160,7 +240,13 @@ class WarehouseDispatchMariaDbConcurrencyTest extends TestCase
             $provA->status === InventoryProvisionalItem::STATUS_MERGED
             && $provB->status === InventoryProvisionalItem::STATUS_MERGED
         );
+        // Original provisional_item_id and exact historical quantities preserved (4 + 6 = 10)
+        $this->assertSame(1, InventoryDispatchItem::where('provisional_item_id', $provA->id)->count());
+        $this->assertSame(1, InventoryDispatchItem::where('provisional_item_id', $provB->id)->count());
+        $this->assertSame(10, (int) InventoryDispatchItem::whereIn('provisional_item_id', [$provA->id, $provB->id])->sum('normalized_physical_quantity'));
         $this->assertSame($initialMovementCount, InventoryMovement::count());
+        Queue::assertNothingPushed();
+        Http::assertNothingSent();
     }
 
     /** M01: Simultaneous confirmation of the same dispatch across 3 parallel InnoDB sessions. */
@@ -639,8 +725,13 @@ class WarehouseDispatchMariaDbConcurrencyTest extends TestCase
             '2026_09_30_000001_create_pos_sales_tables.php',
             '2026_09_30_000002_create_pos_shifts_tables.php',
             '2026_09_30_000003_create_restock_configurations_table.php',
+            '2026_09_30_000004_create_purchase_orders_tables.php',
+            '2026_09_30_100000_create_meli_full_shipments_tables.php',
+            '2026_09_30_100001_enhance_meli_full_shipments_weight_and_bultos.php',
+            '2026_09_30_100002_add_labeling_to_meli_full_shipments.php',
             '2026_10_05_160000_add_secondary_location_and_amazon_locations.php',
             '2026_10_07_183419_add_barcode_secondary_to_inventory_products_table.php',
+            '2026_10_07_193000_create_suppliers_and_supplier_brands_tables.php',
             '2026_10_13_200000_create_inventory_shelf_audits_tables.php',
             '2026_10_13_210000_add_shelf_code_to_inventory_shelf_audits_tables.php',
             '2026_10_15_180000_add_brand_and_audit_type_to_inventory_shelf_audits.php',

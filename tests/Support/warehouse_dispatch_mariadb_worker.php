@@ -29,7 +29,7 @@ use App\Services\MeliFullShipmentService;
 use App\Services\Pos\PosSaleService;
 use App\Services\Purchasing\PurchaseOrderService;
 use Illuminate\Support\Facades\DB;
-use Tests\Support\StagingDatabaseGuard;
+use Tests\Support\WarehouseDispatchMariaDbGuard;
 
 $raw = $argv[1] ?? '';
 $payload = json_decode((string) base64_decode($raw, true), true);
@@ -39,11 +39,12 @@ if (! is_array($payload)) {
 }
 
 $conn = $payload['connection'];
-StagingDatabaseGuard::assertAuthorized(
+WarehouseDispatchMariaDbGuard::assertAuthorized(
     (string) $conn['driver'],
     (string) $conn['host'],
     (string) $conn['port'],
     (string) $conn['database'],
+    (string) ($conn['password'] ?? ''),
     'testing',
 );
 
@@ -54,6 +55,10 @@ config()->set('inventory.warehouse_dispatches.read_only', false);
 config()->set('inventory.warehouse_dispatches.apply_ledger', (bool) ($payload['apply_ledger'] ?? true));
 DB::purge('wd_mariadb');
 
+$metaRow = DB::selectOne('SELECT CONNECTION_ID() AS conn_id, @@tx_isolation AS iso, @@version AS ver');
+$connId = (int) ($metaRow->conn_id ?? 0);
+$workerPid = (int) getmypid();
+
 // Wait until synchronized start timestamp if provided
 if (! empty($payload['start_at_ms'])) {
     $targetMs = (int) $payload['start_at_ms'];
@@ -61,6 +66,7 @@ if (! empty($payload['start_at_ms'])) {
         usleep(5000);
     }
 }
+$startedMs = (int) floor(microtime(true) * 1000);
 
 $action = (string) ($payload['action'] ?? '');
 $actor = User::findOrFail((int) $payload['user_id']);
@@ -145,11 +151,20 @@ try {
         default => ['ok' => false, 'error' => "Unknown action: {$action}"],
     };
 
+    $result['connection_id'] = $connId;
+    $result['pid'] = $workerPid;
+    $result['started_ms'] = $startedMs;
+    $result['finished_ms'] = (int) floor(microtime(true) * 1000);
+
     echo json_encode($result, JSON_UNESCAPED_UNICODE);
     exit(0);
 } catch (Throwable $e) {
     echo json_encode([
         'ok' => false,
+        'connection_id' => $connId,
+        'pid' => $workerPid,
+        'started_ms' => $startedMs,
+        'finished_ms' => (int) floor(microtime(true) * 1000),
         'exception' => $e::class,
         'message' => $e->getMessage(),
     ], JSON_UNESCAPED_UNICODE);
