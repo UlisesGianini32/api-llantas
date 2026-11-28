@@ -804,7 +804,11 @@ class WarehouseDispatchController extends Controller
 
         if (! empty($filters['brand'])) {
             $brand = $filters['brand'];
-            $query->whereHas('items', fn ($q) => $q->where('captured_brand', 'like', "%{$brand}%"));
+            $query->whereHas('items', function ($q) use ($brand): void {
+                $q->where('captured_brand', 'like', "%{$brand}%")
+                    ->orWhereHas('product', fn ($pq) => $pq->where('brand', 'like', "%{$brand}%"))
+                    ->orWhereHas('provisionalItem', fn ($piq) => $piq->where('brand', 'like', "%{$brand}%"));
+            });
         }
 
         if (! empty($filters['product_search'])) {
@@ -813,7 +817,17 @@ class WarehouseDispatchController extends Controller
                 $q->where('captured_name', 'like', "%{$ps}%")
                     ->orWhere('captured_sku', 'like', "%{$ps}%")
                     ->orWhere('captured_barcode', 'like', "%{$ps}%")
-                    ->orWhere('captured_tone', 'like', "%{$ps}%");
+                    ->orWhere('captured_tone', 'like', "%{$ps}%")
+                    ->orWhere('captured_presentation', 'like', "%{$ps}%")
+                    ->orWhereHas('product', function ($pq) use ($ps): void {
+                        $pq->where('sku', 'like', "%{$ps}%")
+                            ->orWhere('name', 'like', "%{$ps}%")
+                            ->orWhere('barcode', 'like', "%{$ps}%");
+                    })
+                    ->orWhereHas('provisionalItem', function ($piq) use ($ps): void {
+                        $piq->where('provisional_code', 'like', "%{$ps}%")
+                            ->orWhereHas('canonical', fn ($cq) => $cq->where('provisional_code', 'like', "%{$ps}%"));
+                    });
             });
         }
 

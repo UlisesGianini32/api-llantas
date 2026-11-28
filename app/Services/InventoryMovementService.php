@@ -231,9 +231,12 @@ class InventoryMovementService
             }
 
             if ($quantity < 0) {
+                // Use locking current-reads (FOR UPDATE) so InnoDB REPEATABLE READ never
+                // evaluates stock against a stale MVCC snapshot established earlier in the TX.
                 $physical = (int) InventoryMovement::query()
                     ->where('inventory_product_id', $product->getKey())
                     ->where('inventory_location_id', $location->getKey())
+                    ->lockForUpdate()
                     ->sum('quantity');
                 $reserved = (int) InventoryReservation::query()
                     ->active()
@@ -242,6 +245,7 @@ class InventoryMovementService
                         $query->where('inventory_location_id', $location->getKey())
                             ->orWhereNull('inventory_location_id');
                     })
+                    ->lockForUpdate()
                     ->sum('quantity');
                 $available = $physical - $reserved;
                 $requested = abs((int) $quantity);

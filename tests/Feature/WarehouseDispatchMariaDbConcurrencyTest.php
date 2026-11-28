@@ -16,7 +16,7 @@ use App\Models\MeliFullShipmentItem;
 use App\Models\PurchaseOrder;
 use App\Models\PurchaseOrderItem;
 use App\Models\PurchaseOrderReceipt;
-use App\Models\Supplier;
+use App\Models\PurchaseOrderReceiptItem;
 use App\Models\User;
 use App\Services\Inventory\Dispatches\ProvisionalItemLinkService;
 use App\Services\Inventory\Dispatches\WarehouseDispatchService;
@@ -433,19 +433,24 @@ class WarehouseDispatchMariaDbConcurrencyTest extends TestCase
         [$admin, $dest, $loc, $prod] = $this->seedBaseScenario(6);
         $audit = new InventoryShelfAudit;
         $audit->forceFill([
+            'audit_number' => 'AUD-M08-001',
+            'audit_type' => 'shelf',
             'inventory_location_id' => $loc->id,
             'shelf_code' => 'D3',
-            'status' => 'draft',
-            'audited_by' => $admin->id,
-            'audited_at' => now('UTC')->subMinutes(5),
+            'user_id' => $admin->id,
+            'status' => 'COMPLETED',
+            'total_expected_products' => 1,
+            'total_counted_products' => 1,
+            'total_system_units' => 6,
+            'total_counted_units' => 3,
+            'total_difference_units' => -3,
         ])->save();
 
         $auditItem = new InventoryShelfAuditItem;
         $auditItem->forceFill([
             'inventory_shelf_audit_id' => $audit->id,
             'inventory_product_id' => $prod->id,
-            'inventory_location_id' => $loc->id,
-            'expected_quantity' => 6,
+            'system_quantity' => 6,
             'counted_quantity' => 3,
             'difference' => -3,
         ])->save();
@@ -462,6 +467,7 @@ class WarehouseDispatchMariaDbConcurrencyTest extends TestCase
         ]);
 
         $this->assertCount(2, $results);
+        $this->assertCount(2, array_unique(array_filter(array_column($results, 'connection_id'))));
         $this->assertSame(InventoryDispatch::STATUS_CONFIRMED, $draft->fresh()->status);
     }
 
@@ -471,29 +477,48 @@ class WarehouseDispatchMariaDbConcurrencyTest extends TestCase
     public function test_m09_diagnostic_confirm_vs_purchase_order_void_receipt_legacy_writer(): void
     {
         [$admin, $dest, $loc, $prod] = $this->seedBaseScenario(6);
-        $supplier = Supplier::create(['name' => 'Proveedor M09', 'code' => 'SUP-M09', 'is_active' => true]);
-        $po = PurchaseOrder::create([
+        $po = new PurchaseOrder;
+        $po->forceFill([
             'order_number' => 'OC-M09-001',
-            'supplier_id' => $supplier->id,
-            'status' => 'received',
-            'created_by' => $admin->id,
-        ]);
-        $poItem = PurchaseOrderItem::create([
+            'supplier_name' => 'Proveedor M09',
+            'status' => 'RECEIVED',
+            'inventory_location_id' => $loc->id,
+            'user_id' => $admin->id,
+            'total_items_count' => 1,
+            'total_units_ordered' => 6,
+            'total_units_received' => 4,
+        ])->save();
+
+        $poItem = new PurchaseOrderItem;
+        $poItem->forceFill([
             'purchase_order_id' => $po->id,
             'inventory_product_id' => $prod->id,
+            'sku' => $prod->sku,
+            'product_name' => $prod->name,
             'quantity_ordered' => 6,
-            'quantity_received' => 6,
+            'quantity_received' => 4,
             'unit_cost' => 50,
-        ]);
-        $receipt = PurchaseOrderReceipt::create([
+            'subtotal' => 300,
+            'status' => 'PARTIAL',
+        ])->save();
+
+        $receipt = new PurchaseOrderReceipt;
+        $receipt->forceFill([
             'purchase_order_id' => $po->id,
+            'user_id' => $admin->id,
+            'inventory_location_id' => $loc->id,
+            'receipt_number' => 'REC-M09-001',
+            'received_at' => now('UTC')->subHours(2),
+            'total_units_received' => 4,
+        ])->save();
+
+        $receiptItem = new PurchaseOrderReceiptItem;
+        $receiptItem->forceFill([
+            'purchase_order_receipt_id' => $receipt->id,
             'purchase_order_item_id' => $poItem->id,
             'inventory_product_id' => $prod->id,
-            'inventory_location_id' => $loc->id,
-            'quantity' => 4,
-            'received_by' => $admin->id,
-            'received_at' => now('UTC')->subHours(2),
-        ]);
+            'quantity_received' => 4,
+        ])->save();
 
         $draft = app(WarehouseDispatchService::class)->createDraft([
             'destination_id' => $dest->id,
@@ -507,6 +532,7 @@ class WarehouseDispatchMariaDbConcurrencyTest extends TestCase
         ]);
 
         $this->assertCount(2, $results);
+        $this->assertCount(2, array_unique(array_filter(array_column($results, 'connection_id'))));
         $this->assertSame(InventoryDispatch::STATUS_CONFIRMED, $draft->fresh()->status);
     }
 
@@ -516,18 +542,22 @@ class WarehouseDispatchMariaDbConcurrencyTest extends TestCase
     public function test_m10_diagnostic_confirm_vs_meli_full_shipment_dispatch(): void
     {
         [$admin, $dest, $loc, $prod] = $this->seedBaseScenario(5);
-        $shipment = MeliFullShipment::create([
+        $shipment = new MeliFullShipment;
+        $shipment->forceFill([
+            'user_id' => $admin->id,
             'shipment_code' => 'FULL-M10-001',
             'status' => MeliFullShipment::STATUS_PACKED,
-            'created_by' => $admin->id,
-        ]);
-        MeliFullShipmentItem::create([
+            'total_units' => 4,
+        ])->save();
+
+        $shipmentItem = new MeliFullShipmentItem;
+        $shipmentItem->forceFill([
             'meli_full_shipment_id' => $shipment->id,
             'inventory_product_id' => $prod->id,
-            'inventory_location_id' => $loc->id,
-            'quantity_planned' => 4,
-            'quantity_packed' => 4,
-        ]);
+            'sku' => $prod->sku,
+            'product_name' => $prod->name,
+            'quantity_sent' => 4,
+        ])->save();
 
         $draft = app(WarehouseDispatchService::class)->createDraft([
             'destination_id' => $dest->id,
@@ -541,6 +571,7 @@ class WarehouseDispatchMariaDbConcurrencyTest extends TestCase
         ]);
 
         $this->assertCount(2, $results);
+        $this->assertCount(2, array_unique(array_filter(array_column($results, 'connection_id'))));
         $this->assertSame(InventoryDispatch::STATUS_CONFIRMED, $draft->fresh()->status);
         $this->assertGreaterThanOrEqual(0, app(InventoryStockService::class)->physicalStockByLocation($prod, $loc));
     }
