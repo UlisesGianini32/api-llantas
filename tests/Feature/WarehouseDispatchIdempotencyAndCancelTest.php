@@ -39,7 +39,7 @@ class WarehouseDispatchIdempotencyAndCancelTest extends TestCase
             'create_idempotency_key' => 'create-key-0001',
             'destination_id' => $dest->id,
             'operation_type' => InventoryDispatch::OP_INTERNAL_CONSUMPTION,
-            'effective_at' => '2026-11-27 10:00:00',
+            'effective_at' => now('America/Hermosillo')->subMinutes(30)->format('Y-m-d H:i:s'),
             'items' => [[
                 'kind' => 'registered',
                 'inventory_product_id' => $prod->id,
