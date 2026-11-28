@@ -35,10 +35,10 @@ return new class extends Migration
             $table->string('operation_type', 32);
             $table->string('commercial_status', 32)->default('NOT_APPLICABLE');
             $table->string('status', 32)->default('DRAFT');
-            $table->timestamp('effective_at');
+            $table->timestamp('effective_at')->useCurrent();
             $table->boolean('is_retroactive')->default(false);
             $table->text('retroactive_reason')->nullable();
-            $table->timestamp('captured_at');
+            $table->timestamp('captured_at')->useCurrent();
             $table->timestamp('confirmed_at')->nullable();
             $table->timestamp('cancelled_at')->nullable();
             $table->foreignId('delivered_by_user_id')->constrained('users')->restrictOnDelete();

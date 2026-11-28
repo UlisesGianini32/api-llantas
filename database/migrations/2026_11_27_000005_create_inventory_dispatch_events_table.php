@@ -34,8 +34,8 @@ return new class extends Migration
             $table->foreignId('actor_user_id')->nullable()->constrained('users')->nullOnDelete();
             $table->text('reason')->nullable();
             $table->json('payload')->nullable();
-            $table->timestamp('occurred_at');
-            $table->timestamp('created_at');
+            $table->timestamp('occurred_at')->useCurrent();
+            $table->timestamp('created_at')->useCurrent();
 
             $table->index(['inventory_dispatch_id', 'occurred_at'], 'inv_disp_evt_disp_idx');
             $table->index(['provisional_item_id', 'occurred_at'], 'inv_disp_evt_prov_idx');
