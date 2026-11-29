@@ -9,6 +9,7 @@ use App\Models\LlantaSkuAlias;
 use App\Models\MeliAccount;
 use App\Models\MeliAccountTaxProfile;
 use App\Models\MeliOrder;
+use App\Models\MeliOrderFinancialReconciliation;
 use App\Models\MeliOrderItem;
 use App\Models\MeliPublication;
 use App\Models\ProductoCompuesto;
@@ -359,6 +360,69 @@ class ProfitabilityService
         $costHasHistoricalEvidence = $costResolution['has_historical_evidence'];
         $physicalUnits = $costResolution['physical_units'];
 
+        // 5.5 Conciliación financiera del ledger local (estrictamente solo lectura)
+        $reconciliation = $this->resolveFinancialReconciliation($order);
+        $centsToMxn = static fn (?int $cents): ?float => $cents !== null ? round($cents / 100, 2) : null;
+
+        $commissionOriginal = $centsToMxn($reconciliation?->commission_original_cents);
+        $commissionBonus = $centsToMxn($reconciliation?->commission_bonus_cents);
+        $commissionNet = $centsToMxn($reconciliation?->commission_net_cents);
+
+        $shippingOutbound = $centsToMxn($reconciliation?->shipping_outbound_cents);
+        $shippingBonus = $centsToMxn($reconciliation?->shipping_bonus_cents);
+        $shippingReturnInformed = $centsToMxn($reconciliation?->shipping_return_informed_cents);
+        $shippingReturnReconciled = $centsToMxn($reconciliation?->shipping_return_reconciled_cents);
+
+        $taxIvaOriginal = $centsToMxn($reconciliation?->tax_iva_original_cents);
+        $taxIvaRefunded = $centsToMxn($reconciliation?->tax_iva_refunded_cents);
+        $taxIsrOriginal = $centsToMxn($reconciliation?->tax_isr_original_cents);
+        $taxIsrRefunded = $centsToMxn($reconciliation?->tax_isr_refunded_cents);
+
+        $returnStatus = $reconciliation?->return_status ?? ($isCancelledOrReturned ? 'order_cancelled_pending_evidence' : 'none');
+        $moneyStatus = $reconciliation?->money_status;
+        $reconciliationStatus = $reconciliation?->reconciliation_status ?? 'pending';
+        $hasCrossMonthAdjustments = (bool) ($reconciliation?->has_cross_month_adjustments ?? false);
+        $unclassifiedEventsCount = (int) ($reconciliation?->unclassified_events_count ?? 0);
+        $hasIncompleteSourceData = (bool) ($reconciliation?->has_incomplete_source_data ?? false);
+        $reconciliationMeta = is_array($reconciliation?->summary_meta) ? $reconciliation->summary_meta : [];
+        $shippingOutboundSource = $reconciliationMeta['shipping_outbound_source'] ?? null;
+
+        // Priorizar ledger autoritativo de Billing sin doble conteo con shipments/{id}/costs
+        if ($commissionNet !== null) {
+            $meliFee = $commissionNet;
+            $meliFeePct = $grossSale > 0 ? round(($meliFee / $grossSale) * 100, 2) : 0.0;
+            $exactFeeFound = true;
+        }
+
+        if ($shippingOutboundSource === 'ml_billing_cxd_authoritative' && $shippingOutbound !== null) {
+            $shippingFee = round($shippingOutbound - ($shippingBonus ?? 0.0), 2);
+            $shippingStatus = 'confirmed_billing';
+            $shippingTotalShipmentCost = $shippingOutbound;
+            $shippingIsProrated = false;
+        } elseif ($shippingOutboundSource === 'ml_shipment_costs_informative' && $shippingOutbound !== null && $shippingStatus === 'unknown') {
+            $sidForProrate = trim((string) ($order->shipping_id ?: data_get($raw, 'shipping.id') ?: ''));
+            $sharedOrders = $this->sharedOrdersForShippingId($sidForProrate);
+            $sharedCount = count($sharedOrders);
+            if ($sharedCount > 1 && $shippingOutbound > 0) {
+                $shippingFee = $this->allocateSharedShipmentCost($shippingOutbound, $sharedOrders, (string) $order->order_id);
+                $shippingIsProrated = true;
+            } else {
+                $shippingFee = $shippingOutbound;
+                $shippingIsProrated = false;
+            }
+            $shippingStatus = $shippingOutbound > 0 ? 'confirmed_api' : 'confirmed_zero';
+            $shippingTotalShipmentCost = $shippingOutbound;
+            $shippingSharedCount = max(1, $sharedCount);
+        }
+
+        if ($taxIvaOriginal !== null || $taxIsrOriginal !== null) {
+            $ivaFee = round(($taxIvaOriginal ?? 0.0) - ($taxIvaRefunded ?? 0.0), 2);
+            $isrFee = round(($taxIsrOriginal ?? 0.0) - ($taxIsrRefunded ?? 0.0), 2);
+            $taxesFee = round($ivaFee + $isrFee, 2);
+            $taxStatus = 'real';
+            $taxSource = 'ml_billing_ledger';
+        }
+
         // 6. Separar flujo de efectivo (después de retenciones) vs utilidad económica operativa (antes de retenciones acreditables)
         $meliNetReceived = null;
         $meliNetReceivedPct = null;
@@ -370,10 +434,15 @@ class ProfitabilityService
         $netSale = 0.0;
         $returnFinancialStatus = null;
 
-        if ($isCancelledOrReturned) {
-            // Nunca presentar una devolución/cancelación como pérdida $0 confirmada.
-            $netSale = 0.0;
-            $returnFinancialStatus = 'pending_reconciliation';
+        $blocksDefinitiveProfit = $isCancelledOrReturned
+            || in_array($reconciliationStatus, ['disputed', 'return_pending_physical', 'unclassified_events'], true);
+
+        if ($blocksDefinitiveProfit) {
+            // Nunca presentar una devolución/cancelación/disputa/evento no clasificado como utilidad o pérdida $0 confirmada.
+            $netSale = $isCancelledOrReturned ? 0.0 : $grossSale;
+            $returnFinancialStatus = $isCancelledOrReturned || in_array($reconciliationStatus, ['disputed', 'return_pending_physical'], true)
+                ? 'pending_reconciliation'
+                : null;
         } else {
             $netSale = $grossSale;
 
@@ -394,12 +463,14 @@ class ProfitabilityService
             }
         }
 
-        $isPendingReconciliation = $isCancelledOrReturned
+        $isPendingReconciliation = $blocksDefinitiveProfit
             || $costStatus !== 'confirmed'
             || ! $costHasHistoricalEvidence
             || in_array($shippingStatus, ['estimated', 'unknown'], true)
             || $taxStatus !== 'real'
-            || ! $exactFeeFound;
+            || ! $exactFeeFound
+            || $unclassifiedEventsCount > 0
+            || $hasIncompleteSourceData;
 
         $firstItem = $order->items->first();
         $title = $firstItem?->title ?? 'Pedido #'.$order->order_id;
@@ -466,6 +537,24 @@ class ProfitabilityService
             'profit_margin_pct' => $profitMarginPct,
             'is_pending_reconciliation' => $isPendingReconciliation,
             'has_syscom_raw' => ! empty($order->syscom_order_raw),
+            // Desglose separado del ledger financiero ML
+            'commission_original' => $commissionOriginal,
+            'commission_bonus' => $commissionBonus,
+            'commission_net' => $commissionNet,
+            'shipping_outbound' => $shippingOutbound,
+            'shipping_bonus' => $shippingBonus,
+            'shipping_return_informed' => $shippingReturnInformed,
+            'shipping_return_reconciled' => $shippingReturnReconciled,
+            'tax_iva_original' => $taxIvaOriginal,
+            'tax_iva_refunded' => $taxIvaRefunded,
+            'tax_isr_original' => $taxIsrOriginal,
+            'tax_isr_refunded' => $taxIsrRefunded,
+            'return_status' => $returnStatus,
+            'money_status' => $moneyStatus,
+            'reconciliation_status' => $reconciliationStatus,
+            'has_cross_month_adjustments' => $hasCrossMonthAdjustments,
+            'unclassified_events_count' => $unclassifiedEventsCount,
+            'has_incomplete_source_data' => $hasIncompleteSourceData,
         ];
     }
 
@@ -1327,8 +1416,12 @@ class ProfitabilityService
         }
 
         try {
-            $this->preloadedData['inventoryMlms'] = ! empty($uniqueMlms)
-                ? InventoryChannelLink::query()->whereIn('remote_listing_id', $uniqueMlms)->pluck('remote_listing_id')->flip()->all()
+            $listingCol = Schema::hasColumn('inventory_channel_links', 'external_listing_id')
+                ? 'external_listing_id'
+                : (Schema::hasColumn('inventory_channel_links', 'remote_listing_id') ? 'remote_listing_id' : null);
+
+            $this->preloadedData['inventoryMlms'] = (! empty($uniqueMlms) && $listingCol !== null)
+                ? InventoryChannelLink::query()->whereIn($listingCol, $uniqueMlms)->pluck($listingCol)->flip()->all()
                 : [];
         } catch (\Throwable) {
             $this->preloadedData['inventoryMlms'] = [];
@@ -1388,6 +1481,28 @@ class ProfitabilityService
             static fn (array $map): array => array_values($map),
             $sharedByShipping
         );
+
+        try {
+            $orderIds = $orders->pluck('id')->filter()->values()->all();
+            $this->preloadedData['reconciliationsByOrderId'] = (! empty($orderIds) && Schema::hasTable('meli_order_financial_reconciliations'))
+                ? MeliOrderFinancialReconciliation::query()->whereIn('meli_order_id', $orderIds)->get()->keyBy('meli_order_id')
+                : collect();
+        } catch (\Throwable) {
+            $this->preloadedData['reconciliationsByOrderId'] = collect();
+        }
+    }
+
+    protected function resolveFinancialReconciliation(MeliOrder $order): ?MeliOrderFinancialReconciliation
+    {
+        if (isset($this->preloadedData['reconciliationsByOrderId'])) {
+            return $this->preloadedData['reconciliationsByOrderId']->get($order->id);
+        }
+
+        if (! Schema::hasTable('meli_order_financial_reconciliations')) {
+            return null;
+        }
+
+        return MeliOrderFinancialReconciliation::query()->where('meli_order_id', $order->id)->first();
     }
 
     protected function resolveOrderGrossSale(MeliOrder $order): float
@@ -1629,6 +1744,23 @@ class ProfitabilityService
             'profit_margin_pct' => null,
             'is_pending_reconciliation' => true,
             'has_syscom_raw' => false,
+            'commission_original' => null,
+            'commission_bonus' => null,
+            'commission_net' => null,
+            'shipping_outbound' => null,
+            'shipping_bonus' => null,
+            'shipping_return_informed' => null,
+            'shipping_return_reconciled' => null,
+            'tax_iva_original' => null,
+            'tax_iva_refunded' => null,
+            'tax_isr_original' => null,
+            'tax_isr_refunded' => null,
+            'return_status' => 'none',
+            'money_status' => null,
+            'reconciliation_status' => 'pending',
+            'has_cross_month_adjustments' => false,
+            'unclassified_events_count' => 0,
+            'has_incomplete_source_data' => true,
         ];
     }
 
@@ -1848,7 +1980,7 @@ class ProfitabilityService
             'cost_confirmed_count' => $deliveredOrders->filter(fn (array $o) => $o['cost_status'] === 'confirmed')->count(),
             'cost_estimated_count' => $deliveredOrders->filter(fn (array $o) => $o['cost_status'] === 'estimated')->count(),
             'cost_unknown_count' => $costUnknownCount,
-            'shipping_confirmed_count' => $deliveredOrders->filter(fn (array $o) => in_array($o['shipping_cost_status'], ['confirmed_api', 'confirmed_payload', 'confirmed_zero'], true))->count(),
+            'shipping_confirmed_count' => $deliveredOrders->filter(fn (array $o) => in_array($o['shipping_cost_status'], ['confirmed_billing', 'confirmed_api', 'confirmed_payload', 'confirmed_zero'], true))->count(),
             'shipping_estimated_count' => $deliveredOrders->filter(fn (array $o) => $o['shipping_cost_status'] === 'estimated')->count(),
             'shipping_unknown_count' => $shippingUnknownCount,
             'taxes_real_count' => $deliveredOrders->filter(fn (array $o) => $o['tax_status'] === 'real')->count(),
@@ -1857,10 +1989,29 @@ class ProfitabilityService
             'pending_reconciliation_count' => $orders->filter(fn (array $o) => $o['is_pending_reconciliation'])->count(),
             'cancelled_returned_pending_count' => $cancelledOrders->count(),
             'missing_historical_cost_snapshot_count' => $deliveredOrders->filter(fn (array $o) => ! $o['cost_has_historical_evidence'])->count(),
+            'ledger_reconciled_count' => $orders->filter(fn (array $o) => ($o['reconciliation_status'] ?? 'pending') === 'platform_reconciled')->count(),
+            'ledger_unclassified_events_orders_count' => $orders->filter(fn (array $o) => (int) ($o['unclassified_events_count'] ?? 0) > 0)->count(),
+            'ledger_cross_month_orders_count' => $orders->filter(fn (array $o) => (bool) ($o['has_cross_month_adjustments'] ?? false))->count(),
+            'ledger_return_pending_physical_count' => $orders->filter(fn (array $o) => ($o['reconciliation_status'] ?? 'pending') === 'return_pending_physical')->count(),
+            'ledger_disputed_count' => $orders->filter(fn (array $o) => ($o['reconciliation_status'] ?? 'pending') === 'disputed')->count(),
             'total_product_cost_is_partial' => $deliveredCount > 0 && $costUnknownCount > 0,
             'total_shipping_fees_is_partial' => $deliveredCount > 0 && $shippingUnknownCount > 0,
             'total_taxes_fees_is_partial' => $deliveredCount > 0 && $taxesUnknownCount > 0,
             'total_net_profit_is_partial' => $deliveredCount > 0 && ($costUnknownCount > 0 || $shippingUnknownCount > 0 || $taxesUnknownCount > 0),
+        ];
+
+        $ledgerTotals = [
+            'commission_original' => $this->sumNullableMetric($orders, 'commission_original'),
+            'commission_bonus' => $this->sumNullableMetric($orders, 'commission_bonus'),
+            'commission_net' => $this->sumNullableMetric($orders, 'commission_net'),
+            'shipping_outbound' => $this->sumNullableMetric($orders, 'shipping_outbound'),
+            'shipping_bonus' => $this->sumNullableMetric($orders, 'shipping_bonus'),
+            'shipping_return_informed' => $this->sumNullableMetric($orders, 'shipping_return_informed'),
+            'shipping_return_reconciled' => $this->sumNullableMetric($orders, 'shipping_return_reconciled'),
+            'tax_iva_original' => $this->sumNullableMetric($orders, 'tax_iva_original'),
+            'tax_iva_refunded' => $this->sumNullableMetric($orders, 'tax_iva_refunded'),
+            'tax_isr_original' => $this->sumNullableMetric($orders, 'tax_isr_original'),
+            'tax_isr_refunded' => $this->sumNullableMetric($orders, 'tax_isr_refunded'),
         ];
 
         $netProfitForSim = (float) ($netProfitTotal ?? 0.0);
@@ -1890,6 +2041,7 @@ class ProfitabilityService
             'total_net_profit' => $netProfitTotal,
             'profit_margin_pct' => $overallMarginPct,
             'data_quality' => $dataQuality,
+            'ledger' => $ledgerTotals,
             'commission' => [
                 'rate_pct' => $commissionPct,
                 'base' => $commissionBase,
@@ -2120,6 +2272,24 @@ class ProfitabilityService
                     'pending_reconciliation_count' => 0,
                     'cancelled_returned_pending_count' => 0,
                     'missing_historical_cost_snapshot_count' => 0,
+                    'ledger_reconciled_count' => 0,
+                    'ledger_unclassified_events_orders_count' => 0,
+                    'ledger_cross_month_orders_count' => 0,
+                    'ledger_return_pending_physical_count' => 0,
+                    'ledger_disputed_count' => 0,
+                ],
+                'ledger' => [
+                    'commission_original' => null,
+                    'commission_bonus' => null,
+                    'commission_net' => null,
+                    'shipping_outbound' => null,
+                    'shipping_bonus' => null,
+                    'shipping_return_informed' => null,
+                    'shipping_return_reconciled' => null,
+                    'tax_iva_original' => null,
+                    'tax_iva_refunded' => null,
+                    'tax_isr_original' => null,
+                    'tax_isr_refunded' => null,
                 ],
                 'commission' => [
                     'rate_pct' => (float) ($filters['commission_pct'] ?? 10.0),

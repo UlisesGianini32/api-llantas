@@ -159,6 +159,8 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
 
     const renderShippingBadge = (order) => {
         switch (order.shipping_cost_status) {
+            case 'confirmed_billing':
+                return <StatusPill label="Billing CXD" tone="emerald" />
             case 'confirmed_api':
                 return <StatusPill label="Envío API" tone="emerald" />
             case 'confirmed_payload':
@@ -169,6 +171,40 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                 return <StatusPill label="Envío estimado" tone="amber" />
             default:
                 return <StatusPill label="Envío desconocido" tone="rose" />
+        }
+    }
+
+    const renderReconciliationBadge = (order) => {
+        switch (order.reconciliation_status) {
+            case 'platform_reconciled':
+                return <StatusPill label="Ledger ML conciliado" tone="emerald" />
+            case 'return_pending_physical':
+                return <StatusPill label="Dev. pendiente físico" tone="amber" />
+            case 'disputed':
+                return <StatusPill label="En reclamo / disputa" tone="rose" />
+            case 'unclassified_events':
+                return <StatusPill label={`Sin clasificar (${order.unclassified_events_count || 0})`} tone="rose" />
+            case 'partial':
+                return <StatusPill label="Datos parciales" tone="amber" />
+            default:
+                return <StatusPill label="Ledger pendiente" tone="slate" />
+        }
+    }
+
+    const renderReturnStatusBadge = (order) => {
+        switch (order.return_status) {
+            case 'claim_open':
+                return <StatusPill label="Reclamo abierto" tone="rose" />
+            case 'label_generated':
+                return <StatusPill label="Etiqueta generada" tone="amber" />
+            case 'in_transit':
+                return <StatusPill label="Devolución en tránsito" tone="amber" />
+            case 'refunded_pending_physical':
+                return <StatusPill label="Reembolsada (sin físico)" tone="amber" />
+            case 'delivered_pending_inspection':
+                return <StatusPill label="Entregada (pend. revisión)" tone="sky" />
+            default:
+                return null
         }
     }
 
@@ -735,11 +771,13 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
 
                                             <td className="py-3 px-3 space-y-1">
                                                 {isCancelled ? (
-                                                    <div>
+                                                    <div className="space-y-1">
                                                         <StatusPill label="Cancelada / Devuelta" tone="rose" />
-                                                        <p className="mt-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-400">
-                                                            Pendiente cálculo definitivo
-                                                        </p>
+                                                        {renderReturnStatusBadge(order)}
+                                                        <div>{renderReconciliationBadge(order)}</div>
+                                                        {order.has_cross_month_adjustments && (
+                                                            <div><StatusPill label="Ajuste otro mes" tone="purple" /></div>
+                                                        )}
                                                         {order.cancellation_reason && (
                                                             <p className="text-[10px] text-rose-600 dark:text-rose-400">
                                                                 {order.cancellation_reason}
@@ -749,10 +787,10 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                                 ) : (
                                                     <div className="space-y-1">
                                                         <StatusPill label={order.shipping_status !== '—' ? order.shipping_status : 'Activa'} tone="emerald" />
-                                                        {order.is_pending_reconciliation && (
-                                                            <div>
-                                                                <StatusPill label="Pendiente conciliar" tone="amber" />
-                                                            </div>
+                                                        {renderReturnStatusBadge(order)}
+                                                        <div>{renderReconciliationBadge(order)}</div>
+                                                        {order.has_cross_month_adjustments && (
+                                                            <div><StatusPill label="Ajuste otro mes" tone="purple" /></div>
                                                         )}
                                                     </div>
                                                 )}
@@ -763,36 +801,54 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                             </td>
 
                                             <td className="py-3 px-3 text-right text-slate-600 dark:text-neutral-400">
-                                                {isCancelled ? 'Pendiente' : (
-                                                    <div className="space-y-0.5">
+                                                <div className="space-y-0.5">
+                                                    {order.commission_original !== null ? (
                                                         <p className="text-[10px] text-slate-500">
-                                                            Venta: -{formatMoney(order.meli_fee)}
+                                                            Com: -{formatMoney(order.commission_original)}
+                                                            {order.commission_bonus > 0 && ` / +${formatMoney(order.commission_bonus)}`}
+                                                            {' '}→ <strong>{formatMoney(order.commission_net)}</strong>
                                                         </p>
+                                                    ) : (
                                                         <p className="text-[10px] text-slate-500">
-                                                            Envío: {order.shipping_fee !== null ? `-${formatMoney(order.shipping_fee)}` : 'Desconocido'}
-                                                            {order.shipping_is_prorated && (
-                                                                <span> (1/{order.shipping_shared_orders_count})</span>
-                                                            )}
+                                                            Venta: {isCancelled ? 'Pendiente' : `-${formatMoney(order.meli_fee)}`}
                                                         </p>
-                                                        <div>{renderShippingBadge(order)}</div>
-                                                    </div>
-                                                )}
+                                                    )}
+                                                    <p className="text-[10px] text-slate-500">
+                                                        Envío ida: {order.shipping_outbound !== null
+                                                            ? `-${formatMoney(order.shipping_outbound)}`
+                                                            : (order.shipping_fee !== null ? `-${formatMoney(order.shipping_fee)}` : 'Desconocido')}
+                                                        {order.shipping_bonus > 0 && ` / Bonif +${formatMoney(order.shipping_bonus)}`}
+                                                        {order.shipping_is_prorated && (
+                                                            <span> (1/{order.shipping_shared_orders_count})</span>
+                                                        )}
+                                                    </p>
+                                                    {(order.shipping_return_informed !== null || order.shipping_return_reconciled !== null) && (
+                                                        <p className="text-[10px] text-amber-700 dark:text-amber-400">
+                                                            Dev. inf: {order.shipping_return_informed !== null ? formatMoney(order.shipping_return_informed) : '—'}
+                                                            {' · '}Conc: {order.shipping_return_reconciled !== null ? formatMoney(order.shipping_return_reconciled) : 'No conc.'}
+                                                        </p>
+                                                    )}
+                                                    <div>{renderShippingBadge(order)}</div>
+                                                </div>
                                             </td>
 
                                             <td className="py-3 px-3 text-right text-slate-600 dark:text-neutral-400">
-                                                {isCancelled ? 'Pendiente' : (
-                                                    <div className="space-y-0.5">
-                                                        <p className="font-medium text-purple-700 dark:text-purple-400">
-                                                            {order.taxes_fee !== null ? `-${formatMoney(order.taxes_fee)}` : 'Desconocido'}
+                                                <div className="space-y-0.5">
+                                                    <p className="font-medium text-purple-700 dark:text-purple-400">
+                                                        {order.taxes_fee !== null ? `-${formatMoney(order.taxes_fee)}` : (isCancelled ? 'Pendiente' : 'Desconocido')}
+                                                    </p>
+                                                    {(order.tax_iva_original !== null || order.tax_isr_original !== null) ? (
+                                                        <div className="text-[10px] text-slate-400 space-y-0.5">
+                                                            <p>IVA: {formatMoney(order.tax_iva_original ?? 0)} / Reemb: {formatMoney(order.tax_iva_refunded ?? 0)}</p>
+                                                            <p>ISR: {formatMoney(order.tax_isr_original ?? 0)} / Reemb: {formatMoney(order.tax_isr_refunded ?? 0)}</p>
+                                                        </div>
+                                                    ) : (order.taxes_fee !== null && !isCancelled && (
+                                                        <p className="text-[10px] text-slate-400">
+                                                            IVA {formatMoney(order.iva_fee)} · ISR {formatMoney(order.isr_fee)}
                                                         </p>
-                                                        {order.taxes_fee !== null && (
-                                                            <p className="text-[10px] text-slate-400">
-                                                                IVA {formatMoney(order.iva_fee)} · ISR {formatMoney(order.isr_fee)}
-                                                            </p>
-                                                        )}
-                                                        <div>{renderTaxBadge(order)}</div>
-                                                    </div>
-                                                )}
+                                                    ))}
+                                                    <div>{renderTaxBadge(order)}</div>
+                                                </div>
                                             </td>
 
                                             <td className="py-3 px-3 text-right font-medium text-slate-700 dark:text-neutral-300">

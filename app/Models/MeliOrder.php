@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class MeliOrder extends Model
 {
@@ -80,5 +81,15 @@ class MeliOrder extends Model
     public function claims(): HasMany
     {
         return $this->hasMany(MeliClaim::class, 'meli_order_id');
+    }
+
+    public function financialEvents(): HasMany
+    {
+        return $this->hasMany(FinancialSourceEvent::class, 'meli_order_id');
+    }
+
+    public function financialReconciliation(): HasOne
+    {
+        return $this->hasOne(MeliOrderFinancialReconciliation::class, 'meli_order_id');
     }
 }

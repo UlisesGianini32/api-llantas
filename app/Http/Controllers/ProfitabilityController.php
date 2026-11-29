@@ -177,6 +177,20 @@ class ProfitabilityController extends Controller
                 'Flujo Neto Estimado Tras Retenciones (MXN)',
                 'Margen Estimado %',
                 'Pendiente Conciliacion',
+                'Comision Original ML (MXN)',
+                'Comision Bonificada ML (MXN)',
+                'Comision Neta ML (MXN)',
+                'Envio Ida ML (MXN)',
+                'Envio Bonificado ML (MXN)',
+                'Envio Devolucion Informado ML (MXN)',
+                'Envio Devolucion Conciliado ML (MXN)',
+                'IVA Retenido Original ML (MXN)',
+                'IVA Reembolsado ML (MXN)',
+                'ISR Retenido Original ML (MXN)',
+                'ISR Reembolsado ML (MXN)',
+                'Estado Devolucion',
+                'Estado Conciliacion Ledger',
+                'Ajuste Cross-Month',
             ]);
 
             foreach ($orders as $order) {
@@ -216,6 +230,20 @@ class ProfitabilityController extends Controller
                     $fmtNullable($order['net_profit'], $pendingLabel),
                     $order['profit_margin_pct'] !== null ? number_format((float) $order['profit_margin_pct'], 2, '.', '').'%' : $pendingLabel,
                     ($order['is_pending_reconciliation'] ?? true) ? 'SI' : 'NO',
+                    $fmtNullable($order['commission_original'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['commission_bonus'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['commission_net'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['shipping_outbound'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['shipping_bonus'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['shipping_return_informed'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['shipping_return_reconciled'] ?? null, 'NO_CONCILIADO'),
+                    $fmtNullable($order['tax_iva_original'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['tax_iva_refunded'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['tax_isr_original'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['tax_isr_refunded'] ?? null, 'NO_OBSERVADO'),
+                    $order['return_status'] ?? 'none',
+                    $order['reconciliation_status'] ?? 'pending',
+                    ($order['has_cross_month_adjustments'] ?? false) ? 'SI' : 'NO',
                 ]);
             }
 
