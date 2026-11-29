@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\MpReportImport;
 use App\Services\Profitability\MercadoPagoReportImporterService;
+use App\Services\Profitability\MonthlyCloseService;
 use App\Services\Profitability\ProfitabilityService;
 use App\Services\Profitability\ReturnCaseService;
 use Illuminate\Http\Request;
@@ -18,6 +19,7 @@ class ProfitabilityController extends Controller
         protected ProfitabilityService $profitabilityService,
         protected ReturnCaseService $returnCaseService,
         protected MercadoPagoReportImporterService $mpImporter,
+        protected MonthlyCloseService $monthlyCloseService,
     ) {}
 
     /**
@@ -118,6 +120,11 @@ class ProfitabilityController extends Controller
             }
         }
 
+        $closePeriodYm = $request->string('close_period', now()->format('Y-m'))->toString();
+        $monthlyClosesSection = $user
+            ? $this->monthlyCloseService->getDashboardSection($user, $closePeriodYm, $mpAccountId)
+            : ['rules' => [], 'closes' => [], 'adjustments' => []];
+
         return Inertia::render('Profitability/Index', [
             'metrics' => $summary['metrics'],
             'timeline' => $summary['timeline'],
@@ -126,6 +133,7 @@ class ProfitabilityController extends Controller
             'filters' => array_merge($summary['filters'], [
                 'return_status' => $request->string('return_status', 'all')->toString(),
                 'return_search' => $request->string('return_search', '')->toString(),
+                'close_period' => $closePeriodYm,
                 'tab' => $request->string('tab', 'rentabilidad')->toString(),
             ]),
             'returnsSection' => $returnsSection,
@@ -133,6 +141,7 @@ class ProfitabilityController extends Controller
                 'history' => $mpHistory,
                 'activeImport' => $activeMpImport,
             ],
+            'monthlyClosesSection' => $monthlyClosesSection,
             'error' => $summary['error'] ?? null,
         ]);
     }

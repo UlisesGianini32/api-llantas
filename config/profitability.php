@@ -10,4 +10,11 @@ return [
     | y registros de valoración económica; los reingresos físicos permanecen bloqueados.
     */
     'return_restock_enabled' => (bool) env('PROFITABILITY_RETURN_RESTOCK_ENABLED', false),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Zona horaria contable para cortes de cierres mensuales (YYYY-MM)
+    |--------------------------------------------------------------------------
+    */
+    'accounting_timezone' => (string) env('PROFITABILITY_ACCOUNTING_TIMEZONE', 'America/Hermosillo'),
 ];

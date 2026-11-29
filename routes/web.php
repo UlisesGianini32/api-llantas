@@ -53,6 +53,7 @@ use App\Http\Controllers\ProductoCompuestoController;
 use App\Http\Controllers\ProductoController;
 use App\Http\Controllers\ProductoSyncController;
 use App\Http\Controllers\MercadoPagoReportImportController;
+use App\Http\Controllers\MonthlyCloseController;
 use App\Http\Controllers\ProfitabilityController;
 use App\Http\Controllers\ReturnCaseController;
 use App\Http\Controllers\Purchasing\PurchaseOrderController;
@@ -165,6 +166,24 @@ Route::middleware(['auth', 'role'])->group(function () {
         ->name('profitability.mp.preview');
     Route::post('/rentabilidad-comisiones/mercado-pago/{mpReportImport}/confirm', [MercadoPagoReportImportController::class, 'confirm'])
         ->name('profitability.mp.confirm');
+
+    // CIERRES MENSUALES, REGLAS DE COMISIÓN Y LIQUIDACIÓN AUDITABLE (PASO 4)
+    Route::post('/rentabilidad-comisiones/cierres/reglas', [MonthlyCloseController::class, 'storeRule'])
+        ->name('profitability.closes.rules.store');
+    Route::post('/rentabilidad-comisiones/cierres/reglas/{commissionRule}/autorizar', [MonthlyCloseController::class, 'authorizeRule'])
+        ->name('profitability.closes.rules.authorize');
+    Route::post('/rentabilidad-comisiones/cierres/generar', [MonthlyCloseController::class, 'generateDraft'])
+        ->name('profitability.closes.generate');
+    Route::post('/rentabilidad-comisiones/cierres/{monthlyClose}/aprobar', [MonthlyCloseController::class, 'approve'])
+        ->name('profitability.closes.approve');
+    Route::post('/rentabilidad-comisiones/cierres/{monthlyClose}/liquidar', [MonthlyCloseController::class, 'authorizeSettlement'])
+        ->name('profitability.closes.settle');
+    Route::post('/rentabilidad-comisiones/cierres/liquidaciones/{settlement}/pagos', [MonthlyCloseController::class, 'recordPayment'])
+        ->name('profitability.closes.payments.store');
+    Route::post('/rentabilidad-comisiones/cierres/{monthlyClose}/anular', [MonthlyCloseController::class, 'voidClose'])
+        ->name('profitability.closes.void');
+    Route::get('/rentabilidad-comisiones/cierres/{monthlyClose}/export-csv', [MonthlyCloseController::class, 'exportCsv'])
+        ->name('profitability.closes.export');
 
     // CENTRO DE NOTIFICACIONES
     Route::prefix('notificaciones')->name('notifications.')->group(function () {

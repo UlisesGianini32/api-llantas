@@ -56,7 +56,7 @@ function StatCard({ title, value, subtitle, badge, badgeColor = 'bg-slate-100 te
     )
 }
 
-export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders = { data: [] }, accounts = [], filters = {}, returnsSection = { cases: [], kpis: {}, status_labels: {} }, mercadoPagoSection = { history: [], activeImport: null }, error = null }) {
+export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders = { data: [] }, accounts = [], filters = {}, returnsSection = { cases: [], kpis: {}, status_labels: {} }, mercadoPagoSection = { history: [], activeImport: null }, monthlyClosesSection = { rules: [], closes: [], adjustments: [] }, error = null }) {
     const [period, setPeriod] = useState(filters.period || 'este_mes')
     const [from, setFrom] = useState(filters.from || '')
     const [to, setTo] = useState(filters.to || '')
@@ -69,6 +69,9 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
     const [mpAccountId, setMpAccountId] = useState(String(accounts?.[0]?.id || ''))
     const [mpFile, setMpFile] = useState(null)
     const [mpUploading, setMpUploading] = useState(false)
+    const [closePeriod, setClosePeriod] = useState(filters.close_period || new Date().toISOString().slice(0, 7))
+    const [simSyscomPct, setSimSyscomPct] = useState(10)
+    const [simLlantasPct, setSimLlantasPct] = useState(8)
     const [fallbackFeePct] = useState(filters.fallback_fee_pct ?? 15)
 
     // Simulador referencial en cliente (NO habilita cierres ni pagos de comisiones)
@@ -1295,6 +1298,182 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                             </div>
                         </div>
                     )}
+                </div>
+
+                {/* CIERRES MENSUALES Y COMISIONES AUDITABLES (PASO 4) */}
+                <div id="cierres-comisiones" className="rounded-2xl border border-emerald-200/80 bg-white p-6 shadow-xs dark:border-emerald-900/50 dark:bg-neutral-900">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-slate-100 pb-4 dark:border-neutral-800">
+                        <div>
+                            <h2 className="text-lg font-black text-slate-900 dark:text-white">Cierres Mensuales y Comisiones</h2>
+                            <p className="text-xs text-slate-500 dark:text-neutral-400">
+                                Liquidaciones oficiales basadas en reglas expresamente autorizadas y snapshots inmutables. Sin transferencias bancarias automáticas.
+                            </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <input
+                                type="month"
+                                value={closePeriod}
+                                onChange={(e) => {
+                                    const val = e.target.value
+                                    setClosePeriod(val)
+                                    router.get('/rentabilidad-comisiones', {
+                                        period, from, to, channel, status, account_id: accountId, search,
+                                        close_period: val, tab: 'cierres',
+                                    }, { preserveState: true, preserveScroll: true })
+                                }}
+                                className="rounded-lg border border-slate-300 px-2.5 py-1.5 dark:border-neutral-700 dark:bg-neutral-800"
+                            />
+                            <button
+                                type="button"
+                                onClick={() => router.post('/rentabilidad-comisiones/cierres/generar', {
+                                    period_ym: closePeriod,
+                                    channel: 'syscom',
+                                    meli_account_id: accountId !== 'all' ? accountId : null,
+                                }, { preserveScroll: true })}
+                                className="rounded-lg bg-amber-600 px-3 py-1.5 font-bold text-white hover:bg-amber-700"
+                            >
+                                Generar borrador SYSCOM
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => router.post('/rentabilidad-comisiones/cierres/generar', {
+                                    period_ym: closePeriod,
+                                    channel: 'llantas',
+                                    meli_account_id: accountId !== 'all' ? accountId : null,
+                                }, { preserveScroll: true })}
+                                className="rounded-lg bg-blue-600 px-3 py-1.5 font-bold text-white hover:bg-blue-700"
+                            >
+                                Generar borrador Llantas
+                            </button>
+                        </div>
+                    </div>
+
+                    {/* Simulador independiente por canal (NO modifica reglas contractuales ni crea cierres) */}
+                    <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-neutral-800 dark:bg-neutral-800/40">
+                        <p className="text-xs font-bold uppercase text-slate-600 dark:text-neutral-300">
+                            Simulador independiente por canal (solo referencial · no modifica reglas ni crea cierres)
+                        </p>
+                        <div className="mt-2 grid grid-cols-1 gap-4 sm:grid-cols-2 text-xs">
+                            <div className="flex items-center justify-between gap-3 rounded-lg bg-white p-3 dark:bg-neutral-900">
+                                <div>
+                                    <p className="font-bold text-amber-700 dark:text-amber-400">SYSCOM</p>
+                                    <p className="text-[11px] text-slate-500">
+                                        Utilidad conciliada: {formatMoney(metrics.consolidated?.syscom?.reconciled_profit ?? 0)}
+                                    </p>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                    <input
+                                        type="number"
+                                        min={0}
+                                        max={100}
+                                        step="0.5"
+                                        value={simSyscomPct}
+                                        onChange={(e) => setSimSyscomPct(Number(e.target.value))}
+                                        className="w-16 rounded border border-slate-300 px-2 py-1 text-right dark:border-neutral-700 dark:bg-neutral-800"
+                                    />
+                                    <span>% →</span>
+                                    <strong className="text-emerald-700 dark:text-emerald-400">
+                                        {formatMoney(Math.max(0, Number(metrics.consolidated?.syscom?.reconciled_profit ?? 0)) * (simSyscomPct / 100))}
+                                    </strong>
+                                </div>
+                            </div>
+                            <div className="flex items-center justify-between gap-3 rounded-lg bg-white p-3 dark:bg-neutral-900">
+                                <div>
+                                    <p className="font-bold text-blue-700 dark:text-blue-400">Llantas</p>
+                                    <p className="text-[11px] text-slate-500">
+                                        Utilidad conciliada: {formatMoney(metrics.consolidated?.llantas?.reconciled_profit ?? 0)}
+                                    </p>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                    <input
+                                        type="number"
+                                        min={0}
+                                        max={100}
+                                        step="0.5"
+                                        value={simLlantasPct}
+                                        onChange={(e) => setSimLlantasPct(Number(e.target.value))}
+                                        className="w-16 rounded border border-slate-300 px-2 py-1 text-right dark:border-neutral-700 dark:bg-neutral-800"
+                                    />
+                                    <span>% →</span>
+                                    <strong className="text-emerald-700 dark:text-emerald-400">
+                                        {formatMoney(Math.max(0, Number(metrics.consolidated?.llantas?.reconciled_profit ?? 0)) * (simLlantasPct / 100))}
+                                    </strong>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Listado de cierres del mes */}
+                    <div className="mt-4 overflow-x-auto">
+                        <table className="w-full text-left text-xs">
+                            <thead>
+                                <tr className="border-b border-slate-200 text-[10px] font-bold uppercase text-slate-500 dark:border-neutral-800">
+                                    <th className="py-2 px-2">Periodo / Canal</th>
+                                    <th className="py-2 px-2">Estado / Cobertura</th>
+                                    <th className="py-2 px-2 text-right">Utilidad Conc.</th>
+                                    <th className="py-2 px-2 text-right">Base Elegible</th>
+                                    <th className="py-2 px-2 text-right">% / Com. Calc.</th>
+                                    <th className="py-2 px-2 text-right">Ajustes Ant.</th>
+                                    <th className="py-2 px-2 text-right">Autorizada / Pagada</th>
+                                    <th className="py-2 px-2 text-right">Acciones</th>
+                                </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-neutral-800">
+                                {(monthlyClosesSection?.closes || []).length === 0 && (
+                                    <tr>
+                                        <td colSpan={8} className="py-6 text-center text-slate-500">
+                                            Sin cierres mensuales generados para {closePeriod}.
+                                        </td>
+                                    </tr>
+                                )}
+                                {(monthlyClosesSection?.closes || []).map((c) => (
+                                    <tr key={c.id}>
+                                        <td className="py-2 px-2">
+                                            <p className="font-bold text-slate-900 dark:text-white">#{c.id} · {c.period_ym} · {c.channel.toUpperCase()}</p>
+                                            <p className="text-[10px] text-slate-500">{c.account_nickname} · {c.beneficiary_name}</p>
+                                        </td>
+                                        <td className="py-2 px-2">
+                                            <StatusPill label={c.status} tone={c.status === 'liquidado' || c.status === 'aprobado' ? 'emerald' : (c.status === 'anulado' ? 'rose' : 'amber')} />
+                                            <p className="text-[10px] text-slate-500">{c.included_orders_count}/{c.total_orders_count} ({c.coverage_pct}%)</p>
+                                        </td>
+                                        <td className="py-2 px-2 text-right font-semibold">{formatMoney(c.reconciled_profit)}</td>
+                                        <td className="py-2 px-2 text-right font-semibold">{formatMoney(c.eligible_base)}</td>
+                                        <td className="py-2 px-2 text-right">{c.rate_pct}% · {formatMoney(c.calculated_commission)}</td>
+                                        <td className="py-2 px-2 text-right">{formatMoney(c.prior_period_adjustments)}</td>
+                                        <td className="py-2 px-2 text-right font-bold">
+                                            {formatMoney(c.authorized_commission)} / <span className="text-emerald-600">{formatMoney(c.paid_commission)}</span>
+                                        </td>
+                                        <td className="py-2 px-2 text-right space-x-2">
+                                            {c.status === 'listo_revision' && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => router.post(`/rentabilidad-comisiones/cierres/${c.id}/aprobar`, {}, { preserveScroll: true })}
+                                                    className="rounded bg-emerald-600 px-2 py-1 text-[10px] font-bold text-white"
+                                                >
+                                                    Aprobar
+                                                </button>
+                                            )}
+                                            {c.status === 'aprobado' && !c.settlement_id && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => router.post(`/rentabilidad-comisiones/cierres/${c.id}/liquidar`, {}, { preserveScroll: true })}
+                                                    className="rounded bg-indigo-600 px-2 py-1 text-[10px] font-bold text-white"
+                                                >
+                                                    Autorizar Liq.
+                                                </button>
+                                            )}
+                                            <a
+                                                href={`/rentabilidad-comisiones/cierres/${c.id}/export-csv`}
+                                                className="inline-block rounded bg-slate-800 px-2 py-1 text-[10px] font-bold text-white"
+                                            >
+                                                CSV
+                                            </a>
+                                        </td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
                 </div>
             </div>
         </AppShell>
