@@ -121,6 +121,16 @@ class ProfitabilityController extends Controller
                 ? number_format($val, 2, '.', '')
                 : $emptyLabel;
 
+            // Protección contra CSV Injection en campos de texto exportados
+            $safeText = static function (mixed $val): string {
+                $str = (string) ($val ?? '');
+                if ($str !== '' && in_array($str[0], ['=', '+', '-', '@', "\t", "\r"], true)) {
+                    return "'".$str;
+                }
+
+                return $str;
+            };
+
             fputcsv($handle, ['REPORTE DE RENTABILIDAD ESTIMADA (SIN CONCILIACION FINANCIERA COMPLETA)']);
             fputcsv($handle, ['Aviso:', 'Cifras estimadas de referencia. Las devoluciones/cancelaciones estan pendientes de calculo definitivo y NO equivalen a perdida $0.']);
             fputcsv($handle, ['Periodo:', $data['periodLabel']]);
@@ -212,22 +222,30 @@ class ProfitabilityController extends Controller
                 'Estado Devolucion',
                 'Estado Conciliacion Ledger',
                 'Ajuste Cross-Month',
+                'Estado Calidad Economica',
+                'Motivos Pendientes',
+                'Reembolso Comprador Confirmado (MXN)',
+                'Utilidad Operativa Conciliada (MXN)',
+                'Perdida Definitiva Consolidada (MXN)',
+                'Valor Recuperable Activo (MXN)',
+                'Flujo Efectivo Conciliado (MXN)',
             ]);
 
             foreach ($orders as $order) {
                 $isReturned = (bool) $order['is_cancelled_or_returned'];
                 $pendingLabel = $isReturned ? 'PENDIENTE_CALCULO_DEVOLUCION' : 'DESCONOCIDO';
+                $cons = $order['consolidated'] ?? [];
 
                 fputcsv($handle, [
                     $order['order_id'],
-                    $order['account_nickname'] ?? 'Sin cuenta',
-                    $order['pack_id'] ?? $order['display_id'] ?? $order['order_id'],
-                    $order['shipping_id'] ?? '—',
+                    $safeText($order['account_nickname'] ?? 'Sin cuenta'),
+                    $safeText($order['pack_id'] ?? $order['display_id'] ?? $order['order_id']),
+                    $safeText($order['shipping_id'] ?? '—'),
                     $order['created_at'],
                     $order['channel_label'],
-                    $order['syscom_order_folio'] ?? '—',
-                    $order['title'],
-                    $order['sku'],
+                    $safeText($order['syscom_order_folio'] ?? '—'),
+                    $safeText($order['title']),
+                    $safeText($order['sku']),
                     $order['quantity'],
                     $order['physical_units'] ?? $order['quantity'],
                     $order['status'],
@@ -265,6 +283,13 @@ class ProfitabilityController extends Controller
                     $order['return_status'] ?? 'none',
                     $order['reconciliation_status'] ?? 'pending',
                     ($order['has_cross_month_adjustments'] ?? false) ? 'SI' : 'NO',
+                    $cons['quality_state'] ?? 'estimada',
+                    implode(' | ', $cons['pending_reasons'] ?? []),
+                    $fmtNullable($cons['buyer_refund_confirmed'] ?? null, 'SIN_CONFIRMAR'),
+                    $fmtNullable($cons['operating_profit_reconciled'] ?? null, 'PENDIENTE'),
+                    $fmtNullable($cons['definitive_loss'] ?? null, 'PENDIENTE'),
+                    $fmtNullable($cons['recoverable_merchandise_asset'] ?? null, 'PENDIENTE'),
+                    $fmtNullable($cons['reconciled_cashflow'] ?? null, 'PENDIENTE_EFECTIVO'),
                 ]);
             }
 

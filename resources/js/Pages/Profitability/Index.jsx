@@ -901,6 +901,95 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                     </div>
                 </div>
 
+                {/* CONCILIACIÓN ECONÓMICA CONSOLIDADA (PASO 3.3 — SYSCOM VS LLANTAS) */}
+                {metrics.consolidated?.all && (
+                    <div className="rounded-2xl border border-indigo-200/80 bg-white p-6 shadow-xs dark:border-indigo-900/50 dark:bg-neutral-900">
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-slate-100 pb-4 dark:border-neutral-800">
+                            <div>
+                                <h2 className="text-lg font-black text-slate-900 dark:text-white">
+                                    Conciliación Económica Consolidada (Syscom &amp; Llantas)
+                                </h2>
+                                <p className="text-xs text-slate-500 dark:text-neutral-400">
+                                    Cobertura conciliada: <strong>{metrics.consolidated.all.reconciled_orders_count} / {metrics.consolidated.all.total_orders_count}</strong> órdenes ({metrics.consolidated.all.coverage_pct}%).
+                                    Las órdenes incompletas se mantienen visibles con sus motivos pendientes.
+                                </p>
+                            </div>
+                            <span className={`inline-flex items-center rounded-full px-3 py-1 text-xs font-bold ${
+                                metrics.consolidated.all.has_incomplete_orders
+                                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                                    : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                            }`}>
+                                {metrics.consolidated.all.pending_orders_count} pendientes de conciliación
+                            </span>
+                        </div>
+
+                        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Ventas Originales</p>
+                                <p className="mt-1 text-lg font-black text-slate-900 dark:text-white">{formatMoney(metrics.consolidated.all.original_sales)}</p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Reembolsos Confirmados</p>
+                                <p className="mt-1 text-lg font-black text-rose-600 dark:text-rose-400">
+                                    {metrics.consolidated.all.confirmed_refunds !== null ? formatMoney(metrics.consolidated.all.confirmed_refunds) : 'Sin confirmar'}
+                                </p>
+                                <p className="text-[10px] text-slate-400">Cob: {metrics.consolidated.all.confirmed_refunds_coverage}/{metrics.consolidated.all.total_orders_count}</p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Utilidad Conciliada</p>
+                                <p className="mt-1 text-lg font-black text-emerald-600 dark:text-emerald-400">
+                                    {metrics.consolidated.all.reconciled_profit !== null ? formatMoney(metrics.consolidated.all.reconciled_profit) : 'Pendiente'}
+                                </p>
+                                <p className="text-[10px] text-slate-400">Cob: {metrics.consolidated.all.reconciled_profit_coverage}/{metrics.consolidated.all.total_orders_count}</p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Pérdidas Definitivas</p>
+                                <p className="mt-1 text-lg font-black text-rose-600 dark:text-rose-400">{formatMoney(metrics.consolidated.all.definitive_losses)}</p>
+                                <p className="text-[10px] text-slate-400">{metrics.consolidated.all.definitive_losses_count} órdenes</p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Capital Comprometido</p>
+                                <p className="mt-1 text-lg font-black text-amber-600 dark:text-amber-400">
+                                    {metrics.consolidated.all.committed_capital !== null ? formatMoney(metrics.consolidated.all.committed_capital) : 'Desconocido'}
+                                </p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Activo Recuperable</p>
+                                <p className="mt-1 text-lg font-black text-emerald-700 dark:text-emerald-400">
+                                    {metrics.consolidated.all.recoverable_merchandise_value !== null ? formatMoney(metrics.consolidated.all.recoverable_merchandise_value) : 'Pendiente'}
+                                </p>
+                                <p className="text-[10px] text-slate-400">Mercancía (no efectivo)</p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Recup. Prov. Pendientes</p>
+                                <p className="mt-1 text-lg font-black text-amber-600 dark:text-amber-400">
+                                    {metrics.consolidated.all.provider_recoveries_pending !== null ? formatMoney(metrics.consolidated.all.provider_recoveries_pending) : 'Desconocido'}
+                                </p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Recup. Prov. Aplicadas</p>
+                                <p className="mt-1 text-lg font-black text-sky-600 dark:text-sky-400">{formatMoney(metrics.consolidated.all.provider_recoveries_applied)}</p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Flujo Efectivo Conciliado</p>
+                                <p className="mt-1 text-lg font-black text-indigo-600 dark:text-indigo-400">
+                                    {metrics.consolidated.all.reconciled_cashflow !== null ? formatMoney(metrics.consolidated.all.reconciled_cashflow) : 'Pendiente'}
+                                </p>
+                                <p className="text-[10px] text-slate-400">Cob: {metrics.consolidated.all.reconciled_cashflow_coverage}/{metrics.consolidated.all.total_orders_count}</p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Syscom vs Llantas (Conc.)</p>
+                                <p className="mt-1 text-xs font-bold text-amber-700 dark:text-amber-400">
+                                    SYSCOM: {metrics.consolidated.syscom?.reconciled_orders_count ?? 0}/{metrics.consolidated.syscom?.total_orders_count ?? 0}
+                                </p>
+                                <p className="text-xs font-bold text-blue-700 dark:text-blue-400">
+                                    Llantas: {metrics.consolidated.llantas?.reconciled_orders_count ?? 0}/{metrics.consolidated.llantas?.total_orders_count ?? 0}
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+                )}
+
                 {/* SECCIÓN DEVOLUCIONES (SYSCOM & LLANTAS) */}
                 <div id="devoluciones" className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs dark:border-neutral-800 dark:bg-neutral-900">
                     <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-slate-100 pb-4 dark:border-neutral-800">

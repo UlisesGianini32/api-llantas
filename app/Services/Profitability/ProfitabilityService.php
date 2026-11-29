@@ -13,6 +13,7 @@ use App\Models\MeliOrderFinancialReconciliation;
 use App\Models\MeliOrderItem;
 use App\Models\MeliPublication;
 use App\Models\ProductoCompuesto;
+use App\Models\ReturnCase;
 use App\Models\SyscomMeliQueue;
 use App\Models\SyscomProduct;
 use App\Services\SyscomProductPricingService;
@@ -45,7 +46,9 @@ class ProfitabilityService
     protected ?float $cachedExchangeRate = null;
 
     public function __construct(
-        protected SyscomProductPricingService $syscomPricing
+        protected SyscomProductPricingService $syscomPricing,
+        protected ?OrderConsolidatedEconomicsService $consolidatedEconomics = null,
+        protected ?AccountingPeriodSummaryService $accountingPeriodSummary = null,
     ) {}
 
     /**
@@ -76,6 +79,18 @@ class ProfitabilityService
         // Sub-métricas por canal (SYSCOM vs Llantas) en el periodo
         $metrics['syscom'] = $this->aggregateChannelMetrics($data['periodSyscomOrders'] ?? collect());
         $metrics['llantas'] = $this->aggregateChannelMetrics($data['periodLlantasOrders'] ?? collect());
+
+        // Proyección económica consolidada (única fuente de cálculo PASO 3.3, sin duplicar fórmulas)
+        $econService = $this->consolidatedEconomics ?? app(OrderConsolidatedEconomicsService::class);
+        $metrics['consolidated'] = [
+            'all' => $econService->aggregateConsolidated($processedOrders->pluck('consolidated')->filter()->values()),
+            'syscom' => $econService->aggregateConsolidated(($data['periodSyscomOrders'] ?? collect())->pluck('consolidated')->filter()->values()),
+            'llantas' => $econService->aggregateConsolidated(($data['periodLlantasOrders'] ?? collect())->pluck('consolidated')->filter()->values()),
+        ];
+
+        $periodService = $this->accountingPeriodSummary ?? app(AccountingPeriodSummaryService::class);
+        $accountIdForPeriod = ($accountFilter !== 'all' && ctype_digit($accountFilter)) ? (int) $accountFilter : null;
+        $metrics['period_accounting'] = $periodService->summarizePeriod($startDate->format('Y-m'), $accountIdForPeriod);
         $metrics['channel_counts'] = $data['channelCounts'] ?? [
             'all' => $processedOrders->count(),
             'syscom' => 0,
@@ -483,7 +498,7 @@ class ProfitabilityService
 
         $accountNickname = $this->resolveAccountNickname($order);
 
-        return [
+        $row = [
             'id' => $order->id,
             'meli_account_id' => $order->meli_account_id !== null ? (int) $order->meli_account_id : null,
             'account_nickname' => $accountNickname,
@@ -556,6 +571,16 @@ class ProfitabilityService
             'unclassified_events_count' => $unclassifiedEventsCount,
             'has_incomplete_source_data' => $hasIncompleteSourceData,
         ];
+
+        $econService = $this->consolidatedEconomics ?? app(OrderConsolidatedEconomicsService::class);
+        $row['consolidated'] = $econService->consolidateOrder(
+            order: $order,
+            baseOrderData: $row,
+            reconciliation: $reconciliation,
+            orderReturnCases: $this->resolveReturnCasesForOrder($order),
+        );
+
+        return $row;
     }
 
     /**
@@ -1490,6 +1515,46 @@ class ProfitabilityService
         } catch (\Throwable) {
             $this->preloadedData['reconciliationsByOrderId'] = collect();
         }
+
+        try {
+            $orderIds = $orders->pluck('id')->filter()->values()->all();
+            if (! empty($orderIds) && Schema::hasTable('return_cases')) {
+                $rcRelations = ['items', 'movements'];
+                if (Schema::hasTable('return_case_item_inspections')) {
+                    $rcRelations[] = 'items.inspections';
+                }
+                $this->preloadedData['returnCasesByOrderId'] = ReturnCase::query()
+                    ->whereIn('meli_order_id', $orderIds)
+                    ->with($rcRelations)
+                    ->get()
+                    ->groupBy('meli_order_id');
+            } else {
+                $this->preloadedData['returnCasesByOrderId'] = collect();
+            }
+        } catch (\Throwable) {
+            $this->preloadedData['returnCasesByOrderId'] = collect();
+        }
+    }
+
+    /**
+     * @return Collection<int, ReturnCase>
+     */
+    protected function resolveReturnCasesForOrder(MeliOrder $order): Collection
+    {
+        if (isset($this->preloadedData['returnCasesByOrderId'])) {
+            return $this->preloadedData['returnCasesByOrderId']->get($order->id, collect());
+        }
+
+        if (! Schema::hasTable('return_cases')) {
+            return collect();
+        }
+
+        $relations = ['items', 'movements'];
+        if (Schema::hasTable('return_case_item_inspections')) {
+            $relations[] = 'items.inspections';
+        }
+
+        return ReturnCase::query()->where('meli_order_id', $order->id)->with($relations)->get();
     }
 
     protected function resolveFinancialReconciliation(MeliOrder $order): ?MeliOrderFinancialReconciliation
