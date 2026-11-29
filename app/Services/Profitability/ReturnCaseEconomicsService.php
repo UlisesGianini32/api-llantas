@@ -13,6 +13,32 @@ use Illuminate\Support\Facades\Schema;
 
 class ReturnCaseEconomicsService
 {
+    /** @var ?array<int, \Illuminate\Support\Collection<int, FinancialSourceEvent>> */
+    private ?array $preloadedBuyerRefundEvents = null;
+
+    /**
+     * Precarga en bloque los eventos autoritativos de reembolso al comprador para eliminar consultas N+1.
+     *
+     * @param  list<int>  $orderIds
+     */
+    public function preloadBuyerRefundEvents(array $orderIds): void
+    {
+        $this->preloadedBuyerRefundEvents = [];
+        if ($orderIds === [] || ! Schema::hasTable('financial_source_events')) {
+            return;
+        }
+
+        $grouped = FinancialSourceEvent::query()
+            ->whereIn('meli_order_id', $orderIds)
+            ->where('event_role', FinancialSourceEvent::ROLE_AUTHORITATIVE)
+            ->where('event_category', 'buyer_refund')
+            ->get()
+            ->groupBy('meli_order_id');
+
+        foreach ($orderIds as $oid) {
+            $this->preloadedBuyerRefundEvents[(int) $oid] = $grouped->get((int) $oid, collect());
+        }
+    }
     /**
      * Calcula el desglose económico completo de un expediente de devolución,
      * integrando el ledger financiero ML (PASO 3.1) en centavos enteros,
@@ -523,12 +549,18 @@ class ReturnCaseEconomicsService
             ];
         }
 
-        if ($order !== null && Schema::hasTable('financial_source_events')) {
-            $refundEvents = FinancialSourceEvent::query()
-                ->where('meli_order_id', $order->id)
-                ->where('event_role', FinancialSourceEvent::ROLE_AUTHORITATIVE)
-                ->where('event_category', 'buyer_refund')
-                ->get();
+        if ($order !== null) {
+            if ($this->preloadedBuyerRefundEvents !== null && array_key_exists((int) $order->id, $this->preloadedBuyerRefundEvents)) {
+                $refundEvents = $this->preloadedBuyerRefundEvents[(int) $order->id];
+            } elseif (Schema::hasTable('financial_source_events')) {
+                $refundEvents = FinancialSourceEvent::query()
+                    ->where('meli_order_id', $order->id)
+                    ->where('event_role', FinancialSourceEvent::ROLE_AUTHORITATIVE)
+                    ->where('event_category', 'buyer_refund')
+                    ->get();
+            } else {
+                $refundEvents = collect();
+            }
 
             if ($refundEvents->isNotEmpty()) {
                 return [

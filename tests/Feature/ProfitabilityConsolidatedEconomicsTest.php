@@ -293,8 +293,8 @@ class ProfitabilityConsolidatedEconomicsTest extends TestCase
         $acc2 = $this->createAccount($admin, 'CuentaDash2');
 
         // 2 órdenes Syscom compartiendo shipping_id en acc1 + 1 orden Llantas en acc2
-        $o1 = $this->createSyscomOrder($acc1, '9300000031', 1500.00, 900.00, 'paid', 'SHP-9300');
-        $o2 = $this->createSyscomOrder($acc1, '9300000032', 1500.00, null, 'paid', 'SHP-9300'); // costo desconocido -> incompleta!
+        $o1 = $this->createSyscomOrder($acc1, '9300000031', 1500.00, 900.00, 'paid', '459300');
+        $o2 = $this->createSyscomOrder($acc1, '9300000032', 1500.00, null, 'paid', '459300'); // costo desconocido -> incompleta!
 
         $llanta = Llanta::query()->create([
             'sku' => 'LL-9300000033',

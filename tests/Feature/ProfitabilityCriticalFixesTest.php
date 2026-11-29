@@ -277,41 +277,41 @@ class ProfitabilityCriticalFixesTest extends TestCase
         $orderPaidShip = MeliOrder::create([
             'meli_account_id' => $account->id,
             'order_id' => '400001',
-            'shipping_id' => 'SHIP-100',
+            'shipping_id' => '4500000100',
             'status' => 'paid',
             'shipping_status' => 'delivered',
-            'raw' => ['total_amount' => 2000.0, 'shipping' => ['id' => 'SHIP-100']],
+            'raw' => ['total_amount' => 2000.0, 'shipping' => ['id' => '4500000100']],
             'created_at' => now(),
         ]);
 
         $orderFreeShip = MeliOrder::create([
             'meli_account_id' => $account->id,
             'order_id' => '400002',
-            'shipping_id' => 'SHIP-FREE',
+            'shipping_id' => '4500000101',
             'status' => 'paid',
             'shipping_status' => 'delivered',
-            'raw' => ['total_amount' => 2000.0, 'shipping' => ['id' => 'SHIP-FREE']],
+            'raw' => ['total_amount' => 2000.0, 'shipping' => ['id' => '4500000101']],
             'created_at' => now(),
         ]);
 
         $orderErrorShip = MeliOrder::create([
             'meli_account_id' => $account->id,
             'order_id' => '400003',
-            'shipping_id' => 'SHIP-ERR',
+            'shipping_id' => '4500000103',
             'status' => 'paid',
             'shipping_status' => 'delivered',
-            'raw' => ['total_amount' => 2000.0, 'shipping' => ['id' => 'SHIP-ERR']],
+            'raw' => ['total_amount' => 2000.0, 'shipping' => ['id' => '4500000103']],
             'created_at' => now(),
         ]);
 
         Http::fake([
-            'https://api.mercadolibre.com/shipments/SHIP-100/costs' => Http::response([
+            'https://api.mercadolibre.com/shipments/4500000100/costs' => Http::response([
                 'senders' => [['cost' => 145.50]],
             ], 200),
-            'https://api.mercadolibre.com/shipments/SHIP-FREE/costs' => Http::response([
+            'https://api.mercadolibre.com/shipments/4500000101/costs' => Http::response([
                 'senders' => [['cost' => 0]],
             ], 200),
-            'https://api.mercadolibre.com/shipments/SHIP-ERR/costs' => Http::response([
+            'https://api.mercadolibre.com/shipments/4500000103/costs' => Http::response([
                 'message' => 'internal_error',
             ], 500),
         ]);
@@ -341,30 +341,30 @@ class ProfitabilityCriticalFixesTest extends TestCase
 
         // Simular que un re-sync de API falla sobre una orden que YA tenía costo confirmado: debe preservar 145.50
         Http::fake([
-            'https://api.mercadolibre.com/shipments/SHIP-100/costs' => Http::response(['message' => 'timeout'], 503),
+            'https://api.mercadolibre.com/shipments/4500000100/costs' => Http::response(['message' => 'timeout'], 503),
         ]);
-        $sync->syncShipmentForOrders($account, 'SHIP-100', [$orderPaidShip]);
+        $sync->syncShipmentForOrders($account, '4500000100', [$orderPaidShip]);
         $orderPaidShip->refresh();
         $this->assertSame('145.50', (string) $orderPaidShip->seller_shipping_cost);
         $this->assertSame(MeliOrderShippingCostSyncService::SOURCE_API_COSTS, $orderPaidShip->seller_shipping_cost_source);
 
         // Simular resincronización completa de la orden vía MeliOrderSyncService: NO debe borrar seller_shipping_cost
-        $orderPaidShip->forceFill(['shipping_raw' => ['id' => 'SHIP-100', 'seller_shipping_cost' => 145.50]])->save();
+        $orderPaidShip->forceFill(['shipping_raw' => ['id' => '4500000100', 'seller_shipping_cost' => 145.50]])->save();
         Http::fake([
             'https://api.mercadolibre.com/orders/400001' => Http::response([
                 'id' => 400001,
                 'status' => 'paid',
                 'total_amount' => 2000.0,
                 'date_created' => now()->toIso8601String(),
-                'shipping' => ['id' => 'SHIP-100'],
+                'shipping' => ['id' => '4500000100'],
                 'order_items' => [[
                     'quantity' => 1,
                     'unit_price' => 2000.0,
                     'item' => ['id' => 'MLM400001', 'title' => 'Llanta Test', 'seller_sku' => 'LL-400001'],
                 ]],
             ], 200),
-            'https://api.mercadolibre.com/shipments/SHIP-100' => Http::response([
-                'id' => 'SHIP-100',
+            'https://api.mercadolibre.com/shipments/4500000100' => Http::response([
+                'id' => '4500000100',
                 'status' => 'delivered',
                 'mode' => 'me2',
             ], 200),
@@ -416,13 +416,13 @@ class ProfitabilityCriticalFixesTest extends TestCase
             'income_tax_withholding_rate' => 2.5,
         ]);
 
-        // Dos órdenes en el mismo pack compartiendo shipping_id = PACK-SHIP-1 con envío total de $100.00
+        // Dos órdenes en el mismo pack compartiendo shipping_id = 4500000200 con envío total de $100.00
         // Orden A = $1000 (25%), Orden B = $3000 (75%) -> deben recibir $25.00 y $75.00 (suma exacta $100.00)
         $orderA = MeliOrder::create([
             'meli_account_id' => $account->id,
             'order_id' => '500001',
             'pack_id' => 'PACK-999',
-            'shipping_id' => 'PACK-SHIP-1',
+            'shipping_id' => '4500000200',
             'status' => 'paid',
             'shipping_status' => 'delivered',
             'seller_shipping_cost' => 100.00,
@@ -445,7 +445,7 @@ class ProfitabilityCriticalFixesTest extends TestCase
             'meli_account_id' => $account->id,
             'order_id' => '500002',
             'pack_id' => 'PACK-999',
-            'shipping_id' => 'PACK-SHIP-1',
+            'shipping_id' => '4500000200',
             'status' => 'paid',
             'shipping_status' => 'delivered',
             'seller_shipping_cost' => 100.00,
@@ -602,12 +602,12 @@ class ProfitabilityCriticalFixesTest extends TestCase
         $order1 = MeliOrder::create([
             'meli_account_id' => $acc1->id,
             'order_id' => '700001',
-            'shipping_id' => 'SHIP-NO-HTTP-1',
+            'shipping_id' => '4500000300',
             'status' => 'paid',
             'shipping_status' => 'delivered',
             'syscom_order_folio' => 'SYS-701',
             'syscom_order_raw' => ['resumen' => ['total' => 500.0]],
-            'raw' => ['total_amount' => 1000.0, 'shipping' => ['id' => 'SHIP-NO-HTTP-1']],
+            'raw' => ['total_amount' => 1000.0, 'shipping' => ['id' => '4500000300']],
             'created_at' => now(),
         ]);
         MeliOrderItem::create([
@@ -684,7 +684,7 @@ class ProfitabilityCriticalFixesTest extends TestCase
             'meli_account_id' => $acc->id,
             'order_id' => '800001',
             'pack_id' => 'PACK-INV-1',
-            'shipping_id' => 'SHIP-INV-1',
+            'shipping_id' => '4500000400',
             'status' => 'paid',
             'shipping_status' => 'delivered',
             'seller_shipping_cost' => 100.00,
@@ -708,7 +708,7 @@ class ProfitabilityCriticalFixesTest extends TestCase
             'meli_account_id' => $acc->id,
             'order_id' => '800002',
             'pack_id' => 'PACK-INV-1',
-            'shipping_id' => 'SHIP-INV-1',
+            'shipping_id' => '4500000400',
             'status' => 'paid',
             'shipping_status' => 'delivered',
             'seller_shipping_cost' => 100.00,
@@ -752,7 +752,7 @@ class ProfitabilityCriticalFixesTest extends TestCase
         $order = MeliOrder::create([
             'meli_account_id' => $accSinPerfil->id,
             'order_id' => '900001',
-            'shipping_id' => 'SHIP-ERR-AGG',
+            'shipping_id' => '4500000102',
             'seller_shipping_cost' => null,
             'seller_shipping_cost_source' => MeliOrderShippingCostSyncService::SOURCE_API_ERROR,
             'status' => 'paid',

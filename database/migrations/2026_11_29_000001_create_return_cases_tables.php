@@ -106,7 +106,7 @@ return new class extends Migration
                 $table->string('reference_folio', 80)->nullable();
                 $table->string('reason', 255);
                 $table->foreignId('user_id')->nullable()->constrained('users')->nullOnDelete();
-                $table->timestamp('occurred_at')->index();
+                $table->timestamp('occurred_at')->useCurrent()->index();
                 $table->json('meta')->nullable();
                 $table->timestamps();
 

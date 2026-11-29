@@ -232,8 +232,12 @@ class ProfitabilityService
 
         $allOrders = $query->orderByDesc('created_at')->get();
 
-        // Precarga en bloque (catálogos, cuentas, perfiles fiscales y envíos compartidos)
+        // Precarga en bloque (catálogos, cuentas, perfiles fiscales, envíos compartidos y evidencia financiera consolidada)
         $this->preloadRelationsForOrders($allOrders);
+        if ($this->consolidatedEconomics === null) {
+            $this->consolidatedEconomics = app(OrderConsolidatedEconomicsService::class);
+        }
+        $this->consolidatedEconomics->preloadForOrders($allOrders->pluck('id')->map(fn ($id) => (int) $id)->values()->all());
 
         $allProcessed = $allOrders->map(function (MeliOrder $order) use ($fallbackFeePct) {
             try {

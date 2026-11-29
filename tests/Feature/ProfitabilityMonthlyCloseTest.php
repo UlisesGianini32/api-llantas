@@ -78,7 +78,7 @@ class ProfitabilityMonthlyCloseTest extends TestCase
             'meli_account_id' => $account->id,
             'order_id' => $orderId,
             'status' => $status,
-            'shipping_id' => 'SHP-'.$orderId,
+            'shipping_id' => '45'.$orderId,
             'shipping_status' => $status === 'cancelled' ? 'returned' : 'delivered',
             'syscom_order_folio' => 'SYS-'.$orderId,
             'syscom_order_raw' => ['resumen' => ['total' => $syscomCost]],
@@ -156,7 +156,7 @@ class ProfitabilityMonthlyCloseTest extends TestCase
             'meli_account_id' => $account->id,
             'order_id' => $orderId,
             'status' => 'paid',
-            'shipping_id' => 'SHP-'.$orderId,
+            'shipping_id' => '45'.$orderId,
             'shipping_status' => 'delivered',
             'raw' => [
                 'id' => (int) $orderId,

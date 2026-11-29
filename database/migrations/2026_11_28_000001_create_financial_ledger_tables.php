@@ -35,7 +35,7 @@ return new class extends Migration
 
                 $table->timestamp('event_date')->nullable()->index();
                 $table->string('accounting_period', 7)->nullable()->index();
-                $table->timestamp('observed_at')->index();
+                $table->timestamp('observed_at')->useCurrent()->index();
 
                 $table->string('reconciliation_status', 32)->default('observed')->index();
                 $table->unsignedInteger('revision_number')->default(1);
@@ -118,7 +118,7 @@ return new class extends Migration
                 $table->unsignedInteger('errors_count')->default(0);
                 $table->json('options')->nullable();
                 $table->json('notes')->nullable();
-                $table->timestamp('started_at');
+                $table->timestamp('started_at')->useCurrent();
                 $table->timestamp('finished_at')->nullable();
                 $table->timestamps();
             });

@@ -42,9 +42,40 @@ class OrderConsolidatedEconomicsService
         self::QUALITY_REABIERTA_AJUSTES => 'Reabierta por ajustes posteriores',
     ];
 
+    /** @var ?array<int, bool> */
+    private ?array $preloadedCashSettlementOrders = null;
+
     public function __construct(
         private readonly ReturnCaseEconomicsService $returnCaseEconomics,
     ) {}
+
+    /**
+     * Precarga en bloque evidencia de liquidación de efectivo y eventos de reembolso para eliminar N+1.
+     *
+     * @param  list<int>  $orderIds
+     */
+    public function preloadForOrders(array $orderIds): void
+    {
+        $this->returnCaseEconomics->preloadBuyerRefundEvents($orderIds);
+        $this->preloadedCashSettlementOrders = [];
+
+        if ($orderIds === [] || ! Schema::hasTable('financial_source_events')) {
+            return;
+        }
+
+        $matched = FinancialSourceEvent::query()
+            ->whereIn('meli_order_id', $orderIds)
+            ->whereIn('source', ['mp_release_report', 'mp_settlement_report'])
+            ->whereIn('event_category', ['cash_release', 'buyer_refund', 'cash_settlement'])
+            ->distinct()
+            ->pluck('meli_order_id')
+            ->all();
+
+        $matchedMap = array_flip(array_map('intval', $matched));
+        foreach ($orderIds as $oid) {
+            $this->preloadedCashSettlementOrders[(int) $oid] = isset($matchedMap[(int) $oid]);
+        }
+    }
 
     /**
      * Proyección económica consolidada de una orden (única fuente de cálculo en centavos enteros).
@@ -367,6 +398,10 @@ class OrderConsolidatedEconomicsService
         $meta = is_array($reconciliation?->summary_meta) ? $reconciliation->summary_meta : [];
         if ((bool) ($meta['cash_settlement_confirmed'] ?? false)) {
             return true;
+        }
+
+        if ($this->preloadedCashSettlementOrders !== null && array_key_exists((int) $order->id, $this->preloadedCashSettlementOrders)) {
+            return $this->preloadedCashSettlementOrders[(int) $order->id];
         }
 
         if (! Schema::hasTable('financial_source_events')) {

@@ -15,7 +15,7 @@ return new class extends Migration
                 $table->foreignId('meli_account_id')->constrained('meli_accounts')->cascadeOnDelete();
                 $table->foreignId('return_case_id')->constrained('return_cases')->cascadeOnDelete();
                 $table->foreignId('return_case_item_id')->constrained('return_case_items')->cascadeOnDelete();
-                $table->foreignId('return_case_item_inspection_id')->nullable()->constrained('return_case_item_inspections')->nullOnDelete();
+                $table->foreignId('return_case_item_inspection_id')->nullable()->constrained('return_case_item_inspections', 'id', 'fk_rml_rc_item_insp')->nullOnDelete();
 
                 $table->string('channel', 24)->index();
                 $table->string('sku', 120)->nullable()->index();
@@ -61,7 +61,7 @@ return new class extends Migration
         if (! Schema::hasTable('recovered_lot_consumptions')) {
             Schema::create('recovered_lot_consumptions', function (Blueprint $table): void {
                 $table->id();
-                $table->foreignId('recovered_merchandise_lot_id')->constrained('recovered_merchandise_lots')->cascadeOnDelete();
+                $table->foreignId('recovered_merchandise_lot_id')->constrained('recovered_merchandise_lots', 'id', 'fk_rlc_rml')->cascadeOnDelete();
                 $table->foreignId('meli_account_id')->constrained('meli_accounts')->cascadeOnDelete();
                 $table->foreignId('meli_order_id')->nullable()->constrained('meli_orders')->nullOnDelete();
                 $table->string('external_sale_ref', 120)->index();
@@ -75,7 +75,7 @@ return new class extends Migration
                 $table->string('currency_id', 8)->default('MXN');
 
                 $table->foreignId('user_id')->nullable()->constrained('users')->nullOnDelete();
-                $table->timestamp('consumed_at')->index();
+                $table->timestamp('consumed_at')->useCurrent()->index();
                 $table->string('reason', 255)->nullable();
                 $table->timestamps();
             });

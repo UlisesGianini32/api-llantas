@@ -700,8 +700,10 @@ class ProfitabilityFinancialLedgerTest extends TestCase
         [$curr2, $src2] = $normalizer->resolveCurrency(null, $orderNoCurrency, $account);
         $this->assertSame(['MXN', 'inferred_site_mlm'], [$curr2, $src2]);
 
-        // Verificar reversibilidad de la migración del ledger (down + up)
+        // Verificar reversibilidad de la migración del ledger (respetando orden inverso de FKs en MariaDB)
+        $mpMigration = require database_path('migrations/2026_11_29_000002_create_mp_report_imports_tables.php');
         $migration = require database_path('migrations/2026_11_28_000001_create_financial_ledger_tables.php');
+        $mpMigration->down();
         $migration->down();
 
         $this->assertFalse(Schema::hasTable('financial_sync_runs'));
@@ -714,6 +716,7 @@ class ProfitabilityFinancialLedgerTest extends TestCase
         $this->assertSame(1, $summaryWithoutLedger['metrics']['total_orders_count']);
 
         $migration->up();
+        $mpMigration->up();
 
         $this->assertTrue(Schema::hasTable('financial_sync_runs'));
         $this->assertTrue(Schema::hasTable('meli_order_financial_reconciliations'));
