@@ -29,12 +29,17 @@ El agotamiento de memoria (`Allowed memory size of 268435456 bytes exhausted` en
   - Proyección mínima de 8 columnas (`id`, `syscom_producto_id`, `modelo`, `stock_hermosillo`, `total_existencia`, `precio_lista`, `precio_especial`, `precio_descuento`), sin cargar `raw_list`, `raw_detail` ni `descripcion`.
   - Actualización directa por `DB::table('syscom_products')->where('id', ...)->update(...)` y liberación inmediata de cada payload (`unset` + `gc_collect_cycles()`).
   - Preserva lotes de hasta 300 IDs, reglas de stock Hermosillo y conservación de stock/precios previos cuando la API omite un producto.
-- **Estado durable de recuperación sin migraciones ni jobs de cola:**
-  - Al detectar cambios en un producto, marca `syscom_meli_queues.last_stock_synced_at = null` (y `last_price_synced_at = null` si cambió el precio) por lote.
-  - Al finalizar la fase SYSCOM, consulta `MeliSyncService::countPendingSyscomPublications($userId)` para detectar publicaciones pendientes (`last_stock_synced_at IS NULL` o `syscom_products.last_synced_at > syscom_meli_queues.last_stock_synced_at`) e invocar la fase ML **incluso cuando `changed === 0`**.
+- **Estado durable de recuperación sin migraciones ni jobs de cola (R4.4 + R4.4.1):**
+  - La actualización de `syscom_products` y el marcado de pendientes en `syscom_meli_queues` (`last_stock_synced_at = null` ante cambio de stock, `last_price_synced_at = null` ante cambio de precio) ocurren **atómicamente en `DB::transaction()`** sobre **todas las cuentas** que comparten ese producto (incluso si se usa `--user_id`).
+  - Los productos sin cambios actualizan `syscom_products.last_synced_at` sin limpiar timestamps de `syscom_meli_queues`, evitando barridos completos innecesarios cada hora.
+  - La detección de pendientes evalúa `last_stock_synced_at IS NULL OR last_price_synced_at IS NULL`.
+  - Si alguna publicación falla durante `--sync-ml-only` o `--force-sync-ml`, ambos timestamps se limpian explícitamente para que quede pendiente en la siguiente corrida.
+  - Extracción de precios con fallback bajo demanda a `raw_list` únicamente cuando algún campo de precio viene en `0` tanto en la API como en la columna local, preservando paridad exacta con `SyscomPrecioExtractor`.
+  - Contabilización explícita de omitidas (`omitidas_sin_usuario`, `omitidas_sin_producto`, `omitidas_precio_invalido`): si existen fallidas u omitidas no procesables, el comando advierte **recuperación incompleta** y devuelve código de error.
 - **Nuevas opciones CLI explícitas de recuperación:**
-  - `--sync-ml-only`: omite la API de SYSCOM y reconcilia directamente las publicaciones SYSCOM en Mercado Libre (ideal para recuperar los 712 productos ya actualizados en BD).
+  - `--sync-ml-only`: omite la API de SYSCOM y reconcilia directamente las publicaciones SYSCOM en Mercado Libre.
   - `--force-sync-ml`: fuerza la fase ML completa tras SYSCOM aunque `changed === 0`.
+  - `--force-put`: ignora el skip no-op basado en `meli_publications.raw` y envía `PUT` autoritativo a Mercado Libre (recomendado cuando se sospeche que el snapshot local esté desactualizado).
   - `--ml-chunk=100`: tamaño de lote de publicaciones en fase ML (`1..250`).
 
 ### B. `app/Services/MeliSyncService.php`
@@ -115,7 +120,12 @@ Ejecutar con el límite estándar de **128 MiB** (sin subir `memory_limit`) y co
 cd /var/www/vhosts/mrpoolhmo.com/httpdocs
 
 # 1. Reconciliar directamente las publicaciones SYSCOM ya actualizadas en BD sin re-consultar SYSCOM API
+#    (usa el snapshot local meli_publications.raw para omitir publicaciones ya alineadas)
 /opt/plesk/php/8.4/bin/php -d memory_limit=128M artisan syscom:sync-stock-fast --sync-ml-only --ml-chunk=100
+
+# 1b. Si se sospecha que meli_publications.raw está desactualizado respecto a ML real
+#     (por cambios manuales en ML o fallos previos), usar --force-put para enviar PUT autoritativo:
+/opt/plesk/php/8.4/bin/php -d memory_limit=128M artisan syscom:sync-stock-fast --sync-ml-only --force-put --ml-chunk=100
 
 # 2. (Opcional) Verificar una corrida completa normal con límite estricto de 128 MiB
 /opt/plesk/php/8.4/bin/php -d memory_limit=128M artisan syscom:sync-stock-fast --chunk=150 --ml-chunk=100

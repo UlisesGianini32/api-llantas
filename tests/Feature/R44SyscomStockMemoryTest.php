@@ -170,6 +170,7 @@ class R44SyscomStockMemoryTest extends TestCase
             'price_scope' => 'llanta',
             'price_mode' => 'auto',
             'last_stock_synced_at' => now()->addMinute(), // ya sincronizada previamente
+            'last_price_synced_at' => now()->addMinute(),
         ]);
 
         MeliPublication::create([
@@ -292,6 +293,7 @@ class R44SyscomStockMemoryTest extends TestCase
             'price_scope' => 'llanta',
             'price_mode' => 'auto',
             'last_stock_synced_at' => now()->subHour(),
+            'last_price_synced_at' => now()->subHour(),
         ]);
         $q2 = SyscomMeliQueue::create([
             'user_id' => $user->id,
@@ -301,6 +303,7 @@ class R44SyscomStockMemoryTest extends TestCase
             'price_scope' => 'llanta',
             'price_mode' => 'auto',
             'last_stock_synced_at' => now()->subHour(),
+            'last_price_synced_at' => now()->subHour(),
         ]);
 
         // Ambas respuestas SYSCOM devuelven stock nuevo = 9
@@ -451,6 +454,7 @@ class R44SyscomStockMemoryTest extends TestCase
                 'price_mode' => 'manual',
                 'desired_price' => 2500.00,
                 'last_stock_synced_at' => $now,
+                'last_price_synced_at' => $now,
                 'created_at' => $now,
                 'updated_at' => $now,
             ];
@@ -522,6 +526,412 @@ class R44SyscomStockMemoryTest extends TestCase
         $this->assertLessThan(96.0, $peakMiB, sprintf('Pico de memoria demasiado alto: %.2f MiB', $peakMiB));
         $this->assertSame(0, DB::table('jobs')->count());
         $this->assertSame(0, DB::table('inventory_movements')->count());
+    }
+
+    public function test_unchanged_hourly_sync_does_not_mark_publications_pending_and_price_pending_is_detected(): void
+    {
+        $user = $this->createMeliUser('hourly@example.com', '139184271', 'token-hourly');
+
+        // Producto A: sin cambios, ya sincronizado (stock y precio con timestamps válidos)
+        $pA = SyscomProduct::create([
+            'syscom_producto_id' => 600001,
+            'modelo' => 'UNCHANGED-A',
+            'stock_hermosillo' => 5,
+            'total_existencia' => 5,
+            'precio_lista' => 100.00,
+            'precio_especial' => 90.00,
+            'precio_descuento' => 80.00,
+            'last_synced_at' => now()->subHour(),
+        ]);
+        $qA = SyscomMeliQueue::create([
+            'user_id' => $user->id,
+            'syscom_product_id' => $pA->id,
+            'syscom_producto_id' => $pA->syscom_producto_id,
+            'mlm' => 'MLM-UNCHANGED-A',
+            'price_scope' => 'llanta',
+            'price_mode' => 'auto',
+            'last_stock_synced_at' => now()->subMinutes(30),
+            'last_price_synced_at' => now()->subMinutes(30),
+        ]);
+
+        // Producto B: sin cambios en esta corrida, pero con last_price_synced_at = NULL (pendiente de precio)
+        $pB = SyscomProduct::create([
+            'syscom_producto_id' => 600002,
+            'modelo' => 'PRICE-PEND-B',
+            'stock_hermosillo' => 5,
+            'total_existencia' => 5,
+            'precio_lista' => 100.00,
+            'precio_especial' => 90.00,
+            'precio_descuento' => 80.00,
+            'last_synced_at' => now()->subHour(),
+        ]);
+        $qB = SyscomMeliQueue::create([
+            'user_id' => $user->id,
+            'syscom_product_id' => $pB->id,
+            'syscom_producto_id' => $pB->syscom_producto_id,
+            'mlm' => 'MLM-PRICE-PEND-B',
+            'price_scope' => 'llanta',
+            'price_mode' => 'auto',
+            'last_stock_synced_at' => now()->subMinutes(30),
+            'last_price_synced_at' => null,
+        ]);
+
+        // API devuelve exactamente los mismos valores (changed = 0)
+        $this->mockSyscomApi(static fn (): array => [
+            [
+                'producto_id' => 600001,
+                'total_existencia' => 5,
+                'existencia' => ['detalle' => [['codigo' => '26', 'nombre' => 'Hermosillo', 'cantidad' => 5]]],
+                'precios' => ['precio_lista' => 100, 'precio_especial' => 90, 'precio_descuento' => 80],
+            ],
+            [
+                'producto_id' => 600002,
+                'total_existencia' => 5,
+                'existencia' => ['detalle' => [['codigo' => '26', 'nombre' => 'Hermosillo', 'cantidad' => 5]]],
+                'precios' => ['precio_lista' => 100, 'precio_especial' => 90, 'precio_descuento' => 80],
+            ],
+        ]);
+
+        $this->bindFakeMeliSyncService(static fn (string $mlm, array $body): Response => new Response(
+            200,
+            ['Content-Type' => 'application/json'],
+            json_encode(['id' => $mlm, 'price' => $body['price'], 'available_quantity' => $body['available_quantity'], 'status' => 'active'])
+        ));
+
+        // Corrida 1: SOLO MLM-PRICE-PEND-B debe enviarse a ML (MLM-UNCHANGED-A NO debe considerarse pendiente aunque last_synced_at avanzó)
+        $this->artisan('syscom:sync-stock-fast', ['--chunk' => 100])
+            ->assertSuccessful();
+
+        $sentMlms = array_map(static fn (array $e): string => basename((string) $e['request']->getUri()), $this->httpHistory);
+        $this->assertSame(['MLM-PRICE-PEND-B'], $sentMlms);
+        $this->assertNotNull($qB->fresh()->last_price_synced_at);
+
+        // Corrida 2 (siguiente hora sin cambios): CERO pendientes y CERO llamadas a ML
+        $this->httpHistory = [];
+        $this->artisan('syscom:sync-stock-fast', ['--chunk' => 100])
+            ->assertSuccessful()
+            ->expectsOutputToContain('no hubo cambios nuevos ni publicaciones pendientes');
+
+        $this->assertCount(0, $this->httpHistory);
+    }
+
+    public function test_local_product_update_and_pending_queue_mark_are_atomic_on_interruption(): void
+    {
+        $user = $this->createMeliUser('atomic@example.com', '139184271', 'token-atomic');
+        $product = SyscomProduct::create([
+            'syscom_producto_id' => 610001,
+            'modelo' => 'ATOMIC-1',
+            'stock_hermosillo' => 3,
+            'total_existencia' => 3,
+            'precio_lista' => 100.00,
+            'precio_especial' => 90.00,
+            'precio_descuento' => 80.00,
+        ]);
+        $queue = SyscomMeliQueue::create([
+            'user_id' => $user->id,
+            'syscom_product_id' => $product->id,
+            'syscom_producto_id' => $product->syscom_producto_id,
+            'mlm' => 'MLM-ATOMIC-1',
+            'price_scope' => 'llanta',
+            'price_mode' => 'auto',
+            'last_stock_synced_at' => now()->subHour(),
+            'last_price_synced_at' => now()->subHour(),
+        ]);
+
+        // Simular fallo/interrupción en el UPDATE de syscom_meli_queues mediante trigger SQLite
+        DB::unprepared("CREATE TRIGGER fail_queue_mark BEFORE UPDATE ON syscom_meli_queues BEGIN SELECT RAISE(ABORT, 'simulated interruption marking pending'); END;");
+
+        $this->mockSyscomApi(static fn (): array => [[
+            'producto_id' => 610001,
+            'total_existencia' => 99,
+            'existencia' => ['detalle' => [['codigo' => '26', 'nombre' => 'Hermosillo', 'cantidad' => 99]]],
+            'precios' => ['precio_lista' => 100, 'precio_especial' => 90, 'precio_descuento' => 80],
+        ]]);
+
+        $this->bindFakeMeliSyncService(static fn (string $mlm, array $body): Response => new Response(200, [], '{}'));
+
+        $thrown = false;
+        try {
+            $this->artisan('syscom:sync-stock-fast', ['--chunk' => 100, '--no-sync-ml' => true]);
+        } catch (\Throwable $e) {
+            $thrown = str_contains($e->getMessage(), 'simulated interruption marking pending');
+        } finally {
+            DB::unprepared('DROP TRIGGER IF EXISTS fail_queue_mark;');
+        }
+
+        $this->assertTrue($thrown, 'Se esperaba excepción simulada durante el marcado de pendientes.');
+        // Rollback atómico: syscom_products conserva stock=3 porque no se pudo marcar el pendiente
+        $this->assertSame(3, (int) $product->fresh()->stock_hermosillo);
+        $this->assertNotNull($queue->fresh()->last_stock_synced_at);
+    }
+
+    public function test_failed_publication_during_sync_ml_only_clears_previous_valid_timestamps(): void
+    {
+        $user = $this->createMeliUser('failonly@example.com', '139184271', 'token-failonly');
+        $product = SyscomProduct::create([
+            'syscom_producto_id' => 620001,
+            'modelo' => 'FAIL-ONLY-1',
+            'stock_hermosillo' => 10,
+            'total_existencia' => 10,
+            'precio_lista' => 100.00,
+            'precio_especial' => 90.00,
+            'precio_descuento' => 80.00,
+        ]);
+        $queue = SyscomMeliQueue::create([
+            'user_id' => $user->id,
+            'syscom_product_id' => $product->id,
+            'syscom_producto_id' => $product->syscom_producto_id,
+            'mlm' => 'MLM-FAIL-ONLY-1',
+            'price_scope' => 'llanta',
+            'price_mode' => 'manual',
+            'desired_price' => 1500.00,
+            // Tenía timestamps previos válidos
+            'last_stock_synced_at' => now()->subMinutes(10),
+            'last_price_synced_at' => now()->subMinutes(10),
+        ]);
+
+        $syscomMock = Mockery::mock(SyscomApiService::class);
+        $syscomMock->shouldReceive('getTipoCambioMxn')->andReturn(18.0);
+        $this->app->instance(SyscomApiService::class, $syscomMock);
+
+        $this->bindFakeMeliSyncService(static fn (): Response => new Response(502, [], 'Bad Gateway'));
+
+        $this->artisan('syscom:sync-stock-fast', ['--sync-ml-only' => true])
+            ->assertFailed();
+
+        // Al fallar durante --sync-ml-only, ambos timestamps se limpian para quedar pendiente
+        $queue->refresh();
+        $this->assertNull($queue->last_stock_synced_at);
+        $this->assertNull($queue->last_price_synced_at);
+        $this->assertSame(1, app(MeliSyncService::class)->countPendingSyscomPublications());
+    }
+
+    public function test_price_extraction_preserves_raw_list_fallback_parity_without_loading_raw_list_normally(): void
+    {
+        $user = $this->createMeliUser('prices@example.com', '139184271', 'token-prices');
+
+        // Producto con columnas de precio en 0 en BD, pero raw_list trae precio_descuento y precio_lista
+        $product = SyscomProduct::create([
+            'syscom_producto_id' => 630001,
+            'modelo' => 'RAW-FALLBACK-1',
+            'stock_hermosillo' => 4,
+            'total_existencia' => 4,
+            'precio_lista' => 0,
+            'precio_especial' => 0,
+            'precio_descuento' => 0,
+            'raw_list' => [
+                'precios' => [
+                    'precio_lista' => '150.00',
+                    'precio_especial' => '130.00',
+                    'precio_descuento' => '115.50',
+                ],
+            ],
+        ]);
+        SyscomMeliQueue::create([
+            'user_id' => $user->id,
+            'syscom_product_id' => $product->id,
+            'syscom_producto_id' => $product->syscom_producto_id,
+            'mlm' => 'MLM-RAW-FALLBACK-1',
+            'price_scope' => 'llanta',
+            'price_mode' => 'auto',
+        ]);
+
+        // La API solo devuelve precio_especial (omite lista y descuento)
+        $this->mockSyscomApi(static fn (): array => [[
+            'producto_id' => 630001,
+            'total_existencia' => 4,
+            'existencia' => ['detalle' => [['codigo' => '26', 'nombre' => 'Hermosillo', 'cantidad' => 4]]],
+            'precios' => ['precio_especial' => '128.00'],
+        ]]);
+
+        $this->bindFakeMeliSyncService(static fn (string $mlm, array $body): Response => new Response(
+            200,
+            ['Content-Type' => 'application/json'],
+            json_encode(['id' => $mlm, 'price' => $body['price'], 'available_quantity' => $body['available_quantity'], 'status' => 'active'])
+        ));
+
+        $this->artisan('syscom:sync-stock-fast', ['--chunk' => 100, '--no-sync-ml' => true])
+            ->assertSuccessful();
+
+        $product->refresh();
+        // Respeta precio_especial nuevo del detalle (128.00) y recupera lista (150.00) y descuento (115.50) desde raw_list
+        $this->assertSame('150.00', number_format((float) $product->precio_lista, 2, '.', ''));
+        $this->assertSame('128.00', number_format((float) $product->precio_especial, 2, '.', ''));
+        $this->assertSame('115.50', number_format((float) $product->precio_descuento, 2, '.', ''));
+    }
+
+    public function test_unprocessed_publications_are_counted_explicitly_and_mark_recovery_incomplete(): void
+    {
+        $validUser = $this->createMeliUser('valid@example.com', '139184271', 'token-valid');
+        $noTokenUser = User::create([
+            'name' => 'Sin Token',
+            'email' => 'notoken@example.com',
+            'password' => bcrypt('test-only'),
+            'meli_id' => '111222',
+            'access_token' => null,
+        ]);
+
+        $zeroPriceProduct = SyscomProduct::create([
+            'syscom_producto_id' => 640001,
+            'modelo' => 'ZERO-PRICE',
+            'stock_hermosillo' => 5,
+            'total_existencia' => 5,
+            'precio_lista' => 0,
+            'precio_especial' => 0,
+            'precio_descuento' => 0,
+        ]);
+
+        // 1. Usuario sin token
+        SyscomMeliQueue::create([
+            'user_id' => $noTokenUser->id,
+            'syscom_product_id' => $zeroPriceProduct->id,
+            'syscom_producto_id' => $zeroPriceProduct->syscom_producto_id,
+            'mlm' => 'MLM-NO-TOKEN',
+            'price_scope' => 'llanta',
+            'price_mode' => 'manual',
+            'desired_price' => 500,
+        ]);
+        // 2. Producto inexistente
+        SyscomMeliQueue::create([
+            'user_id' => $validUser->id,
+            'syscom_product_id' => 999999,
+            'syscom_producto_id' => 999999,
+            'mlm' => 'MLM-NO-PROD',
+            'price_scope' => 'llanta',
+            'price_mode' => 'manual',
+            'desired_price' => 500,
+        ]);
+        // 3. Precio inválido (0)
+        SyscomMeliQueue::create([
+            'user_id' => $validUser->id,
+            'syscom_product_id' => $zeroPriceProduct->id,
+            'syscom_producto_id' => $zeroPriceProduct->syscom_producto_id,
+            'mlm' => 'MLM-ZERO-PRICE',
+            'price_scope' => 'llanta',
+            'price_mode' => 'auto',
+        ]);
+
+        $syscomMock = Mockery::mock(SyscomApiService::class);
+        $syscomMock->shouldReceive('getTipoCambioMxn')->andReturn(18.0);
+        $this->app->instance(SyscomApiService::class, $syscomMock);
+
+        $this->bindFakeMeliSyncService(static fn (): Response => new Response(200, [], '{}'));
+
+        $this->artisan('syscom:sync-stock-fast', ['--sync-ml-only' => true])
+            ->assertFailed()
+            ->expectsOutputToContain('omitidas_sin_usuario=1, omitidas_sin_producto=1, omitidas_precio_invalido=1')
+            ->expectsOutputToContain('Recuperación ML INCOMPLETA');
+    }
+
+    public function test_shared_product_across_accounts_preserves_pending_for_other_account_when_user_id_is_filtered(): void
+    {
+        $user1 = $this->createMeliUser('shared1@example.com', '139184271', 'token-s1');
+        $user2 = $this->createMeliUser('shared2@example.com', '999888777', 'token-s2');
+
+        $product = SyscomProduct::create([
+            'syscom_producto_id' => 650001,
+            'modelo' => 'SHARED-1',
+            'stock_hermosillo' => 2,
+            'total_existencia' => 2,
+            'precio_lista' => 100.00,
+            'precio_especial' => 90.00,
+            'precio_descuento' => 80.00,
+        ]);
+
+        $q1 = SyscomMeliQueue::create([
+            'user_id' => $user1->id,
+            'syscom_product_id' => $product->id,
+            'syscom_producto_id' => $product->syscom_producto_id,
+            'mlm' => 'MLM-SHARED-U1',
+            'price_scope' => 'llanta',
+            'price_mode' => 'manual',
+            'desired_price' => 1000.00,
+            'last_stock_synced_at' => now()->subHour(),
+            'last_price_synced_at' => now()->subHour(),
+        ]);
+        $q2 = SyscomMeliQueue::create([
+            'user_id' => $user2->id,
+            'syscom_product_id' => $product->id,
+            'syscom_producto_id' => $product->syscom_producto_id,
+            'mlm' => 'MLM-SHARED-U2',
+            'price_scope' => 'llanta',
+            'price_mode' => 'manual',
+            'desired_price' => 1100.00,
+            'last_stock_synced_at' => now()->subHour(),
+            'last_price_synced_at' => now()->subHour(),
+        ]);
+
+        $this->mockSyscomApi(static fn (): array => [[
+            'producto_id' => 650001,
+            'total_existencia' => 9,
+            'existencia' => ['detalle' => [['codigo' => '26', 'nombre' => 'Hermosillo', 'cantidad' => 9]]],
+            'precios' => ['precio_lista' => 100, 'precio_especial' => 90, 'precio_descuento' => 80],
+        ]]);
+
+        $this->bindFakeMeliSyncService(static fn (string $mlm, array $body): Response => new Response(
+            200,
+            ['Content-Type' => 'application/json'],
+            json_encode(['id' => $mlm, 'price' => $body['price'], 'available_quantity' => $body['available_quantity'], 'status' => 'active'])
+        ));
+
+        // Corrida filtrada por --user_id=$user1->id: sincroniza user1, pero DEJA pendiente a user2
+        $this->artisan('syscom:sync-stock-fast', ['--user_id' => $user1->id, '--chunk' => 100])
+            ->assertSuccessful();
+
+        $this->assertNotNull($q1->fresh()->last_stock_synced_at);
+        $this->assertNull($q2->fresh()->last_stock_synced_at);
+        $this->assertSame(1, app(MeliSyncService::class)->countPendingSyscomPublications($user2->id));
+    }
+
+    public function test_force_put_bypasses_stale_local_publication_snapshot(): void
+    {
+        $user = $this->createMeliUser('forceput@example.com', '139184271', 'token-fp');
+        $product = SyscomProduct::create([
+            'syscom_producto_id' => 660001,
+            'modelo' => 'FORCE-PUT-1',
+            'stock_hermosillo' => 5,
+            'total_existencia' => 5,
+            'precio_lista' => 100.00,
+            'precio_especial' => 90.00,
+            'precio_descuento' => 80.00,
+        ]);
+        SyscomMeliQueue::create([
+            'user_id' => $user->id,
+            'syscom_product_id' => $product->id,
+            'syscom_producto_id' => $product->syscom_producto_id,
+            'mlm' => 'MLM-FORCE-PUT-1',
+            'price_scope' => 'llanta',
+            'price_mode' => 'manual',
+            'desired_price' => 1200.00,
+        ]);
+        // Snapshot local coincide con (price=1200, stock=5), pero en ML real podría estar desactualizado
+        MeliPublication::create([
+            'user_id' => $user->id,
+            'mlm' => 'MLM-FORCE-PUT-1',
+            'sku' => 'SYSCOM-660001',
+            'status' => 'active',
+            'raw' => ['id' => 'MLM-FORCE-PUT-1', 'price' => 1200.00, 'available_quantity' => 5, 'status' => 'active'],
+        ]);
+
+        $syscomMock = Mockery::mock(SyscomApiService::class);
+        $syscomMock->shouldReceive('getTipoCambioMxn')->andReturn(18.0);
+        $this->app->instance(SyscomApiService::class, $syscomMock);
+
+        $this->bindFakeMeliSyncService(static fn (string $mlm, array $body): Response => new Response(
+            200,
+            ['Content-Type' => 'application/json'],
+            json_encode(['id' => $mlm, 'price' => $body['price'], 'available_quantity' => $body['available_quantity'], 'status' => 'active'])
+        ));
+
+        // Sin --force-put: se omite como no-op (0 PUTs)
+        $this->artisan('syscom:sync-stock-fast', ['--sync-ml-only' => true])
+            ->assertSuccessful();
+        $this->assertCount(0, $this->httpHistory);
+
+        // Con --force-put: ignora snapshot local y envía PUT autoritativo a ML
+        $this->artisan('syscom:sync-stock-fast', ['--sync-ml-only' => true, '--force-put' => true])
+            ->assertSuccessful();
+        $this->assertCount(1, $this->httpHistory);
     }
 
     private function createMeliUser(string $email, string $meliId, string $token): User
