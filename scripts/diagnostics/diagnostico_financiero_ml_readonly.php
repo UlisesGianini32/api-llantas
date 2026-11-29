@@ -90,6 +90,289 @@ final class MlFinancialDiagnosticRunner
     }
 
     /**
+     * Inspecciona el esquema real en BD (solo lectura) para evitar fallos por columnas opcionales faltantes.
+     *
+     * @param  callable(string, string): bool  $hasColumn
+     * @param  callable(string): bool  $hasTable
+     * @return array<string, bool>
+     */
+    public static function inspectSchemaCapabilities(callable $hasTable, callable $hasColumn): array
+    {
+        return [
+            'meli_account_tax_profiles' => $hasTable('meli_account_tax_profiles') && $hasColumn('meli_account_tax_profiles', 'meli_account_id'),
+            'producto_compuestos_mlm' => $hasTable('producto_compuestos') && $hasColumn('producto_compuestos', 'MLM') && $hasColumn('producto_compuestos', 'tipo'),
+            'producto_compuestos_sku' => $hasTable('producto_compuestos') && $hasColumn('producto_compuestos', 'sku') && $hasColumn('producto_compuestos', 'tipo'),
+            'llantas_sku' => $hasTable('llantas') && $hasColumn('llantas', 'sku'),
+            'llantas_mlm' => $hasTable('llantas') && $hasColumn('llantas', 'MLM'),
+            'llanta_sku_aliases' => $hasTable('llanta_sku_aliases') && $hasColumn('llanta_sku_aliases', 'sku_alias'),
+            'syscom_meli_queues_mlm' => $hasTable('syscom_meli_queues') && $hasColumn('syscom_meli_queues', 'mlm'),
+            'syscom_products_modelo' => $hasTable('syscom_products') && $hasColumn('syscom_products', 'modelo'),
+            'inventory_products_sku' => $hasTable('inventory_products') && $hasColumn('inventory_products', 'sku'),
+            'inventory_channel_links_external_listing_id' => $hasTable('inventory_channel_links') && $hasColumn('inventory_channel_links', 'external_listing_id'),
+        ];
+    }
+
+    /**
+     * Precarga en bloque (sin N+1) los catálogos disponibles según las capacidades reales del esquema.
+     *
+     * @param  list<string>  $skus
+     * @param  list<string>  $mlms
+     * @param  array<string, bool>  $capabilities
+     * @param  callable(string, string, list<string>, list<string>): list<array<string, mixed>>  $fetchRows
+     * @return array{
+     *   compuestos_by_mlm: array<string, ?string>,
+     *   compuestos_by_sku: array<string, ?string>,
+     *   llantas_skus: array<string, true>,
+     *   llantas_mlms: array<string, true>,
+     *   llanta_alias_skus: array<string, true>,
+     *   syscom_queue_mlms: array<string, true>,
+     *   syscom_product_models: array<string, true>,
+     *   inventory_skus: array<string, true>,
+     *   inventory_external_listing_ids: array<string, true>,
+     *   unavailable_sources: list<string>
+     * }
+     */
+    public static function preloadCatalogMaps(
+        array $skus,
+        array $mlms,
+        array $capabilities,
+        callable $fetchRows,
+    ): array {
+        $skus = array_values(array_unique(array_filter(array_map('trim', $skus), static fn (string $v): bool => $v !== '')));
+        $mlms = array_values(array_unique(array_filter(array_map('trim', $mlms), static fn (string $v): bool => $v !== '')));
+
+        $maps = [
+            'compuestos_by_mlm' => [],
+            'compuestos_by_sku' => [],
+            'llantas_skus' => [],
+            'llantas_mlms' => [],
+            'llanta_alias_skus' => [],
+            'syscom_queue_mlms' => [],
+            'syscom_product_models' => [],
+            'inventory_skus' => [],
+            'inventory_external_listing_ids' => [],
+            'unavailable_sources' => [],
+        ];
+
+        $norm = static fn (mixed $v): string => mb_strtoupper(trim((string) ($v ?? '')));
+
+        if ($capabilities['producto_compuestos_mlm'] ?? false) {
+            if ($mlms !== []) {
+                foreach ($fetchRows('producto_compuestos', 'MLM', $mlms, ['MLM', 'tipo']) as $r) {
+                    $k = $norm($r['MLM'] ?? null);
+                    if ($k !== '') {
+                        $maps['compuestos_by_mlm'][$k] = is_string($r['tipo'] ?? null) ? $r['tipo'] : null;
+                    }
+                }
+            }
+        } else {
+            $maps['unavailable_sources'][] = 'producto_compuestos.MLM';
+        }
+
+        if ($capabilities['producto_compuestos_sku'] ?? false) {
+            if ($skus !== []) {
+                foreach ($fetchRows('producto_compuestos', 'sku', $skus, ['sku', 'tipo']) as $r) {
+                    $k = $norm($r['sku'] ?? null);
+                    if ($k !== '') {
+                        $maps['compuestos_by_sku'][$k] = is_string($r['tipo'] ?? null) ? $r['tipo'] : null;
+                    }
+                }
+            }
+        } else {
+            $maps['unavailable_sources'][] = 'producto_compuestos.sku';
+        }
+
+        if ($capabilities['llantas_sku'] ?? false) {
+            if ($skus !== []) {
+                foreach ($fetchRows('llantas', 'sku', $skus, ['sku']) as $r) {
+                    $k = $norm($r['sku'] ?? null);
+                    if ($k !== '') {
+                        $maps['llantas_skus'][$k] = true;
+                    }
+                }
+            }
+        } else {
+            $maps['unavailable_sources'][] = 'llantas.sku';
+        }
+
+        if ($capabilities['llantas_mlm'] ?? false) {
+            if ($mlms !== []) {
+                foreach ($fetchRows('llantas', 'MLM', $mlms, ['MLM']) as $r) {
+                    $k = $norm($r['MLM'] ?? null);
+                    if ($k !== '') {
+                        $maps['llantas_mlms'][$k] = true;
+                    }
+                }
+            }
+        } else {
+            $maps['unavailable_sources'][] = 'llantas.MLM';
+        }
+
+        if ($capabilities['llanta_sku_aliases'] ?? false) {
+            if ($skus !== []) {
+                foreach ($fetchRows('llanta_sku_aliases', 'sku_alias', $skus, ['sku_alias']) as $r) {
+                    $k = $norm($r['sku_alias'] ?? null);
+                    if ($k !== '') {
+                        $maps['llanta_alias_skus'][$k] = true;
+                    }
+                }
+            }
+        } else {
+            $maps['unavailable_sources'][] = 'llanta_sku_aliases.sku_alias';
+        }
+
+        if ($capabilities['syscom_meli_queues_mlm'] ?? false) {
+            if ($mlms !== []) {
+                foreach ($fetchRows('syscom_meli_queues', 'mlm', $mlms, ['mlm']) as $r) {
+                    $k = $norm($r['mlm'] ?? null);
+                    if ($k !== '') {
+                        $maps['syscom_queue_mlms'][$k] = true;
+                    }
+                }
+            }
+        } else {
+            $maps['unavailable_sources'][] = 'syscom_meli_queues.mlm';
+        }
+
+        if ($capabilities['syscom_products_modelo'] ?? false) {
+            if ($skus !== []) {
+                foreach ($fetchRows('syscom_products', 'modelo', $skus, ['modelo']) as $r) {
+                    $k = $norm($r['modelo'] ?? null);
+                    if ($k !== '') {
+                        $maps['syscom_product_models'][$k] = true;
+                    }
+                }
+            }
+        } else {
+            $maps['unavailable_sources'][] = 'syscom_products.modelo';
+        }
+
+        if ($capabilities['inventory_products_sku'] ?? false) {
+            if ($skus !== []) {
+                foreach ($fetchRows('inventory_products', 'sku', $skus, ['sku']) as $r) {
+                    $k = $norm($r['sku'] ?? null);
+                    if ($k !== '') {
+                        $maps['inventory_skus'][$k] = true;
+                    }
+                }
+            }
+        } else {
+            $maps['unavailable_sources'][] = 'inventory_products.sku';
+        }
+
+        if ($capabilities['inventory_channel_links_external_listing_id'] ?? false) {
+            if ($mlms !== []) {
+                foreach ($fetchRows('inventory_channel_links', 'external_listing_id', $mlms, ['external_listing_id']) as $r) {
+                    $k = $norm($r['external_listing_id'] ?? null);
+                    if ($k !== '') {
+                        $maps['inventory_external_listing_ids'][$k] = true;
+                    }
+                }
+            }
+        } else {
+            $maps['unavailable_sources'][] = 'inventory_channel_links.external_listing_id';
+        }
+
+        return $maps;
+    }
+
+    /**
+     * Clasifica una orden en memoria usando mapas precargados (0 consultas SQL adicionales, sin inferencia sin evidencia).
+     *
+     * @param  list<array{item_id:?string,sku:?string,quantity:int}>  $items
+     * @param  array<string, mixed>  $catalogMaps
+     * @return array{channel:string,item_channels:list<string>,commercial_sold:int,physical_sold:?int,items_breakdown:list<array{item_id:?string,commercial_sold:int,physical_sold:?int,returned_ml:?int}>}
+     */
+    public static function classifyOrderFromPreloadedMaps(
+        array $items,
+        bool $hasSyscomMeta,
+        array $catalogMaps,
+    ): array {
+        $itemChannels = [];
+        $commercialSold = 0;
+        $physicalSold = 0;
+        $physicalUnknown = false;
+        $itemsBreakdown = [];
+
+        foreach ($items as $item) {
+            $qty = max(1, (int) ($item['quantity'] ?? 1));
+            $commercialSold += $qty;
+            $sku = trim((string) ($item['sku'] ?? ''));
+            $mlm = trim((string) ($item['item_id'] ?? ''));
+            $skuKey = mb_strtoupper($sku);
+            $mlmKey = mb_strtoupper($mlm);
+
+            $ch = 'sin_evidencia_catalogo';
+            $pieces = 1;
+
+            $compTipo = null;
+            $isCompound = false;
+            if ($mlmKey !== '' && array_key_exists($mlmKey, $catalogMaps['compuestos_by_mlm'] ?? [])) {
+                $isCompound = true;
+                $compTipo = $catalogMaps['compuestos_by_mlm'][$mlmKey];
+            } elseif ($skuKey !== '' && array_key_exists($skuKey, $catalogMaps['compuestos_by_sku'] ?? [])) {
+                $isCompound = true;
+                $compTipo = $catalogMaps['compuestos_by_sku'][$skuKey];
+            }
+
+            if ($isCompound) {
+                $ch = 'llantas';
+                $pieces = self::resolveCompoundPieces($compTipo);
+                if ($pieces === null) {
+                    $physicalUnknown = true;
+                }
+            } elseif (
+                ($skuKey !== '' && isset($catalogMaps['llantas_skus'][$skuKey]))
+                || ($mlmKey !== '' && isset($catalogMaps['llantas_mlms'][$mlmKey]))
+                || ($skuKey !== '' && isset($catalogMaps['llanta_alias_skus'][$skuKey]))
+            ) {
+                $ch = 'llantas';
+            } elseif (
+                $hasSyscomMeta
+                || ($mlmKey !== '' && isset($catalogMaps['syscom_queue_mlms'][$mlmKey]))
+                || ($skuKey !== '' && isset($catalogMaps['syscom_product_models'][$skuKey]))
+                || preg_match('/^SYSCOM-(\d+)(?:-(2|4))?$/i', $sku) === 1
+            ) {
+                $ch = 'syscom';
+                if (preg_match('/^SYSCOM-\d+-(2|4)$/i', $sku, $mk) === 1) {
+                    $pieces = (int) $mk[1];
+                }
+            } elseif (
+                ($skuKey !== '' && isset($catalogMaps['inventory_skus'][$skuKey]))
+                || ($mlmKey !== '' && isset($catalogMaps['inventory_external_listing_ids'][$mlmKey]))
+            ) {
+                $ch = 'otro_catalogo';
+            }
+
+            $itemChannels[$ch] = true;
+            $itemPhys = $pieces !== null ? ($qty * $pieces) : null;
+            if ($itemPhys !== null && ! $physicalUnknown) {
+                $physicalSold += $itemPhys;
+            }
+
+            $itemsBreakdown[] = [
+                'item_id' => $mlm !== '' ? $mlm : null,
+                'commercial_sold' => $qty,
+                'physical_sold' => $itemPhys,
+                'returned_ml' => null,
+            ];
+        }
+
+        $uniqueChannels = array_keys($itemChannels);
+        $channel = count($uniqueChannels) === 1
+            ? $uniqueChannels[0]
+            : (count($uniqueChannels) > 1 ? 'mixed' : ($hasSyscomMeta ? 'syscom' : 'sin_evidencia_catalogo'));
+
+        return [
+            'channel' => $channel,
+            'item_channels' => $uniqueChannels,
+            'commercial_sold' => max(1, $commercialSold),
+            'physical_sold' => $physicalUnknown ? null : max(1, $physicalSold),
+            'items_breakdown' => $itemsBreakdown,
+        ];
+    }
+
+    /**
      * Resuelve piezas físicas únicamente desde tipos de compuesto reconocidos.
      * Si el tipo es desconocido, devuelve null (jamás infiere desde producto_compuestos.stock).
      */
@@ -1388,228 +1671,203 @@ if (PHP_SAPI === 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? ''))
         }
     }
 
-    require $appRoot.'/vendor/autoload.php';
-    $app = require $appRoot.'/bootstrap/app.php';
-    $kernel = $app->make(Illuminate\Contracts\Console\Kernel::class);
-    $kernel->bootstrap();
+    try {
+        require $appRoot.'/vendor/autoload.php';
+        $app = require $appRoot.'/bootstrap/app.php';
+        $kernel = $app->make(Illuminate\Contracts\Console\Kernel::class);
+        $kernel->bootstrap();
 
-    $progress = static function (string $msg): void {
-        fwrite(STDERR, '['.date('H:i:s')."] {$msg}\n");
-    };
+        $progress = static function (string $msg): void {
+            fwrite(STDERR, '['.date('H:i:s')."] {$msg}\n");
+        };
 
-    $runner = new MlFinancialDiagnosticRunner(
-        maxHttpRequests: $maxHttp,
-        maxSeconds: $maxSeconds,
-        delayMs: $delayMs,
-        probeMp: false, // Piloto estrictamente sin Mercado Pago
-        processStartedAt: $__processStartedAt,
-    );
+        $runner = new MlFinancialDiagnosticRunner(
+            maxHttpRequests: $maxHttp,
+            maxSeconds: $maxSeconds,
+            delayMs: $delayMs,
+            probeMp: false, // Piloto estrictamente sin Mercado Pago
+            processStartedAt: $__processStartedAt,
+        );
 
-    // 1. Cuentas ML (SELECT sin renovar ni exponer tokens)
-    $accountsQuery = \App\Models\MeliAccount::query()->orderBy('id');
-    if ($filterAccountId !== null) {
-        $accountsQuery->whereKey($filterAccountId);
-    }
-    $accounts = $accountsQuery->get();
-    $usableTokens = [];
-    $accountSummaries = [];
+        // 0. Validación previa del esquema real (evita fallos fatales por columnas opcionales faltantes)
+        $schemaCapabilities = MlFinancialDiagnosticRunner::inspectSchemaCapabilities(
+            static fn (string $table): bool => \Illuminate\Support\Facades\Schema::hasTable($table),
+            static fn (string $table, string $col): bool => \Illuminate\Support\Facades\Schema::hasColumn($table, $col),
+        );
 
-    foreach ($accounts as $acc) {
-        $hasToken = filled($acc->access_token);
-        $isExpired = $acc->expires_at !== null && $acc->expires_at->isPast();
-        $tokenStatus = 'vigente';
-        $blockReason = null;
+        // 1. Cuentas ML (SELECT sin renovar ni exponer tokens)
+        $accountsQuery = \App\Models\MeliAccount::query()->orderBy('id');
+        if ($filterAccountId !== null) {
+            $accountsQuery->whereKey($filterAccountId);
+        }
+        $accounts = $accountsQuery->get();
+        $usableTokens = [];
+        $accountSummaries = [];
 
-        if (! $hasToken) {
-            $tokenStatus = 'bloqueado';
-            $blockReason = 'Sin access_token en BD';
-            $runner->addFinancialGap("Cuenta {$acc->id} sin access_token en BD.");
-        } elseif ($isExpired) {
-            $tokenStatus = 'bloqueado';
-            $blockReason = 'Token vencido en BD (no se renueva en READ-ONLY)';
-            $runner->addFinancialGap("Cuenta {$acc->id} con token ML vencido en BD.");
+        foreach ($accounts as $acc) {
+            $hasToken = filled($acc->access_token);
+            $isExpired = $acc->expires_at !== null && $acc->expires_at->isPast();
+            $tokenStatus = 'vigente';
+            $blockReason = null;
+
+            if (! $hasToken) {
+                $tokenStatus = 'bloqueado';
+                $blockReason = 'Sin access_token en BD';
+                $runner->addFinancialGap("Cuenta {$acc->id} sin access_token en BD.");
+            } elseif ($isExpired) {
+                $tokenStatus = 'bloqueado';
+                $blockReason = 'Token vencido en BD (no se renueva en READ-ONLY)';
+                $runner->addFinancialGap("Cuenta {$acc->id} con token ML vencido en BD.");
+            } else {
+                $usableTokens[(int) $acc->id] = (string) $acc->access_token;
+            }
+
+            $taxProfile = ($schemaCapabilities['meli_account_tax_profiles'] ?? false)
+                ? \Illuminate\Support\Facades\DB::table('meli_account_tax_profiles')->where('meli_account_id', $acc->id)->first()
+                : null;
+
+            $accountSummaries[] = [
+                'account_id' => (int) $acc->id,
+                'nickname' => (string) ($acc->nickname ?: "Cuenta #{$acc->id}"),
+                'meli_user_id' => (string) ($acc->meli_user_id ?? ''),
+                'is_default' => (bool) $acc->is_default,
+                'token_status' => $tokenStatus,
+                'token_block_reason' => $blockReason,
+                'expires_at' => $acc->expires_at?->toIso8601String(),
+                'tax_profile' => $taxProfile ? [
+                    'enabled' => (bool) $taxProfile->enabled,
+                    'vat_included_rate' => $taxProfile->vat_included_rate,
+                    'vat_withholding_rate' => $taxProfile->vat_withholding_rate,
+                    'income_tax_withholding_rate' => $taxProfile->income_tax_withholding_rate,
+                    'effective_from' => $taxProfile->effective_from,
+                ] : null,
+            ];
+        }
+
+        $progress('Cuentas inspeccionadas: '.count($accountSummaries)." | Tiempo: {$runner->elapsedSeconds()}s");
+
+        // 2. Consultas dirigidas + precarga en bloque (cero N+1) para clasificación por evidencia de catálogo
+        $since = now()->subDays($daysBack)->startOfDay();
+        $baseWith = [
+            'items:id,meli_order_id,item_id,sku,title,quantity,unit_price',
+            'claims:id,meli_order_id,claim_id,type,stage,status,claimed_quantity,resolution_reason,date_created,last_updated',
+        ];
+
+        $coverage = [
+            'days_back' => $daysBack,
+            'total_orders_in_period' => \App\Models\MeliOrder::query()->where('created_at', '>=', $since)->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))->count(),
+            'total_orders_with_claims_in_period' => \App\Models\MeliOrder::query()->where('created_at', '>=', $since)->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))->whereHas('claims')->count(),
+            'total_orders_with_returned_shipping_in_period' => \App\Models\MeliOrder::query()->where('created_at', '>=', $since)->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))->whereIn('shipping_status', ['returned', 'returning_to_sender'])->count(),
+        ];
+
+        if ($filterOrderIds !== []) {
+            $candidates = \App\Models\MeliOrder::query()
+                ->with($baseWith)
+                ->whereIn('order_id', $filterOrderIds)
+                ->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))
+                ->limit($maxOrders)
+                ->get();
         } else {
-            $usableTokens[(int) $acc->id] = (string) $acc->access_token;
+            $candidates = \App\Models\MeliOrder::query()
+                ->with($baseWith)
+                ->where('created_at', '>=', $since)
+                ->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))
+                ->where(function ($q): void {
+                    $q->whereHas('claims')
+                        ->orWhereIn('shipping_status', ['returned', 'returning_to_sender']);
+                })
+                ->orderByDesc('created_at')
+                ->limit(150)
+                ->get();
         }
 
-        $taxProfile = \Illuminate\Support\Facades\Schema::hasTable('meli_account_tax_profiles')
-            ? \Illuminate\Support\Facades\DB::table('meli_account_tax_profiles')->where('meli_account_id', $acc->id)->first()
-            : null;
-
-        $accountSummaries[] = [
-            'account_id' => (int) $acc->id,
-            'nickname' => (string) ($acc->nickname ?: "Cuenta #{$acc->id}"),
-            'meli_user_id' => (string) ($acc->meli_user_id ?? ''),
-            'is_default' => (bool) $acc->is_default,
-            'token_status' => $tokenStatus,
-            'token_block_reason' => $blockReason,
-            'expires_at' => $acc->expires_at?->toIso8601String(),
-            'tax_profile' => $taxProfile ? [
-                'enabled' => (bool) $taxProfile->enabled,
-                'vat_included_rate' => $taxProfile->vat_included_rate,
-                'vat_withholding_rate' => $taxProfile->vat_withholding_rate,
-                'income_tax_withholding_rate' => $taxProfile->income_tax_withholding_rate,
-                'effective_from' => $taxProfile->effective_from,
-            ] : null,
-        ];
-    }
-
-    $progress("Cuentas inspeccionadas: ".count($accountSummaries)." | Tiempo: {$runner->elapsedSeconds()}s");
-
-    // 2. Clasificador estrictamente por evidencia de catálogo (sin inferencia débil ni uso de stock para piezas)
-    $since = now()->subDays($daysBack)->startOfDay();
-
-    $classifyOrderAndPhysicalUnits = static function (\App\Models\MeliOrder $order): array {
-        $itemChannels = [];
-        $commercialSold = 0;
-        $physicalSold = 0;
-        $physicalUnknown = false;
-        $itemsBreakdown = [];
-
-        $hasSyscomMeta = filled($order->syscom_order_folio) || $order->syscom_order_synced_at !== null || ! empty($order->syscom_order_raw);
-
-        foreach ($order->items as $item) {
-            $qty = max(1, (int) $item->quantity);
-            $commercialSold += $qty;
-            $sku = trim((string) $item->sku);
-            $mlm = trim((string) $item->item_id);
-
-            $ch = 'sin_evidencia_catalogo';
-            $pieces = 1;
-
-            $comp = ($mlm !== '' ? \App\Models\ProductoCompuesto::query()->where('MLM', $mlm)->first() : null)
-                ?? ($sku !== '' ? \App\Models\ProductoCompuesto::query()->where('sku', $sku)->first() : null);
-
-            if ($comp !== null) {
-                $ch = 'llantas';
-                $pieces = MlFinancialDiagnosticRunner::resolveCompoundPieces($comp->tipo);
-                if ($pieces === null) {
-                    $physicalUnknown = true;
-                }
-            } elseif (
-                ($sku !== '' && \App\Models\Llanta::query()->where('sku', $sku)->exists())
-                || ($mlm !== '' && \App\Models\Llanta::query()->where('MLM', $mlm)->exists())
-                || ($sku !== '' && \Illuminate\Support\Facades\Schema::hasTable('llanta_sku_aliases') && \App\Models\LlantaSkuAlias::query()->where('sku_alias', $sku)->exists())
-            ) {
-                $ch = 'llantas';
-            } elseif (
-                $hasSyscomMeta
-                || ($mlm !== '' && \App\Models\SyscomMeliQueue::query()->where('mlm', $mlm)->exists())
-                || ($sku !== '' && \App\Models\SyscomProduct::query()->where('modelo', $sku)->exists())
-                || preg_match('/^SYSCOM-(\d+)(?:-(2|4))?$/i', $sku) === 1
-            ) {
-                $ch = 'syscom';
-                if (preg_match('/^SYSCOM-\d+-(2|4)$/i', $sku, $mk) === 1) {
-                    $pieces = (int) $mk[1];
-                }
-            } elseif (
-                ($sku !== '' && \Illuminate\Support\Facades\Schema::hasTable('inventory_products') && \Illuminate\Support\Facades\DB::table('inventory_products')->where('sku', $sku)->exists())
-                || ($mlm !== '' && \Illuminate\Support\Facades\Schema::hasTable('inventory_channel_links') && \Illuminate\Support\Facades\DB::table('inventory_channel_links')->where('remote_listing_id', $mlm)->exists())
-            ) {
-                $ch = 'otro_catalogo';
-            }
-
-            $itemChannels[$ch] = true;
-            $itemPhys = $pieces !== null ? ($qty * $pieces) : null;
-            if ($itemPhys !== null && ! $physicalUnknown) {
-                $physicalSold += $itemPhys;
-            }
-
-            $itemsBreakdown[] = [
-                'item_id' => $mlm !== '' ? $mlm : null,
-                'commercial_sold' => $qty,
-                'physical_sold' => $itemPhys,
-                'returned_ml' => null,
-            ];
-        }
-
-        $uniqueChannels = array_keys($itemChannels);
-        $channel = count($uniqueChannels) === 1
-            ? $uniqueChannels[0]
-            : (count($uniqueChannels) > 1 ? 'mixed' : ($hasSyscomMeta ? 'syscom' : 'sin_evidencia_catalogo'));
-
-        return [
-            'channel' => $channel,
-            'item_channels' => $uniqueChannels,
-            'commercial_sold' => max(1, $commercialSold),
-            'physical_sold' => $physicalUnknown ? null : max(1, $physicalSold),
-            'items_breakdown' => $itemsBreakdown,
-        ];
-    };
-
-    // 3. Selección piloto acotada (<= 6 órdenes, priorizando devoluciones puras de Syscom y Llantas; mixtas separadas)
-    $baseWith = [
-        'items:id,meli_order_id,item_id,sku,title,quantity,unit_price',
-        'claims:id,meli_order_id,claim_id,type,stage,status,claimed_quantity,resolution_reason,date_created,last_updated',
-    ];
-
-    $coverage = [
-        'days_back' => $daysBack,
-        'total_orders_in_period' => \App\Models\MeliOrder::query()->where('created_at', '>=', $since)->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))->count(),
-        'total_orders_with_claims_in_period' => \App\Models\MeliOrder::query()->where('created_at', '>=', $since)->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))->whereHas('claims')->count(),
-        'total_orders_with_returned_shipping_in_period' => \App\Models\MeliOrder::query()->where('created_at', '>=', $since)->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))->whereIn('shipping_status', ['returned', 'returning_to_sender'])->count(),
-    ];
-
-    $selected = [];
-    if ($filterOrderIds !== []) {
-        $explicitOrders = \App\Models\MeliOrder::query()
-            ->with($baseWith)
-            ->whereIn('order_id', $filterOrderIds)
-            ->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))
-            ->limit($maxOrders)
-            ->get();
-
-        foreach ($explicitOrders as $ord) {
-            $selected[(string) $ord->order_id] = [
-                'scenario' => 'explicit_order_id',
-                'order' => $ord,
-                'class' => $classifyOrderAndPhysicalUnits($ord),
-            ];
-        }
-    } else {
-        // Piloto de hasta 6 órdenes: 3 devoluciones Syscom + 3 devoluciones Llantas (respaldadas por reclamos cerrados si faltan)
-        $bucketLimits = [
-            'return_syscom' => 3,
-            'return_llantas' => 3,
-        ];
-        $bucketCounts = ['return_syscom' => 0, 'return_llantas' => 0];
-        $mixedSkipped = 0;
-
-        $candidates = \App\Models\MeliOrder::query()
-            ->with($baseWith)
-            ->where('created_at', '>=', $since)
-            ->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))
-            ->where(function ($q): void {
-                $q->whereHas('claims')
-                    ->orWhereIn('shipping_status', ['returned', 'returning_to_sender']);
-            })
-            ->orderByDesc('created_at')
-            ->limit(150)
-            ->get();
-
+        $candidateSkus = [];
+        $candidateMlms = [];
         foreach ($candidates as $ord) {
-            if (count($selected) >= $maxOrders || $runner->isTimeBudgetExceeded()) {
-                break;
+            foreach ($ord->items as $it) {
+                $s = trim((string) $it->sku);
+                $m = trim((string) $it->item_id);
+                if ($s !== '') {
+                    $candidateSkus[$s] = true;
+                }
+                if ($m !== '') {
+                    $candidateMlms[$m] = true;
+                }
             }
-            $cls = $classifyOrderAndPhysicalUnits($ord);
-            if ($cls['channel'] === 'mixed') {
-                $mixedSkipped++;
-                continue;
-            }
-            if (! in_array($cls['channel'], ['syscom', 'llantas'], true)) {
-                continue;
-            }
-            $bucket = $cls['channel'] === 'syscom' ? 'return_syscom' : 'return_llantas';
-            if ($bucketCounts[$bucket] >= $bucketLimits[$bucket]) {
-                continue;
-            }
-            $selected[(string) $ord->order_id] = ['scenario' => $bucket, 'order' => $ord, 'class' => $cls];
-            $bucketCounts[$bucket]++;
         }
 
-        $coverage['pilot_buckets'] = $bucketCounts;
-        $coverage['mixed_orders_excluded_from_channel_buckets'] = $mixedSkipped;
-    }
+        $catalogMaps = MlFinancialDiagnosticRunner::preloadCatalogMaps(
+            array_keys($candidateSkus),
+            array_keys($candidateMlms),
+            $schemaCapabilities,
+            static function (string $table, string $column, array $values, array $selectCols): array {
+                return \Illuminate\Support\Facades\DB::table($table)
+                    ->whereIn($column, $values)
+                    ->get($selectCols)
+                    ->map(static fn (object $row): array => (array) $row)
+                    ->all();
+            }
+        );
+
+        foreach ($catalogMaps['unavailable_sources'] as $missingSrc) {
+            $runner->addFinancialGap("Fuente de clasificación opcional no disponible en esquema: {$missingSrc}.");
+        }
+
+        $classifyOrder = static function (\App\Models\MeliOrder $order) use ($catalogMaps): array {
+            $hasSyscomMeta = filled($order->syscom_order_folio) || $order->syscom_order_synced_at !== null || ! empty($order->syscom_order_raw);
+            $items = $order->items->map(static fn ($it): array => [
+                'item_id' => $it->item_id !== null ? (string) $it->item_id : null,
+                'sku' => $it->sku !== null ? (string) $it->sku : null,
+                'quantity' => max(1, (int) $it->quantity),
+            ])->all();
+
+            return MlFinancialDiagnosticRunner::classifyOrderFromPreloadedMaps($items, $hasSyscomMeta, $catalogMaps);
+        };
+
+        // 3. Selección piloto acotada (<= 6 órdenes, priorizando devoluciones puras de Syscom y Llantas; mixtas separadas)
+        $selected = [];
+        if ($filterOrderIds !== []) {
+            foreach ($candidates as $ord) {
+                $selected[(string) $ord->order_id] = [
+                    'scenario' => 'explicit_order_id',
+                    'order' => $ord,
+                    'class' => $classifyOrder($ord),
+                ];
+            }
+        } else {
+            $bucketLimits = [
+                'return_syscom' => 3,
+                'return_llantas' => 3,
+            ];
+            $bucketCounts = ['return_syscom' => 0, 'return_llantas' => 0];
+            $mixedSkipped = 0;
+
+            foreach ($candidates as $ord) {
+                if (count($selected) >= $maxOrders || $runner->isTimeBudgetExceeded()) {
+                    break;
+                }
+                $cls = $classifyOrder($ord);
+                if ($cls['channel'] === 'mixed') {
+                    $mixedSkipped++;
+                    continue;
+                }
+                if (! in_array($cls['channel'], ['syscom', 'llantas'], true)) {
+                    continue;
+                }
+                $bucket = $cls['channel'] === 'syscom' ? 'return_syscom' : 'return_llantas';
+                if ($bucketCounts[$bucket] >= $bucketLimits[$bucket]) {
+                    continue;
+                }
+                $selected[(string) $ord->order_id] = ['scenario' => $bucket, 'order' => $ord, 'class' => $cls];
+                $bucketCounts[$bucket]++;
+            }
+
+            $coverage['pilot_buckets'] = $bucketCounts;
+            $coverage['mixed_orders_excluded_from_channel_buckets'] = $mixedSkipped;
+        }
+
+        $coverage['schema_capabilities'] = $schemaCapabilities;
+        $coverage['unavailable_classification_sources'] = $catalogMaps['unavailable_sources'];
 
     $progress('Muestra piloto seleccionada: '.count($selected)." órdenes | Tiempo: {$runner->elapsedSeconds()}s");
 
@@ -1848,5 +2106,10 @@ if (PHP_SAPI === 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? ''))
             exit(1);
         }
         echo $json.PHP_EOL;
+    }
+    } catch (Throwable $fatal) {
+        $fatalClass = $fatal::class;
+        fwrite(STDERR, "ERROR FATAL ({$fatalClass}): ".mb_substr($fatal->getMessage(), 0, 300)."\n");
+        exit(1);
     }
 }

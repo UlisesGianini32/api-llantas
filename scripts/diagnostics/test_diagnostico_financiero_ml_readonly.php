@@ -288,5 +288,120 @@ assertSame(false, MlFinancialDiagnosticRunner::writeReportSafely(['ok' => true],
 @unlink($safeOut);
 @rmdir($fakeHttpdocs);
 
-echo "\nResumen pruebas simuladas PASO 2.2.2: {$passed} passed, {$failed} failed.\n";
+// 12. Pruebas de integración con esquema SQLite representativo de MariaDB de producción
+//     (inventory_channel_links usa external_listing_id, SIN remote_listing_id; cero N+1)
+$scriptSource = (string) file_get_contents(__DIR__.'/diagnostico_financiero_ml_readonly.php');
+assertTrue(! str_contains($scriptSource, 'remote_listing_id'), 'El script no contiene referencias a la columna inexistente remote_listing_id');
+
+$pdo = new PDO('sqlite::memory:');
+$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+$pdo->exec('CREATE TABLE meli_account_tax_profiles (id INTEGER PRIMARY KEY, meli_account_id INTEGER)');
+$pdo->exec('CREATE TABLE producto_compuestos (id INTEGER PRIMARY KEY, llanta_id INTEGER, sku TEXT, tipo TEXT, stock INTEGER, MLM TEXT)');
+$pdo->exec('CREATE TABLE llantas (id INTEGER PRIMARY KEY, sku TEXT, MLM TEXT)');
+$pdo->exec('CREATE TABLE llanta_sku_aliases (id INTEGER PRIMARY KEY, llanta_id INTEGER, sku_alias TEXT)');
+$pdo->exec('CREATE TABLE syscom_meli_queues (id INTEGER PRIMARY KEY, syscom_product_id INTEGER, mlm TEXT)');
+$pdo->exec('CREATE TABLE syscom_products (id INTEGER PRIMARY KEY, syscom_producto_id INTEGER, modelo TEXT)');
+$pdo->exec('CREATE TABLE inventory_products (id INTEGER PRIMARY KEY, sku TEXT)');
+$pdo->exec('CREATE TABLE inventory_channel_links (id INTEGER PRIMARY KEY, inventory_product_id INTEGER, channel TEXT, external_listing_id TEXT)');
+
+$pdo->exec("INSERT INTO producto_compuestos (llanta_id, sku, tipo, stock, MLM) VALUES (1, 'LL-205-2', 'par', 2, 'MLM-PAR-1'), (1, 'LL-205-4', 'juego4', 4, 'MLM-J4-1'), (1, 'LL-205-X', 'otro_tipo', 6, 'MLM-UNK-1')");
+$pdo->exec("INSERT INTO llantas (sku, MLM) VALUES ('LL-IND-1', 'MLM-LL-1')");
+$pdo->exec("INSERT INTO llanta_sku_aliases (llanta_id, sku_alias) VALUES (1, 'LL-ALIAS-1')");
+$pdo->exec("INSERT INTO syscom_meli_queues (syscom_product_id, mlm) VALUES (10, 'MLM-SYS-1')");
+$pdo->exec("INSERT INTO syscom_products (syscom_producto_id, modelo) VALUES (10, 'DS-2CD2043')");
+$pdo->exec("INSERT INTO inventory_products (sku) VALUES ('BEAUTY-SKU-1')");
+$pdo->exec("INSERT INTO inventory_channel_links (inventory_product_id, channel, external_listing_id) VALUES (1, 'mercadolibre', 'MLM-BEAUTY-1')");
+
+$hasTable = static function (string $t) use ($pdo): bool {
+    $st = $pdo->prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?");
+    $st->execute([$t]);
+
+    return $st->fetchColumn() !== false;
+};
+$hasColumn = static function (string $t, string $c) use ($pdo): bool {
+    $st = $pdo->query('PRAGMA table_info('.$t.')');
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $col) {
+        if (strcasecmp((string) $col['name'], $c) === 0) {
+            return true;
+        }
+    }
+
+    return false;
+};
+
+$caps = MlFinancialDiagnosticRunner::inspectSchemaCapabilities($hasTable, $hasColumn);
+assertSame(true, $caps['inventory_channel_links_external_listing_id'], 'Esquema prod: detecta inventory_channel_links.external_listing_id');
+assertSame(true, $caps['producto_compuestos_mlm'], 'Esquema prod: detecta producto_compuestos.MLM');
+
+$sqlQueryCount = 0;
+$fetchRows = static function (string $table, string $column, array $values, array $selectCols) use ($pdo, &$sqlQueryCount): array {
+    $sqlQueryCount++;
+    $placeholders = implode(',', array_fill(0, count($values), '?'));
+    $colsSql = implode(',', $selectCols);
+    $st = $pdo->prepare("SELECT {$colsSql} FROM {$table} WHERE {$column} IN ({$placeholders})");
+    $st->execute($values);
+
+    return $st->fetchAll(PDO::FETCH_ASSOC);
+};
+
+$maps = MlFinancialDiagnosticRunner::preloadCatalogMaps(
+    ['LL-205-2', 'LL-205-4', 'LL-205-X', 'LL-IND-1', 'LL-ALIAS-1', 'DS-2CD2043', 'BEAUTY-SKU-1', 'NO-EXISTE'],
+    ['MLM-PAR-1', 'MLM-J4-1', 'MLM-UNK-1', 'MLM-LL-1', 'MLM-SYS-1', 'MLM-BEAUTY-1', 'MLM-NO-EXISTE'],
+    $caps,
+    $fetchRows
+);
+
+assertSame([], $maps['unavailable_sources'], 'Esquema prod completo: 0 fuentes no disponibles');
+assertSame(9, $sqlQueryCount, 'Precarga en bloque ejecuta exactamente 9 consultas totales (cero N+1)');
+
+// Clasificación en memoria (0 consultas SQL adicionales)
+$queriesBeforeClassify = $sqlQueryCount;
+$cBeauty = MlFinancialDiagnosticRunner::classifyOrderFromPreloadedMaps([['item_id' => 'MLM-BEAUTY-1', 'sku' => 'OTRO', 'quantity' => 1]], false, $maps);
+$cPar = MlFinancialDiagnosticRunner::classifyOrderFromPreloadedMaps([['item_id' => 'MLM-PAR-1', 'sku' => '', 'quantity' => 2]], false, $maps);
+$cUnkComp = MlFinancialDiagnosticRunner::classifyOrderFromPreloadedMaps([['item_id' => 'MLM-UNK-1', 'sku' => '', 'quantity' => 1]], false, $maps);
+$cSys = MlFinancialDiagnosticRunner::classifyOrderFromPreloadedMaps([['item_id' => 'MLM-SYS-1', 'sku' => 'DS-2CD2043', 'quantity' => 1]], false, $maps);
+$cMixed = MlFinancialDiagnosticRunner::classifyOrderFromPreloadedMaps([
+    ['item_id' => 'MLM-SYS-1', 'sku' => 'DS-2CD2043', 'quantity' => 1],
+    ['item_id' => 'MLM-LL-1', 'sku' => 'LL-IND-1', 'quantity' => 1],
+], false, $maps);
+$cNoEvidence = MlFinancialDiagnosticRunner::classifyOrderFromPreloadedMaps([['item_id' => 'MLM-NO-EXISTE', 'sku' => 'NO-EXISTE', 'quantity' => 1]], false, $maps);
+
+assertSame($queriesBeforeClassify, $sqlQueryCount, 'Clasificar 6 órdenes en memoria ejecuta 0 consultas SQL adicionales');
+assertSame('otro_catalogo', $cBeauty['channel'], 'external_listing_id clasifica publicación de belleza como otro_catalogo');
+assertSame('llantas', $cPar['channel'], 'Par clasificado como llantas');
+assertSame(4, $cPar['physical_sold'], '2 pares = 4 piezas físicas');
+assertSame(null, $cUnkComp['physical_sold'], 'Compuesto con tipo desconocido devuelve physical_sold=null (no usa stock=6)');
+assertSame('syscom', $cSys['channel'], 'Syscom clasificado por catálogo');
+assertSame('mixed', $cMixed['channel'], 'Orden mixta Syscom+Llantas clasificada como mixed');
+assertSame('sin_evidencia_catalogo', $cNoEvidence['channel'], 'Orden sin evidencia en catálogo queda como sin_evidencia_catalogo');
+
+// 13. Degradación segura si falta columna opcional (sin lanzar excepción SQL)
+$pdoPartial = new PDO('sqlite::memory:');
+$pdoPartial->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+$pdoPartial->exec('CREATE TABLE inventory_channel_links (id INTEGER PRIMARY KEY, channel TEXT)'); // Sin external_listing_id
+$capsPartial = MlFinancialDiagnosticRunner::inspectSchemaCapabilities(
+    static function (string $t) use ($pdoPartial): bool {
+        $st = $pdoPartial->prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?");
+        $st->execute([$t]);
+
+        return $st->fetchColumn() !== false;
+    },
+    static function (string $t, string $c) use ($pdoPartial): bool {
+        $st = $pdoPartial->query('PRAGMA table_info('.$t.')');
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $col) {
+            if (strcasecmp((string) $col['name'], $c) === 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+);
+$mapsPartial = MlFinancialDiagnosticRunner::preloadCatalogMaps(['SKU1'], ['MLM1'], $capsPartial, static function (): array {
+    throw new RuntimeException('No debe consultar columnas no disponibles');
+});
+assertSame(false, $capsPartial['inventory_channel_links_external_listing_id'], 'Columna opcional faltante marcada como false');
+assertTrue(in_array('inventory_channel_links.external_listing_id', $mapsPartial['unavailable_sources'], true), 'Columna faltante reportada en unavailable_sources sin excepción');
+
+echo "\nResumen pruebas simuladas + integración PASO 2.2.4: {$passed} passed, {$failed} failed.\n";
 exit($failed > 0 ? 1 : 0);
