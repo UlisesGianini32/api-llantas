@@ -2,14 +2,15 @@
 
 namespace App\Console\Commands;
 
-use App\Models\SyscomMeliQueue;
 use App\Models\SyscomProduct;
 use App\Services\MeliSyncService;
 use App\Services\SyscomApiService;
 use App\Support\SyscomHermosilloStock;
 use App\Support\SyscomPrecioExtractor;
 use Illuminate\Console\Command;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 class SyscomSyncStockFastCommand extends Command
@@ -18,13 +19,37 @@ class SyscomSyncStockFastCommand extends Command
                             {--user_id= : Restringir a publicaciones SYSCOM de un usuario}
                             {--all : Procesar todo syscom_products, no solo productos publicados}
                             {--chunk=300 : Productos por petición; máximo permitido por SYSCOM: 300}
+                            {--ml-chunk=100 : Publicaciones por lote al sincronizar con Mercado Libre (1..250)}
                             {--no-sync-ml : Solo actualizar la base de datos}
+                            {--sync-ml-only : Omitir consulta a SYSCOM y reconciliar directamente publicaciones SYSCOM en Mercado Libre}
+                            {--force-sync-ml : Forzar sincronización de publicaciones SYSCOM hacia Mercado Libre aunque no haya cambios nuevos}
+                            {--force-put : Ignorar caché local de meli_publications.raw y forzar PUT hacia Mercado Libre}
                             {--progress : Mostrar el resultado de cada producto}';
 
-    protected $description = 'Actualiza stock y precios SYSCOM por lotes de hasta 300 IDs y alinea Mercado Libre si hubo cambios';
+    protected $description = 'Actualiza stock y precios SYSCOM por lotes acotados en memoria (hasta 300 IDs) y alinea Mercado Libre con recuperación durable';
 
     public function handle(SyscomApiService $api, MeliSyncService $meliSync): int
     {
+        $userId = (int) $this->option('user_id');
+        $filterUserId = $userId > 0 ? $userId : null;
+        $syncMlOnly = (bool) $this->option('sync-ml-only');
+        $forceSyncMl = (bool) $this->option('force-sync-ml');
+        $forcePut = (bool) $this->option('force-put');
+        $noSyncMl = (bool) $this->option('no-sync-ml');
+        $all = (bool) $this->option('all');
+        $mlChunkSize = max(1, min(250, (int) ($this->option('ml-chunk') ?: 100)));
+
+        if ($syncMlOnly) {
+            return $this->runMercadoLibreSyncPhase(
+                $meliSync,
+                $filterUserId,
+                $mlChunkSize,
+                onlyPending: false,
+                forcePut: $forcePut,
+                failedBatches: 0,
+            );
+        }
+
         try {
             $token = $api->getAccessToken();
         } catch (\Throwable $e) {
@@ -42,11 +67,12 @@ class SyscomSyncStockFastCommand extends Command
             return self::FAILURE;
         }
 
-        $products = $this->resolveProducts();
+        $baseQuery = $this->buildProductsQuery($all, $filterUserId);
+        $totalProducts = (clone $baseQuery)->count();
 
-        if ($products->isEmpty()) {
+        if ($totalProducts === 0) {
             $this->line(
-                $this->option('all')
+                $all
                     ? 'No hay productos en syscom_products.'
                     : 'No hay publicaciones SYSCOM con MLM para actualizar.'
             );
@@ -62,26 +88,45 @@ class SyscomSyncStockFastCommand extends Command
         $stockChanged = 0;
         $missing = 0;
         $failedBatches = 0;
+        $batchNumber = 0;
 
         $this->info(sprintf(
             'Sincronización rápida SYSCOM: %d producto(s), lotes de %d, sucursal %s (%s).',
-            $products->count(),
+            $totalProducts,
             $chunkSize,
             $branchName,
             $branchCode
         ));
 
-        foreach ($products->chunk($chunkSize) as $chunkIndex => $chunk) {
-            $ids = $chunk
-                ->pluck('syscom_producto_id')
-                ->map(static fn ($id) => (int) $id)
-                ->filter(static fn (int $id) => $id > 0)
-                ->unique()
-                ->values()
-                ->all();
+        $baseQuery->chunkById($chunkSize, function (Collection $chunk) use (
+            $api,
+            $token,
+            $branchCode,
+            $branchName,
+            $showProgress,
+            &$processed,
+            &$changed,
+            &$stockChanged,
+            &$missing,
+            &$failedBatches,
+            &$batchNumber,
+        ): void {
+            $batchNumber++;
+
+            $ids = [];
+            foreach ($chunk as $product) {
+                if (! $product instanceof SyscomProduct) {
+                    continue;
+                }
+                $syscomId = (int) $product->syscom_producto_id;
+                if ($syscomId > 0) {
+                    $ids[$syscomId] = $syscomId;
+                }
+            }
+            $ids = array_values($ids);
 
             if ($ids === []) {
-                continue;
+                return;
             }
 
             try {
@@ -95,7 +140,7 @@ class SyscomSyncStockFastCommand extends Command
                 $failedBatches++;
 
                 Log::warning('syscom fast stock batch failed', [
-                    'batch' => $chunkIndex + 1,
+                    'batch' => $batchNumber,
                     'count' => count($ids),
                     'first_id' => $ids[0] ?? null,
                     'last_id' => $ids[count($ids) - 1] ?? null,
@@ -104,12 +149,12 @@ class SyscomSyncStockFastCommand extends Command
 
                 $this->warn(sprintf(
                     'Lote %d falló (%d productos): %s',
-                    $chunkIndex + 1,
+                    $batchNumber,
                     count($ids),
                     $e->getMessage()
                 ));
 
-                continue;
+                return;
             }
 
             $byId = [];
@@ -128,6 +173,9 @@ class SyscomSyncStockFastCommand extends Command
                     $byId[$itemId] = $item;
                 }
             }
+            unset($items);
+
+            $now = now();
 
             foreach ($chunk as $product) {
                 if (! $product instanceof SyscomProduct) {
@@ -166,39 +214,49 @@ class SyscomSyncStockFastCommand extends Command
                     )
                 );
 
+                $oldBranchStock = (int) ($product->stock_hermosillo ?? 0);
+                $oldTotalStock = (int) ($product->total_existencia ?? 0);
                 $newTotalStock = array_key_exists('total_existencia', $item)
                     ? max(0, (int) $item['total_existencia'])
-                    : (int) ($product->total_existencia ?? 0);
+                    : $oldTotalStock;
 
-                $oldBranchStock = (int) ($product->stock_hermosillo ?? 0);
+                $prices = $this->extractPricesWithOnDemandRawListFallback($product, $item);
 
-                $product->stock_hermosillo = $newBranchStock;
-                $product->total_existencia = $newTotalStock;
-                $product->raw_detail = $item;
+                $updateData = [
+                    'stock_hermosillo' => $newBranchStock,
+                    'total_existencia' => $newTotalStock,
+                    'raw_detail' => json_encode($item, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+                    'last_synced_at' => $now,
+                    'updated_at' => $now,
+                ];
 
-                $prices = SyscomPrecioExtractor::fromProductLike(
-                    is_array($product->raw_list) ? $product->raw_list : [],
-                    $item
-                );
-
+                $priceChanged = false;
                 foreach (['precio_lista', 'precio_especial', 'precio_descuento'] as $priceKey) {
-                    if ((float) ($prices[$priceKey] ?? 0) > 0) {
-                        $product->{$priceKey} = $prices[$priceKey];
+                    $candidate = (float) ($prices[$priceKey] ?? 0);
+                    if ($candidate > 0) {
+                        $oldPrice = (float) ($product->{$priceKey} ?? 0);
+                        $newPrice = round($candidate, 2);
+                        $updateData[$priceKey] = $newPrice;
+                        if ((int) round($oldPrice * 100) !== (int) round($newPrice * 100)) {
+                            $priceChanged = true;
+                        }
                     }
                 }
 
-                $meaningfulChange = $product->isDirty([
-                    'stock_hermosillo',
-                    'total_existencia',
-                    'precio_lista',
-                    'precio_especial',
-                    'precio_descuento',
-                ]);
-
                 $branchStockChanged = $oldBranchStock !== $newBranchStock;
+                $totalStockChanged = $oldTotalStock !== $newTotalStock;
+                $stockFieldChanged = $branchStockChanged || $totalStockChanged;
+                $meaningfulChange = $stockFieldChanged || $priceChanged;
 
-                $product->last_synced_at = now();
-                $product->save();
+                // Actualización atómica: la modificación local y el marcado durable de pendientes
+                // ocurren en la misma transacción (incluyendo TODAS las cuentas que comparten este producto).
+                $this->persistProductUpdateAtomically(
+                    (int) $product->id,
+                    $updateData,
+                    $stockFieldChanged,
+                    $priceChanged,
+                    $now,
+                );
 
                 if ($meaningfulChange) {
                     $changed++;
@@ -219,39 +277,68 @@ class SyscomSyncStockFastCommand extends Command
                         $meaningfulChange ? '✓ actualizado' : '· sin cambios'
                     ));
                 }
+
+                unset($byId[$productId], $item, $existencia, $updateData);
             }
-        }
+
+            unset($byId, $ids, $chunk);
+            if ($batchNumber % 5 === 0) {
+                gc_collect_cycles();
+            }
+        }, 'id');
+
+        gc_collect_cycles();
 
         $this->newLine();
         $this->info(sprintf(
-            'SYSCOM terminado: procesados=%d, modificados=%d, stock_cambió=%d, sin_respuesta=%d, lotes_fallidos=%d.',
+            'SYSCOM terminado: procesados=%d, modificados=%d, stock_cambió=%d, sin_respuesta=%d, lotes_fallidos=%d, pico_ram=%.1f MiB.',
             $processed,
             $changed,
             $stockChanged,
             $missing,
-            $failedBatches
+            $failedBatches,
+            memory_get_peak_usage(true) / 1048576
         ));
 
-        if (
-            $changed > 0
-            && ! (bool) $this->option('no-sync-ml')
-            && ! (bool) $this->option('all')
-        ) {
-            try {
-                $meliSync->syncSyscomPublicationsOnly();
-                $this->info('Mercado Libre: publicaciones SYSCOM alineadas.');
-            } catch (\Throwable $e) {
-                Log::warning('syscom fast stock: fallo sync ML SYSCOM', [
-                    'error' => $e->getMessage(),
-                ]);
-
-                $this->warn('La base SYSCOM sí se actualizó, pero Mercado Libre falló: '.$e->getMessage());
-            }
-        } elseif ($changed === 0) {
-            $this->line('Mercado Libre no se ejecutó porque no hubo cambios.');
-        } elseif ((bool) $this->option('all')) {
-            $this->line('Con --all no se sincroniza Mercado Libre automáticamente.');
+        if ($noSyncMl) {
+            return $failedBatches > 0 ? self::FAILURE : self::SUCCESS;
         }
+
+        if ($all && ! $forceSyncMl) {
+            $this->line('Con --all no se sincroniza Mercado Libre automáticamente.');
+
+            return $failedBatches > 0 ? self::FAILURE : self::SUCCESS;
+        }
+
+        $pendingMlCount = $meliSync->countPendingSyscomPublications($filterUserId);
+
+        if ($forceSyncMl) {
+            return $this->runMercadoLibreSyncPhase(
+                $meliSync,
+                $filterUserId,
+                $mlChunkSize,
+                onlyPending: false,
+                forcePut: $forcePut,
+                failedBatches: $failedBatches,
+            );
+        }
+
+        if ($changed > 0 || $pendingMlCount > 0) {
+            if ($changed === 0 && $pendingMlCount > 0) {
+                $this->info("Detectadas {$pendingMlCount} publicación(es) SYSCOM pendientes de alinear en Mercado Libre (recuperación tras fallo parcial previo).");
+            }
+
+            return $this->runMercadoLibreSyncPhase(
+                $meliSync,
+                $filterUserId,
+                $mlChunkSize,
+                onlyPending: true,
+                forcePut: $forcePut,
+                failedBatches: $failedBatches,
+            );
+        }
+
+        $this->line('Mercado Libre no se ejecutó porque no hubo cambios nuevos ni publicaciones pendientes.');
 
         return $failedBatches > 0
             ? self::FAILURE
@@ -259,34 +346,186 @@ class SyscomSyncStockFastCommand extends Command
     }
 
     /**
-     * @return Collection<int, SyscomProduct>
+     * Extrae precios USD desde la respuesta de SYSCOM y solo consulta `raw_list` bajo demanda
+     * si algún campo quedó en 0 tanto en la respuesta nueva como en la columna actual de BD.
+     *
+     * @param  array<string, mixed>  $item
+     * @return array{precio_lista: float, precio_especial: float, precio_descuento: float}
      */
-    private function resolveProducts(): Collection
+    protected function extractPricesWithOnDemandRawListFallback(SyscomProduct $product, array $item): array
     {
-        if ((bool) $this->option('all')) {
-            return SyscomProduct::query()
-                ->whereNotNull('syscom_producto_id')
-                ->where('syscom_producto_id', '>', 0)
-                ->orderBy('id')
-                ->get();
+        $prices = SyscomPrecioExtractor::fromProductLike([], $item);
+
+        $needsRawListFallback = false;
+        foreach (['precio_lista', 'precio_especial', 'precio_descuento'] as $priceKey) {
+            if ((float) ($prices[$priceKey] ?? 0) <= 0 && (float) ($product->{$priceKey} ?? 0) <= 0) {
+                $needsRawListFallback = true;
+                break;
+            }
         }
 
-        $query = SyscomMeliQueue::query()
+        if (! $needsRawListFallback) {
+            return $prices;
+        }
+
+        $rawListJson = DB::table('syscom_products')
+            ->where('id', $product->id)
+            ->value('raw_list');
+
+        if (! is_string($rawListJson) || trim($rawListJson) === '') {
+            return $prices;
+        }
+
+        $decoded = json_decode($rawListJson, true);
+        if (! is_array($decoded) || $decoded === []) {
+            return $prices;
+        }
+
+        return SyscomPrecioExtractor::fromProductLike($decoded, $item);
+    }
+
+    /**
+     * Persiste la actualización del producto y marca sus publicaciones vinculadas (de TODAS las cuentas)
+     * como pendientes de sincronizar hacia Mercado Libre en la misma transacción.
+     *
+     * @param  array<string, mixed>  $updateData
+     */
+    protected function persistProductUpdateAtomically(
+        int $productId,
+        array $updateData,
+        bool $stockFieldChanged,
+        bool $priceChanged,
+        \DateTimeInterface $now,
+    ): void {
+        DB::transaction(function () use ($productId, $updateData, $stockFieldChanged, $priceChanged, $now): void {
+            DB::table('syscom_products')
+                ->where('id', $productId)
+                ->update($updateData);
+
+            if ($stockFieldChanged || $priceChanged) {
+                $this->markProductQueuesPendingMlSync($productId, $stockFieldChanged, $priceChanged, $now);
+            }
+        });
+    }
+
+    /**
+     * Marca en BD TODAS las publicaciones vinculadas al producto (sin filtrar por --user_id)
+     * para evitar perder pendientes en cuentas secundarias cuando un producto es compartido.
+     */
+    protected function markProductQueuesPendingMlSync(
+        int $productId,
+        bool $stockFieldChanged,
+        bool $priceChanged,
+        \DateTimeInterface $now,
+    ): void {
+        $payload = ['updated_at' => $now];
+        if ($stockFieldChanged) {
+            $payload['last_stock_synced_at'] = null;
+        }
+        if ($priceChanged) {
+            $payload['last_price_synced_at'] = null;
+        }
+
+        DB::table('syscom_meli_queues')
+            ->where('syscom_product_id', $productId)
             ->whereNotNull('mlm')
-            ->with('product');
+            ->where('mlm', '!=', '')
+            ->update($payload);
+    }
 
-        $userId = (int) $this->option('user_id');
-        if ($userId > 0) {
-            $query->where('user_id', $userId);
+    private function runMercadoLibreSyncPhase(
+        MeliSyncService $meliSync,
+        ?int $filterUserId,
+        int $mlChunkSize,
+        bool $onlyPending,
+        bool $forcePut,
+        int $failedBatches,
+    ): int {
+        try {
+            $stats = $meliSync->syncSyscomPublicationsOnly(
+                userId: $filterUserId,
+                chunkSize: $mlChunkSize,
+                onlyPending: $onlyPending,
+                forcePut: $forcePut,
+            );
+
+            $skippedMissingUser = (int) ($stats['skipped_missing_user'] ?? 0);
+            $skippedMissingProduct = (int) ($stats['skipped_missing_product'] ?? 0);
+            $skippedInvalidPrice = (int) ($stats['skipped_invalid_price'] ?? 0);
+            $unprocessed = $skippedMissingUser + $skippedMissingProduct + $skippedInvalidPrice;
+            $failed = (int) ($stats['failed'] ?? 0);
+
+            $this->info(sprintf(
+                'Mercado Libre: evaluadas=%d, confirmadas=%d, omitidas_sin_cambio=%d, actualizadas=%d, fallidas=%d, omitidas_sin_usuario=%d, omitidas_sin_producto=%d, omitidas_precio_invalido=%d, pico_ram=%.1f MiB.',
+                $stats['evaluated'] ?? 0,
+                $stats['confirmed'] ?? 0,
+                $stats['skipped_noop'] ?? 0,
+                $stats['updated'] ?? 0,
+                $failed,
+                $skippedMissingUser,
+                $skippedMissingProduct,
+                $skippedInvalidPrice,
+                memory_get_peak_usage(true) / 1048576
+            ));
+
+            if ($failed > 0 || $unprocessed > 0) {
+                $this->warn(sprintf(
+                    'Recuperación ML INCOMPLETA: fallidas=%d, no_procesadas=%d (sin_usuario=%d, sin_producto=%d, precio_invalido=%d). Las fallidas quedaron marcadas como pendientes.',
+                    $failed,
+                    $unprocessed,
+                    $skippedMissingUser,
+                    $skippedMissingProduct,
+                    $skippedInvalidPrice,
+                ));
+
+                return self::FAILURE;
+            }
+        } catch (\Throwable $e) {
+            Log::warning('syscom fast stock: fallo sync ML SYSCOM', [
+                'error' => $e->getMessage(),
+            ]);
+
+            $this->warn('La base SYSCOM sí se actualizó, pero Mercado Libre falló (los pendientes se reintentarán automáticamente): '.$e->getMessage());
+
+            return self::FAILURE;
         }
 
-        return $query
-            ->orderBy('id')
-            ->get()
-            ->map(static fn (SyscomMeliQueue $row) => $row->product)
-            ->filter(static fn ($product) => $product instanceof SyscomProduct)
-            ->filter(static fn (SyscomProduct $product) => (int) $product->syscom_producto_id > 0)
-            ->unique(static fn (SyscomProduct $product) => (int) $product->id)
-            ->values();
+        return $failedBatches > 0 ? self::FAILURE : self::SUCCESS;
+    }
+
+    /**
+     * Consulta acotada en columnas y deduplicada en SQL (1 fila por syscom_products.id).
+     */
+    private function buildProductsQuery(bool $all, ?int $filterUserId): Builder
+    {
+        $query = SyscomProduct::query()
+            ->select([
+                'id',
+                'syscom_producto_id',
+                'modelo',
+                'stock_hermosillo',
+                'total_existencia',
+                'precio_lista',
+                'precio_especial',
+                'precio_descuento',
+            ])
+            ->whereNotNull('syscom_producto_id')
+            ->where('syscom_producto_id', '>', 0);
+
+        if ($all) {
+            return $query;
+        }
+
+        return $query->whereExists(function ($sub) use ($filterUserId): void {
+            $sub->select(DB::raw(1))
+                ->from('syscom_meli_queues')
+                ->whereColumn('syscom_meli_queues.syscom_product_id', 'syscom_products.id')
+                ->whereNotNull('syscom_meli_queues.mlm')
+                ->where('syscom_meli_queues.mlm', '!=', '');
+
+            if ($filterUserId !== null && $filterUserId > 0) {
+                $sub->where('syscom_meli_queues.user_id', $filterUserId);
+            }
+        });
     }
 }
