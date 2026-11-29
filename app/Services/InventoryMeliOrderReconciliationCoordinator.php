@@ -457,6 +457,14 @@ class InventoryMeliOrderReconciliationCoordinator
     ): array {
         $this->assertStateTableExists();
 
+        if (! (bool) config('inventory.meli_order_reservations.automatic', false)) {
+            return [
+                'scanned' => 0,
+                'recovered' => 0,
+                'skipped' => 0,
+            ];
+        }
+
         $limit = max(1, min(1000, $limit));
         $grace = max(0, (int) ($graceSeconds ?? config('inventory.meli_order_reservations.outbox_grace_seconds', self::DEFAULT_OUTBOX_GRACE_SECONDS)));
         $cutoff = now()->subSeconds($grace);

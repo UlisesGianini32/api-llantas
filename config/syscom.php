@@ -504,6 +504,23 @@ return [
          */
         'use_sync_lock' => filter_var(env('SYSCOM_ORDER_USE_SYNC_LOCK', true), FILTER_VALIDATE_BOOL),
         /**
+         * Protección temporal para evitar recrear pedidos históricos ya atendidos manualmente (R4.3).
+         * - sync_after: fecha/hora ISO-8601 mínima (ej. 2026-11-28T00:00:00-07:00). Vacío = sin corte fijo.
+         * - max_order_age_hours: antigüedad máxima en horas para creación automática (default 72; 0 = sin límite rodante).
+         */
+        'sync_after' => trim((string) env('SYSCOM_ORDERS_FROM_MELI_SYNC_AFTER', '')),
+        'max_order_age_hours' => max(0, (int) env('SYSCOM_ORDERS_FROM_MELI_MAX_AGE_HOURS', 72)),
+        /**
+         * Protección por cuenta vendedora ML (meli_accounts.id).
+         * - require_meli_account: exige meli_account_id no nulo en creación automática.
+         * - allowed_meli_account_ids: CSV opcional de meli_account_id autorizados (vacío = todas las cuentas vinculadas).
+         */
+        'require_meli_account' => filter_var(env('SYSCOM_ORDERS_FROM_MELI_REQUIRE_ACCOUNT', true), FILTER_VALIDATE_BOOL),
+        'allowed_meli_account_ids' => array_values(array_filter(array_map(
+            static fn (string $v): int => (int) trim($v),
+            explode(',', (string) env('SYSCOM_ORDERS_FROM_MELI_ACCOUNT_IDS', ''))
+        ), static fn (int $id): bool => $id > 0)),
+        /**
          * Cancelar pedido SYSCOM cuando la orden ML pasa a cancelada/invalid.
          * La guía pública de SYSCOM no documenta el endpoint; confirma la ruta con soporte SYSCOM
          * y fíjala en SYSCOM_ORDER_CANCEL_PATH (ej. /carrito/cancelar).

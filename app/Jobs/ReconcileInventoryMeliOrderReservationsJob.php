@@ -56,6 +56,21 @@ class ReconcileInventoryMeliOrderReservationsJob implements ShouldQueue
     {
         $coordinator = app(InventoryMeliOrderReconciliationCoordinator::class);
 
+        if (! (bool) config('inventory.meli_order_reservations.automatic', false)) {
+            try {
+                $coordinator->releasePendingIfUnowned($this->meliOrderId, $this->targetRevision);
+            } catch (Throwable) {
+                // Best-effort cleanup when automation is suspended; never fail or mutate inventory.
+            }
+
+            Log::info('Inventory Meli order reservation skipped: automation disabled', [
+                'meli_order_id' => $this->meliOrderId,
+                'target_revision' => $this->targetRevision,
+            ]);
+
+            return;
+        }
+
         try {
             $coordinator->assertStateTableExists();
             $coordinator->assertStrictAtomicQueueIfEnabled();
