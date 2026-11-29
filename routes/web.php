@@ -52,6 +52,7 @@ use App\Http\Controllers\PriceRulesController;
 use App\Http\Controllers\ProductoCompuestoController;
 use App\Http\Controllers\ProductoController;
 use App\Http\Controllers\ProductoSyncController;
+use App\Http\Controllers\MercadoPagoReportImportController;
 use App\Http\Controllers\ProfitabilityController;
 use App\Http\Controllers\ReturnCaseController;
 use App\Http\Controllers\Purchasing\PurchaseOrderController;
@@ -154,6 +155,12 @@ Route::middleware(['auth', 'role'])->group(function () {
         ->name('profitability.returns.movements.store');
     Route::post('/rentabilidad-comisiones/devoluciones/{returnCase}/reopen', [ReturnCaseController::class, 'reopen'])
         ->name('profitability.returns.reopen');
+
+    // CONCILIACIÓN MERCADO PAGO (IMPORTACIÓN DE REPORTES OFICIALES CSV)
+    Route::post('/rentabilidad-comisiones/mercado-pago/preview', [MercadoPagoReportImportController::class, 'preview'])
+        ->name('profitability.mp.preview');
+    Route::post('/rentabilidad-comisiones/mercado-pago/{mpReportImport}/confirm', [MercadoPagoReportImportController::class, 'confirm'])
+        ->name('profitability.mp.confirm');
 
     // CENTRO DE NOTIFICACIONES
     Route::prefix('notificaciones')->name('notifications.')->group(function () {

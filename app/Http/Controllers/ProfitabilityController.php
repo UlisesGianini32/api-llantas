@@ -2,9 +2,12 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\MpReportImport;
+use App\Services\Profitability\MercadoPagoReportImporterService;
 use App\Services\Profitability\ProfitabilityService;
 use App\Services\Profitability\ReturnCaseService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Schema;
 use Inertia\Inertia;
 use Inertia\Response;
 use Symfony\Component\HttpFoundation\StreamedResponse;
@@ -14,6 +17,7 @@ class ProfitabilityController extends Controller
     public function __construct(
         protected ProfitabilityService $profitabilityService,
         protected ReturnCaseService $returnCaseService,
+        protected MercadoPagoReportImporterService $mpImporter,
     ) {}
 
     /**
@@ -61,6 +65,59 @@ class ProfitabilityController extends Controller
             ? $this->returnCaseService->listCasesForUser($user, $returnFilters)
             : ['cases' => [], 'kpis' => [], 'status_labels' => []];
 
+        $accountIdFilter = $request->string('account_id', 'all')->toString();
+        $mpAccountId = ctype_digit($accountIdFilter) ? (int) $accountIdFilter : null;
+        $mpHistory = $user ? $this->mpImporter->listImportsForUser($user, $mpAccountId) : [];
+
+        $activeMpImport = null;
+        $mpImportId = $request->integer('mp_import_id');
+        if ($user && $mpImportId > 0 && Schema::hasTable('mp_report_imports')) {
+            $imp = MpReportImport::query()
+                ->with(['meliAccount:id,nickname', 'rows' => fn ($q) => $q->limit(100)])
+                ->find($mpImportId);
+
+            if ($imp !== null && ($user->isAdmin() || (int) ($imp->meliAccount?->user_id ?? 0) === (int) $user->id)) {
+                $activeMpImport = [
+                    'id' => $imp->id,
+                    'meli_account_id' => $imp->meli_account_id,
+                    'account_nickname' => $imp->meliAccount?->nickname ?? ('Cuenta #'.$imp->meli_account_id),
+                    'report_type' => $imp->report_type,
+                    'original_filename' => $imp->original_filename,
+                    'detected_encoding' => $imp->detected_encoding,
+                    'detected_delimiter' => $imp->detected_delimiter,
+                    'currency_id' => $imp->currency_id,
+                    'period_from' => $imp->period_from?->toDateString(),
+                    'period_to' => $imp->period_to?->toDateString(),
+                    'status' => $imp->status,
+                    'total_rows' => $imp->total_rows,
+                    'valid_rows' => $imp->valid_rows,
+                    'duplicate_rows' => $imp->duplicate_rows,
+                    'rejected_rows' => $imp->rejected_rows,
+                    'matched_rows' => $imp->matched_rows,
+                    'unmatched_rows' => $imp->unmatched_rows,
+                    'ambiguous_rows' => $imp->ambiguous_rows,
+                    'events_created' => $imp->events_created,
+                    'links_created' => $imp->links_created,
+                    'summary_meta' => $imp->summary_meta,
+                    'rows' => $imp->rows->map(fn ($r) => [
+                        'id' => $r->id,
+                        'row_number' => $r->row_number,
+                        'row_status' => $r->row_status,
+                        'movement_category' => $r->movement_category,
+                        'recognition_scope' => $r->recognition_scope,
+                        'source_id' => $r->source_id,
+                        'order_id' => $r->order_id,
+                        'gross_amount' => $r->gross_amount_cents !== null ? round($r->gross_amount_cents / 100, 2) : null,
+                        'net_amount' => $r->net_amount_cents !== null ? round($r->net_amount_cents / 100, 2) : null,
+                        'currency_id' => $r->currency_id,
+                        'event_date' => $r->event_date?->format('d/m/Y H:i'),
+                        'validation_error' => $r->validation_error,
+                        'candidate_order_ids' => $r->candidate_order_ids,
+                    ])->values()->all(),
+                ];
+            }
+        }
+
         return Inertia::render('Profitability/Index', [
             'metrics' => $summary['metrics'],
             'timeline' => $summary['timeline'],
@@ -72,6 +129,10 @@ class ProfitabilityController extends Controller
                 'tab' => $request->string('tab', 'rentabilidad')->toString(),
             ]),
             'returnsSection' => $returnsSection,
+            'mercadoPagoSection' => [
+                'history' => $mpHistory,
+                'activeImport' => $activeMpImport,
+            ],
             'error' => $summary['error'] ?? null,
         ]);
     }

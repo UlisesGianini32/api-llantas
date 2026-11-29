@@ -56,7 +56,7 @@ function StatCard({ title, value, subtitle, badge, badgeColor = 'bg-slate-100 te
     )
 }
 
-export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders = { data: [] }, accounts = [], filters = {}, returnsSection = { cases: [], kpis: {}, status_labels: {} }, error = null }) {
+export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders = { data: [] }, accounts = [], filters = {}, returnsSection = { cases: [], kpis: {}, status_labels: {} }, mercadoPagoSection = { history: [], activeImport: null }, error = null }) {
     const [period, setPeriod] = useState(filters.period || 'este_mes')
     const [from, setFrom] = useState(filters.from || '')
     const [to, setTo] = useState(filters.to || '')
@@ -66,6 +66,9 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
     const [search, setSearch] = useState(filters.search || '')
     const [returnStatus, setReturnStatus] = useState(filters.return_status || 'all')
     const [returnSearch, setReturnSearch] = useState(filters.return_search || '')
+    const [mpAccountId, setMpAccountId] = useState(String(accounts?.[0]?.id || ''))
+    const [mpFile, setMpFile] = useState(null)
+    const [mpUploading, setMpUploading] = useState(false)
     const [fallbackFeePct] = useState(filters.fallback_fee_pct ?? 15)
 
     // Simulador referencial en cliente (NO habilita cierres ni pagos de comisiones)
@@ -1125,6 +1128,173 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                             </tbody>
                         </table>
                     </div>
+                </div>
+
+                {/* CONCILIACIÓN MERCADO PAGO (IMPORTACIÓN DE REPORTES OFICIALES CSV) */}
+                <div id="mercado-pago" className="rounded-2xl border border-sky-200/80 bg-white p-6 shadow-xs dark:border-sky-900/50 dark:bg-neutral-900">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-slate-100 pb-4 dark:border-neutral-800">
+                        <div>
+                            <h2 className="text-lg font-black text-slate-900 dark:text-white">Conciliación Mercado Pago (Reportes Oficiales CSV)</h2>
+                            <p className="text-xs text-slate-500 dark:text-neutral-400">
+                                Soporta Reporte de Liberaciones y Todas las Transacciones (México, MXN). Previsualización sin escrituras financieras y confirmación explícita anti-doble-conteo.
+                            </p>
+                        </div>
+                    </div>
+
+                    <form
+                        onSubmit={(e) => {
+                            e.preventDefault()
+                            if (!mpAccountId || !mpFile) return
+                            setMpUploading(true)
+                            router.post('/rentabilidad-comisiones/mercado-pago/preview', {
+                                meli_account_id: mpAccountId,
+                                report_file: mpFile,
+                            }, {
+                                forceFormData: true,
+                                preserveScroll: true,
+                                onFinish: () => setMpUploading(false),
+                            })
+                        }}
+                        className="mt-4 flex flex-wrap items-end gap-3 text-xs"
+                    >
+                        <div>
+                            <label className="block font-semibold text-slate-600 dark:text-neutral-300">Cuenta Mercado Libre</label>
+                            <select
+                                value={mpAccountId}
+                                onChange={(e) => setMpAccountId(e.target.value)}
+                                className="mt-1 rounded-lg border border-slate-300 px-3 py-2 dark:border-neutral-700 dark:bg-neutral-800"
+                            >
+                                {(accounts || []).map((acc) => (
+                                    <option key={acc.id} value={acc.id}>{acc.nickname}</option>
+                                ))}
+                            </select>
+                        </div>
+                        <div className="flex-1 min-w-[220px]">
+                            <label className="block font-semibold text-slate-600 dark:text-neutral-300">Archivo CSV oficial (.csv)</label>
+                            <input
+                                type="file"
+                                accept=".csv,.txt"
+                                onChange={(e) => setMpFile(e.target.files?.[0] || null)}
+                                className="mt-1 block w-full rounded-lg border border-slate-300 px-2.5 py-1.5 dark:border-neutral-700 dark:bg-neutral-800"
+                            />
+                        </div>
+                        <button
+                            type="submit"
+                            disabled={mpUploading || !mpFile || !mpAccountId}
+                            className="rounded-lg bg-sky-600 px-4 py-2 font-bold text-white hover:bg-sky-700 disabled:opacity-50"
+                        >
+                            {mpUploading ? 'Analizando...' : 'Previsualizar CSV'}
+                        </button>
+                    </form>
+
+                    {mercadoPagoSection?.activeImport && (
+                        <div className="mt-5 rounded-xl border border-slate-200 p-4 dark:border-neutral-800 space-y-4">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="text-xs">
+                                    <p className="font-bold text-slate-900 dark:text-white">
+                                        Importación #{mercadoPagoSection.activeImport.id} · {mercadoPagoSection.activeImport.original_filename}
+                                    </p>
+                                    <p className="text-slate-500">
+                                        Tipo: <strong>{mercadoPagoSection.activeImport.report_type}</strong> · Periodo: <strong>{mercadoPagoSection.activeImport.period_from || '—'} a {mercadoPagoSection.activeImport.period_to || '—'}</strong> · Moneda: <strong>{mercadoPagoSection.activeImport.currency_id || '—'}</strong> · Estado: <strong>{mercadoPagoSection.activeImport.status}</strong>
+                                    </p>
+                                </div>
+                                {mercadoPagoSection.activeImport.status === 'previewed' && (
+                                    <button
+                                        type="button"
+                                        onClick={() => router.post(`/rentabilidad-comisiones/mercado-pago/${mercadoPagoSection.activeImport.id}/confirm`, {}, { preserveScroll: true })}
+                                        className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+                                    >
+                                        Confirmar importación
+                                    </button>
+                                )}
+                            </div>
+
+                            <div className="grid grid-cols-3 gap-2 sm:grid-cols-6 text-xs">
+                                <div className="rounded-lg bg-slate-50 p-2 dark:bg-neutral-800"><p className="text-[10px] text-slate-500">Total</p><p className="font-black">{mercadoPagoSection.activeImport.total_rows}</p></div>
+                                <div className="rounded-lg bg-emerald-50 p-2 dark:bg-emerald-950/30"><p className="text-[10px] text-emerald-700">Conciliadas</p><p className="font-black text-emerald-700">{mercadoPagoSection.activeImport.matched_rows}</p></div>
+                                <div className="rounded-lg bg-slate-50 p-2 dark:bg-neutral-800"><p className="text-[10px] text-slate-500">Duplicadas</p><p className="font-black">{mercadoPagoSection.activeImport.duplicate_rows}</p></div>
+                                <div className="rounded-lg bg-amber-50 p-2 dark:bg-amber-950/30"><p className="text-[10px] text-amber-700">Sin orden</p><p className="font-black text-amber-700">{mercadoPagoSection.activeImport.unmatched_rows}</p></div>
+                                <div className="rounded-lg bg-purple-50 p-2 dark:bg-purple-950/30"><p className="text-[10px] text-purple-700">Ambiguas</p><p className="font-black text-purple-700">{mercadoPagoSection.activeImport.ambiguous_rows}</p></div>
+                                <div className="rounded-lg bg-rose-50 p-2 dark:bg-rose-950/30"><p className="text-[10px] text-rose-700">Rechazadas</p><p className="font-black text-rose-700">{mercadoPagoSection.activeImport.rejected_rows}</p></div>
+                            </div>
+
+                            {mercadoPagoSection.activeImport.summary_meta?.fatal_error && (
+                                <p className="rounded-lg bg-rose-50 p-2 text-xs font-semibold text-rose-700">
+                                    {mercadoPagoSection.activeImport.summary_meta.fatal_error}
+                                </p>
+                            )}
+
+                            <div className="overflow-x-auto">
+                                <table className="w-full text-left text-xs">
+                                    <thead>
+                                        <tr className="border-b border-slate-200 text-[10px] font-bold uppercase text-slate-500 dark:border-neutral-800">
+                                            <th className="py-2 px-2">Fila</th>
+                                            <th className="py-2 px-2">SOURCE_ID / Orden</th>
+                                            <th className="py-2 px-2">Categoría</th>
+                                            <th className="py-2 px-2">Alcance</th>
+                                            <th className="py-2 px-2">Estado</th>
+                                            <th className="py-2 px-2 text-right">Neto</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100 dark:divide-neutral-800">
+                                        {(mercadoPagoSection.activeImport.rows || []).map((r) => (
+                                            <tr key={r.id}>
+                                                <td className="py-1.5 px-2 font-mono">{r.row_number}</td>
+                                                <td className="py-1.5 px-2 font-mono">{r.source_id || '—'} {r.order_id ? `→ #${r.order_id}` : ''}</td>
+                                                <td className="py-1.5 px-2">{r.movement_category || '—'}</td>
+                                                <td className="py-1.5 px-2">
+                                                    <StatusPill
+                                                        label={r.recognition_scope === 'economic_and_cash' ? 'Económico + Efectivo' : (r.recognition_scope === 'cash_only' ? 'Solo Efectivo' : 'No económico')}
+                                                        tone={r.recognition_scope === 'economic_and_cash' ? 'purple' : (r.recognition_scope === 'cash_only' ? 'sky' : 'slate')}
+                                                    />
+                                                </td>
+                                                <td className="py-1.5 px-2">
+                                                    <StatusPill label={r.row_status} tone={r.row_status === 'matched' ? 'emerald' : (r.row_status === 'rejected' ? 'rose' : 'amber')} />
+                                                    {r.validation_error && <p className="text-[10px] text-rose-600">{r.validation_error}</p>}
+                                                </td>
+                                                <td className="py-1.5 px-2 text-right font-bold">{formatMoney(r.net_amount)}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Historial de importaciones */}
+                    {(mercadoPagoSection?.history || []).length > 0 && (
+                        <div className="mt-5">
+                            <h3 className="text-xs font-bold uppercase text-slate-500">Historial de importaciones</h3>
+                            <div className="mt-2 overflow-x-auto">
+                                <table className="w-full text-left text-xs">
+                                    <thead>
+                                        <tr className="border-b border-slate-200 text-[10px] uppercase text-slate-500 dark:border-neutral-800">
+                                            <th className="py-2 px-2">ID / Archivo</th>
+                                            <th className="py-2 px-2">Cuenta / Tipo</th>
+                                            <th className="py-2 px-2">Estado</th>
+                                            <th className="py-2 px-2 text-right">Eventos / Vínculos</th>
+                                            <th className="py-2 px-2 text-right">Acción</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100 dark:divide-neutral-800">
+                                        {mercadoPagoSection.history.map((h) => (
+                                            <tr key={h.id}>
+                                                <td className="py-2 px-2 font-medium">#{h.id} · {h.original_filename} <span className="text-[10px] text-slate-400">({h.file_sha256})</span></td>
+                                                <td className="py-2 px-2">{h.account_nickname} · {h.report_type}</td>
+                                                <td className="py-2 px-2"><StatusPill label={h.status} tone={h.status === 'confirmed' ? 'emerald' : (h.status === 'failed' ? 'rose' : 'amber')} /></td>
+                                                <td className="py-2 px-2 text-right font-mono">{h.events_created} ev / {h.links_created} lnk</td>
+                                                <td className="py-2 px-2 text-right">
+                                                    <Link href={`/rentabilidad-comisiones?tab=mercado_pago&mp_import_id=${h.id}`} className="text-sky-600 hover:underline font-semibold">
+                                                        Ver
+                                                    </Link>
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    )}
                 </div>
             </div>
         </AppShell>
