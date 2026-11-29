@@ -46,14 +46,14 @@ class SyscomSyncOrdersFromMeliCommand extends Command
             ? max(0, (int) $maxAgeOption)
             : max(0, (int) config('syscom.orders_from_meli.max_order_age_hours', 72));
 
-        $defaultUser = $explicitUserId > 0
-            ? User::query()->find($explicitUserId)
-            : User::query()->whereNotNull('access_token')->first();
+        $explicitUser = null;
+        if ($explicitUserId > 0) {
+            $explicitUser = User::query()->find($explicitUserId);
+            if (! $explicitUser || ! $explicitUser->access_token) {
+                $this->error("No se encontró el usuario --user_id={$explicitUserId} con access_token válido.");
 
-        if (! $defaultUser || ! $defaultUser->access_token) {
-            $this->error('No se encontró usuario con access_token para consultar ML.');
-
-            return self::FAILURE;
+                return self::FAILURE;
+            }
         }
 
         $allowedAccountIds = array_values(array_filter(
@@ -141,7 +141,17 @@ class SyscomSyncOrdersFromMeliCommand extends Command
                 continue;
             }
 
-            $resolvedUser = $this->resolveUserForOrder($order, $explicitUserId, $defaultUser);
+            $resolvedUser = $this->resolveUserForOrder($order, $explicitUser);
+            if (! $resolvedUser) {
+                $filtered++;
+                $this->warn(sprintf(
+                    'OMIT ML %s: cuenta ML %s sin usuario asociado válido (se evita fallback silencioso a otro usuario)',
+                    $order->order_id,
+                    (string) ($order->meli_account_id ?? 'NULL'),
+                ));
+
+                continue;
+            }
 
             if ($isDryRun) {
                 $this->line(sprintf(
@@ -186,20 +196,24 @@ class SyscomSyncOrdersFromMeliCommand extends Command
         return $syncAfter ?? $rolling;
     }
 
-    private function resolveUserForOrder(MeliOrder $order, int $explicitUserId, User $defaultUser): User
+    private function resolveUserForOrder(MeliOrder $order, ?User $explicitUser): ?User
     {
-        if ($explicitUserId > 0) {
-            return $defaultUser;
+        if ($explicitUser !== null) {
+            return $explicitUser;
+        }
+
+        if (! $order->meli_account_id) {
+            return null;
         }
 
         $account = $order->relationLoaded('meliAccount')
             ? $order->meliAccount
-            : ($order->meli_account_id ? MeliAccount::query()->with('user')->find($order->meli_account_id) : null);
+            : MeliAccount::query()->with('user')->find($order->meli_account_id);
 
-        if ($account && $account->user) {
-            return $account->user;
+        if (! $account || ! $account->user) {
+            return null;
         }
 
-        return $defaultUser;
+        return $account->user;
     }
 }

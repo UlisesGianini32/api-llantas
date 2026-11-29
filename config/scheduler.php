@@ -65,6 +65,14 @@ return [
         FILTER_VALIDATE_BOOL
     ),
 
+    // Exclusión mutua global entre tareas pesadas distintas desde invocaciones paralelas de cron (R4.3.1).
+    'global_serialization_lock' => filter_var(
+        env('SCHEDULER_GLOBAL_SERIALIZATION_LOCK', $recoveryMode),
+        FILTER_VALIDATE_BOOL
+    ),
+    'global_lock_key' => (string) env('SCHEDULER_GLOBAL_LOCK_KEY', 'scheduler:r43:heavy-task-lock'),
+    'global_lock_ttl_seconds' => max(60, (int) env('SCHEDULER_GLOBAL_LOCK_TTL_SECONDS', 300)),
+
     // Lote máximo para syscom:sync-orders-from-ml desde el scheduler (más acotado en recuperación).
     'syscom_orders_max' => max(1, (int) env('SCHEDULER_SYSCOM_ORDERS_MAX', $recoveryMode ? 50 : 100)),
 ];

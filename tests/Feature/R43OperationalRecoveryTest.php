@@ -23,6 +23,7 @@ use App\Services\MeliSharedStockOrderService;
 use App\Services\StockService;
 use App\Services\SyscomApiService;
 use App\Services\SyscomOrderFromMeliService;
+use App\Support\SchedulerGlobalLock;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Client\ConnectionException;
@@ -520,6 +521,134 @@ class R43OperationalRecoveryTest extends TestCase
             $this->assertTrue($event->withoutOverlapping, "Tarea sin withoutOverlapping: {$event->command}");
             $this->assertFalse($event->runInBackground, "Tarea en background durante modo recuperación: {$event->command}");
         }
+    }
+
+    public function test_syscom_response_with_only_orden_compra_is_treated_as_ambiguous_and_never_as_valid_folio(): void
+    {
+        $user = $this->createUserWithToken('seller4@example.com');
+        $account = MeliAccount::create([
+            'user_id' => $user->id,
+            'meli_user_id' => '139184271',
+            'nickname' => 'MRPOOLHMO',
+            'is_default' => true,
+        ]);
+
+        // Prueba directa del extractor
+        $this->assertNull(SyscomOrderFromMeliService::extractFolioFromSyscomResponse([
+            'orden_compra' => 'ML-2000019851365388',
+            'status' => 'ok',
+        ], 'ML-2000019851365388'));
+        $this->assertNull(SyscomOrderFromMeliService::extractFolioFromSyscomResponse([
+            'pedido' => 'ML-2000019851365388',
+        ], 'ML-2000019851365388'));
+        $this->assertSame(
+            '576-8262787/26-API',
+            SyscomOrderFromMeliService::extractFolioFromSyscomResponse([
+                'orden_compra' => 'ML-2000019851365388',
+                'resumen' => ['folio_pedido' => '576-8262787/26-API'],
+            ], 'ML-2000019851365388')
+        );
+
+        // Flujo completo: HTTP 200 solo con orden_compra debe marcarse como ambiguo y no reintentarse
+        $order = $this->createSyscomMeliOrder(
+            accountId: $account->id,
+            remoteOrderId: 2000019851365999,
+            sku: 'SYSCOM-241827',
+            dateCreated: now()->subMinutes(15)->toIso8601String(),
+        );
+
+        $this->mockSyscomToken();
+        Http::fake([
+            'https://developers.syscom.mx/api/v1/carrito/generar' => Http::response([
+                'orden_compra' => 'ML-2000019851365999',
+                'status' => 'ok',
+            ], 200),
+        ]);
+
+        $this->artisan('syscom:sync-orders-from-ml', ['--max' => 10])
+            ->assertSuccessful();
+
+        $order->refresh();
+        $this->assertNull($order->syscom_order_folio);
+        $this->assertStringStartsWith(
+            SyscomOrderFromMeliService::AMBIGUOUS_ERROR_PREFIX,
+            (string) $order->syscom_order_error,
+        );
+
+        // Segunda corrida no debe reintentar
+        $this->artisan('syscom:sync-orders-from-ml', ['--max' => 10])
+            ->assertSuccessful();
+        Http::assertSentCount(1);
+    }
+
+    public function test_syscom_command_never_silently_falls_back_to_unrelated_user_when_account_lacks_user(): void
+    {
+        // Existe otro usuario con token en BD, pero la cuenta de la orden no tiene user_id vinculado
+        $this->createUserWithToken('unrelated-user@example.com');
+
+        $orphanAccount = MeliAccount::create([
+            'user_id' => null,
+            'meli_user_id' => '555444333',
+            'nickname' => 'ORPHAN_ACCOUNT',
+            'is_default' => false,
+        ]);
+
+        $order = $this->createSyscomMeliOrder(
+            accountId: $orphanAccount->id,
+            remoteOrderId: 2000019851365777,
+            sku: 'SYSCOM-241827',
+            dateCreated: now()->subMinutes(10)->toIso8601String(),
+        );
+
+        $this->mockSyscomToken();
+        Http::fake();
+
+        $this->artisan('syscom:sync-orders-from-ml', ['--max' => 10])
+            ->assertSuccessful()
+            ->expectsOutputToContain('sin usuario asociado');
+
+        Http::assertNothingSent();
+        $this->assertNull($order->fresh()->syscom_order_synced_at);
+    }
+
+    public function test_scheduler_global_lock_prevents_concurrent_different_heavy_tasks_and_allows_syscom_stock_fast_independently(): void
+    {
+        SchedulerGlobalLock::reset();
+
+        // Dos tareas distintas no pueden ejecutarse simultáneamente mientras el lock global esté tomado
+        $this->assertTrue(SchedulerGlobalLock::acquire('meli:sync-orders-today', 300));
+        $this->assertFalse(SchedulerGlobalLock::acquire('meli:sync-questions', 300));
+        $this->assertFalse(SchedulerGlobalLock::acquire('syscom:sync-orders-from-ml', 300));
+
+        // Tras liberar la primera tarea, la siguiente sí puede adquirirse
+        SchedulerGlobalLock::release('meli:sync-orders-today');
+        $this->assertTrue(SchedulerGlobalLock::acquire('meli:sync-questions', 300));
+        SchedulerGlobalLock::release('meli:sync-questions');
+
+        // syscom:sync-stock-fast puede habilitarse independientemente mientras el inventario interno sigue suspendido
+        config()->set('inventory.meli_order_reservations.automatic', false);
+        config()->set('scheduler.operational_recovery_mode', true);
+        config()->set('scheduler.global_serialization_lock', true);
+        config()->set('scheduler.allow_background_processes', false);
+        config()->set('scheduler.tasks', [
+            'stock_sync' => false,
+            'full_stock_sync' => false,
+            'historical_orders_sync' => false,
+            'syscom_stock_fast' => true,
+            'price_manager_sync' => false,
+            'beauty_scheduled_prices' => false,
+            'photo_index_reconcile' => false,
+        ]);
+
+        $freshSchedule = new Schedule($this->app);
+        $this->app->instance(Schedule::class, $freshSchedule);
+        \Illuminate\Support\Facades\Schedule::clearResolvedInstance(Schedule::class);
+        require base_path('routes/console.php');
+
+        $joined = implode("\n", array_map(static fn ($e): string => (string) $e->command, $freshSchedule->events()));
+        $this->assertStringContainsString('syscom:sync-stock-fast', $joined);
+        $this->assertStringNotContainsString('meli:sync-stock', $joined);
+        $this->assertStringNotContainsString('meli:sync-full-stock', $joined);
     }
 
     private function createUserWithToken(string $email): User

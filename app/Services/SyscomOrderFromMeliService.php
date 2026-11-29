@@ -335,16 +335,57 @@ class SyscomOrderFromMeliService
     }
 
     /**
+     * Valida que un candidato extraído sea un folio real de SYSCOM y no una referencia local
+     * como `orden_compra` (`ML-<order_id>`) ni valores genéricos de estado.
+     */
+    public static function isValidSyscomFolioCandidate(
+        string $candidate,
+        ?string $expectedOrdenCompra = null,
+        ?string $echoedOrdenCompra = null,
+    ): bool {
+        $trimmed = trim($candidate);
+        if ($trimmed === '' || strlen($trimmed) < 4) {
+            return false;
+        }
+
+        $lower = mb_strtolower($trimmed);
+        if (in_array($lower, ['null', 'false', 'true', '0', 'undefined', 'ok', 'error', 'pending', 'guardado'], true)) {
+            return false;
+        }
+
+        // Nunca confundir nuestra referencia `orden_compra` (ML-<order_id>) con un folio SYSCOM.
+        if (str_starts_with($lower, 'ml-')) {
+            return false;
+        }
+
+        if ($expectedOrdenCompra !== null && trim($expectedOrdenCompra) !== '' && strcasecmp($trimmed, trim($expectedOrdenCompra)) === 0) {
+            return false;
+        }
+
+        if ($echoedOrdenCompra !== null && trim($echoedOrdenCompra) !== '' && strcasecmp($trimmed, trim($echoedOrdenCompra)) === 0) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
      * Extrae de forma inteligente y resiliente el folio del pedido desde cualquier estructura
      * devuelta por SYSCOM (resumen, raíz, datos, resultado o búsqueda recursiva por regex).
+     *
+     * Nunca acepta `orden_compra` ni valores `ML-*` como folio válido.
      */
-    public static function extractFolioFromSyscomResponse(mixed $json): ?string
+    public static function extractFolioFromSyscomResponse(mixed $json, ?string $expectedOrdenCompra = null): ?string
     {
         if (! is_array($json)) {
             return null;
         }
 
-        // 1. Candidatos directos conocidos por orden de prioridad
+        $echoedOrdenCompra = is_scalar($json['orden_compra'] ?? null)
+            ? trim((string) $json['orden_compra'])
+            : null;
+
+        // 1. Candidatos directos conocidos por orden de prioridad (EXCLUYE orden_compra)
         $candidates = [
             data_get($json, 'resumen.folio_pedido'),
             data_get($json, 'resumen.folio'),
@@ -354,7 +395,6 @@ class SyscomOrderFromMeliService
             data_get($json, 'folio'),
             data_get($json, 'pedido'),
             data_get($json, 'orden'),
-            data_get($json, 'orden_compra'),
             data_get($json, 'datos.folio_pedido'),
             data_get($json, 'datos.folio'),
             data_get($json, 'data.folio_pedido'),
@@ -375,7 +415,7 @@ class SyscomOrderFromMeliService
         foreach ($candidates as $c) {
             if (is_scalar($c)) {
                 $str = trim((string) $c);
-                if ($str !== '' && ! in_array(mb_strtolower($str), ['null', 'false', '0', 'undefined'], true)) {
+                if (self::isValidSyscomFolioCandidate($str, $expectedOrdenCompra, $echoedOrdenCompra)) {
                     return $str;
                 }
             }
@@ -385,12 +425,18 @@ class SyscomOrderFromMeliService
         $regex = '/\b(\d{2,4}-\d{5,10}(?:\/\d{2}-[A-Za-z0-9]+)?)\b/i';
         $foundByRegex = null;
 
-        array_walk_recursive($json, function ($val) use (&$foundByRegex, $regex) {
+        array_walk_recursive($json, function ($val, $key) use (&$foundByRegex, $regex, $expectedOrdenCompra, $echoedOrdenCompra) {
             if ($foundByRegex !== null) {
                 return;
             }
+            if (mb_strtolower((string) $key) === 'orden_compra') {
+                return;
+            }
             if (is_string($val) && preg_match($regex, $val, $matches)) {
-                $foundByRegex = trim($matches[1]);
+                $candidate = trim($matches[1]);
+                if (self::isValidSyscomFolioCandidate($candidate, $expectedOrdenCompra, $echoedOrdenCompra)) {
+                    $foundByRegex = $candidate;
+                }
             }
         });
 
@@ -398,18 +444,22 @@ class SyscomOrderFromMeliService
             return $foundByRegex;
         }
 
-        // 3. Búsqueda recursiva por claves que contengan 'folio' o 'pedido'
+        // 3. Búsqueda recursiva por claves que contengan 'folio' o 'pedido' (nunca orden_compra)
         $foundByKey = null;
-        $searchKeys = function ($arr) use (&$searchKeys, &$foundByKey) {
+        $searchKeys = function ($arr) use (&$searchKeys, &$foundByKey, $expectedOrdenCompra, $echoedOrdenCompra) {
             if ($foundByKey !== null || ! is_array($arr)) {
                 return;
             }
             foreach ($arr as $key => $val) {
                 $keyStr = mb_strtolower((string) $key);
+                if (in_array($keyStr, ['orden_compra', 'order_id', 'meli_order_id'], true)) {
+                    continue;
+                }
                 if ((str_contains($keyStr, 'folio') || str_contains($keyStr, 'pedido')) && is_scalar($val)) {
                     $s = trim((string) $val);
-                    if (strlen($s) >= 4 && ! in_array(mb_strtolower($s), ['null', 'false', 'undefined'], true)) {
+                    if (self::isValidSyscomFolioCandidate($s, $expectedOrdenCompra, $echoedOrdenCompra)) {
                         $foundByKey = $s;
+
                         return;
                     }
                 }
@@ -606,7 +656,7 @@ class SyscomOrderFromMeliService
             }
 
             $json = $resp->json();
-            $folio = self::extractFolioFromSyscomResponse($json);
+            $folio = self::extractFolioFromSyscomResponse($json, 'ML-' . $order->order_id);
 
             $order->syscom_order_folio = $folio;
             $order->syscom_order_synced_at = now();
