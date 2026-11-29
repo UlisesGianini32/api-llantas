@@ -6,12 +6,14 @@ use App\Models\Llanta;
 use App\Models\MeliPublication;
 use App\Models\ProductoCompuesto;
 use App\Models\SyscomMeliQueue;
+use App\Models\SyscomProduct;
 use App\Models\User;
 use Carbon\Carbon;
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\TransferException;
 use GuzzleHttp\Pool;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 class MeliSyncService
@@ -143,12 +145,35 @@ class MeliSyncService
     }
 
     /**
-     * Solo publicaciones SYSCOM (stock Hermosillo + pausa si no hay existencia local).
+     * Cuenta publicaciones SYSCOM con cambios locales pendientes de reflejar en Mercado Libre.
      */
-    public function syncSyscomPublicationsOnly(): void
+    public function countPendingSyscomPublications(?int $userId = null): int
+    {
+        return (int) SyscomMeliQueue::query()
+            ->join('syscom_products', 'syscom_products.id', '=', 'syscom_meli_queues.syscom_product_id')
+            ->whereNotNull('syscom_meli_queues.mlm')
+            ->where('syscom_meli_queues.mlm', '!=', '')
+            ->when($userId !== null && $userId > 0, static fn ($q) => $q->where('syscom_meli_queues.user_id', $userId))
+            ->where(function ($q): void {
+                $q->whereNull('syscom_meli_queues.last_stock_synced_at')
+                    ->orWhere(function ($nested): void {
+                        $nested->whereNotNull('syscom_products.last_synced_at')
+                            ->whereColumn('syscom_products.last_synced_at', '>', 'syscom_meli_queues.last_stock_synced_at');
+                    });
+            })
+            ->count();
+    }
+
+    /**
+     * Solo publicaciones SYSCOM (stock Hermosillo + pausa si no hay existencia local).
+     *
+     * @return array{evaluated:int, confirmed:int, skipped_noop:int, updated:int, failed:int}
+     */
+    public function syncSyscomPublicationsOnly(?int $userId = null, int $chunkSize = 100, bool $onlyPending = false): array
     {
         $this->ensureFreshToken();
-        $this->syncSyscomPublications();
+
+        return $this->syncSyscomPublications($userId, $chunkSize, $onlyPending);
     }
 
     protected function syncLlantas()
@@ -265,91 +290,259 @@ class MeliSyncService
         }
     }
 
-    protected function syncSyscomPublications(): void
+    /**
+     * Sincroniza publicaciones SYSCOM en lotes acotados (sin cargar colecciones completas en RAM).
+     *
+     * @return array{evaluated:int, confirmed:int, skipped_noop:int, updated:int, failed:int}
+     */
+    protected function syncSyscomPublications(?int $onlyUserId = null, int $chunkSize = 100, bool $onlyPending = false): array
     {
+        $chunkSize = max(1, min(250, $chunkSize));
         $pricing = app(SyscomProductPricingService::class);
-        $queues = SyscomMeliQueue::query()
-            ->whereNotNull('mlm')
-            ->where('mlm', '!=', '')
-            ->with('product')
-            ->get();
+        $publisher = app(SyscomMeliPublishService::class);
 
-        if ($queues->isEmpty()) {
-            return;
+        $stats = [
+            'evaluated' => 0,
+            'confirmed' => 0,
+            'skipped_noop' => 0,
+            'updated' => 0,
+            'failed' => 0,
+        ];
+
+        $userIdsQuery = SyscomMeliQueue::query()
+            ->whereNotNull('syscom_meli_queues.mlm')
+            ->where('syscom_meli_queues.mlm', '!=', '')
+            ->when($onlyUserId !== null && $onlyUserId > 0, static fn ($q) => $q->where('syscom_meli_queues.user_id', $onlyUserId));
+
+        if ($onlyPending) {
+            $userIdsQuery
+                ->join('syscom_products', 'syscom_products.id', '=', 'syscom_meli_queues.syscom_product_id')
+                ->where(function ($q): void {
+                    $q->whereNull('syscom_meli_queues.last_stock_synced_at')
+                        ->orWhere(function ($nested): void {
+                            $nested->whereNotNull('syscom_products.last_synced_at')
+                                ->whereColumn('syscom_products.last_synced_at', '>', 'syscom_meli_queues.last_stock_synced_at');
+                        });
+                });
         }
 
-        Log::info('MELI SYNC: Sincronizando publicaciones SYSCOM: '.$queues->count());
+        $userIds = $userIdsQuery
+            ->distinct()
+            ->orderBy('syscom_meli_queues.user_id')
+            ->pluck('syscom_meli_queues.user_id')
+            ->map(static fn ($id): int => (int) $id)
+            ->filter(static fn (int $id): bool => $id > 0)
+            ->values()
+            ->all();
 
-        foreach ($queues->groupBy('user_id') as $userId => $list) {
+        if ($userIds === []) {
+            return $stats;
+        }
+
+        $pauseAtOrBelow = (int) config('services.meli.pause_syscom_when_stock_at_or_below', 0);
+
+        foreach ($userIds as $userId) {
             $mlUser = User::query()
-                ->where('id', (int) $userId)
+                ->where('id', $userId)
                 ->whereNotNull('access_token')
                 ->whereNotNull('meli_id')
                 ->first();
+
             if (! $mlUser) {
                 continue;
             }
 
-            $this->runWithMeliUser($mlUser, function () use ($list, $pricing, $mlUser) {
-                $pauseAtOrBelow = (int) config('services.meli.pause_syscom_when_stock_at_or_below', 0);
+            $this->runWithMeliUser($mlUser, function () use (
+                $mlUser,
+                $pricing,
+                $publisher,
+                $pauseAtOrBelow,
+                $chunkSize,
+                $onlyPending,
+                &$stats,
+            ): void {
+                $queueQuery = SyscomMeliQueue::query()
+                    ->select([
+                        'syscom_meli_queues.id',
+                        'syscom_meli_queues.user_id',
+                        'syscom_meli_queues.syscom_product_id',
+                        'syscom_meli_queues.syscom_producto_id',
+                        'syscom_meli_queues.price_scope',
+                        'syscom_meli_queues.price_mode',
+                        'syscom_meli_queues.desired_price',
+                        'syscom_meli_queues.mlm',
+                        'syscom_meli_queues.last_stock_synced_at',
+                        'syscom_meli_queues.last_price_synced_at',
+                    ])
+                    ->where('syscom_meli_queues.user_id', $mlUser->id)
+                    ->whereNotNull('syscom_meli_queues.mlm')
+                    ->where('syscom_meli_queues.mlm', '!=', '');
 
-                $mlms = $list->pluck('mlm')->filter()->map(fn ($m) => (string) $m)->values()->all();
-                $pubsByMlm = MeliPublication::query()
-                    ->where('user_id', $mlUser->id)
-                    ->whereIn('mlm', $mlms)
-                    ->get()
-                    ->keyBy('mlm');
-
-                $rows = [];
-                foreach ($list as $q) {
-                    $p = $q->product;
-                    if (! $p) {
-                        continue;
-                    }
-                    try {
-                        $scope = (string) ($q->price_scope ?: 'llanta');
-                        $price = (float) $pricing->priceFor($p, $scope, $q);
-                        $stock = (int) ($p->stock_hermosillo ?? 0);
-                        if ($price <= 0) {
-                            Log::warning("MELI SYNC: [SYSCOM] precio 0, omite -> {$q->mlm}");
-
-                            continue;
-                        }
-                        $sku = app(SyscomMeliPublishService::class)->makeSku((int) $p->syscom_producto_id);
-                        if (strtolower((string) ($q->price_mode ?? 'auto')) === 'manual') {
-                            Log::debug("MELI SYNC: [SYSCOM] precio MANUAL \${$price} -> {$q->mlm}");
-                        }
-
-                        $mlm = (string) $q->mlm;
-                        $row = [
-                            'sku' => $sku,
-                            'mlm' => $mlm,
-                            'stock' => $stock,
-                            'price' => $price,
-                        ];
-
-                        $pub = $pubsByMlm->get($mlm);
-                        $mlStatus = mb_strtolower((string) ($pub->status ?? ''));
-
-                        if ($pauseAtOrBelow >= 0 && $stock <= $pauseAtOrBelow) {
-                            // Sin stock en Hermosillo: pausar en ML (no surtir de otra sucursal).
-                            $row['status'] = 'paused';
-                            Log::info("MELI SYNC: [SYSCOM] stock={$stock} (Hermosillo) -> pausada en ML ({$mlm})");
-                        } elseif ($mlStatus === 'paused' && $stock > $pauseAtOrBelow) {
-                            // Volvió a haber stock: reactivar la publicación.
-                            $row['status'] = 'active';
-                            Log::info("MELI SYNC: [SYSCOM] stock={$stock} (Hermosillo) -> reactivada en ML ({$mlm})");
-                        }
-
-                        $rows[] = $row;
-                    } catch (\Throwable $e) {
-                        Log::error("MELI SYNC: [SYSCOM] error armando fila {$q->mlm}: ".$e->getMessage());
-                    }
+                if ($onlyPending) {
+                    $queueQuery
+                        ->join('syscom_products', 'syscom_products.id', '=', 'syscom_meli_queues.syscom_product_id')
+                        ->where(function ($q): void {
+                            $q->whereNull('syscom_meli_queues.last_stock_synced_at')
+                                ->orWhere(function ($nested): void {
+                                    $nested->whereNotNull('syscom_products.last_synced_at')
+                                        ->whereColumn('syscom_products.last_synced_at', '>', 'syscom_meli_queues.last_stock_synced_at');
+                                });
+                        });
                 }
 
-                $this->applyItemUpdatesConcurrent($rows, $pubsByMlm);
+                $batchNumber = 0;
+                $queueQuery->chunkById($chunkSize, function (Collection $chunk) use (
+                    $mlUser,
+                    $pricing,
+                    $publisher,
+                    $pauseAtOrBelow,
+                    &$stats,
+                    &$batchNumber,
+                ): void {
+                    $batchNumber++;
+
+                    $productIds = $chunk
+                        ->pluck('syscom_product_id')
+                        ->map(static fn ($id): int => (int) $id)
+                        ->filter(static fn (int $id): bool => $id > 0)
+                        ->unique()
+                        ->values()
+                        ->all();
+
+                    if ($productIds === []) {
+                        return;
+                    }
+
+                    // Cargar únicamente columnas necesarias para stock y precio (sin raw_detail/raw_list/descripcion).
+                    $productsById = SyscomProduct::query()
+                        ->select([
+                            'id',
+                            'syscom_producto_id',
+                            'stock_hermosillo',
+                            'precio_lista',
+                            'precio_especial',
+                            'precio_descuento',
+                        ])
+                        ->whereIn('id', $productIds)
+                        ->get()
+                        ->keyBy('id');
+
+                    $mlms = $chunk
+                        ->pluck('mlm')
+                        ->filter()
+                        ->map(static fn ($m): string => (string) $m)
+                        ->unique()
+                        ->values()
+                        ->all();
+
+                    $pubsByMlm = MeliPublication::query()
+                        ->select(['id', 'user_id', 'mlm', 'sku', 'status', 'raw'])
+                        ->where('user_id', $mlUser->id)
+                        ->whereIn('mlm', $mlms)
+                        ->get()
+                        ->keyBy('mlm');
+
+                    $rows = [];
+                    foreach ($chunk as $q) {
+                        $p = $productsById->get($q->syscom_product_id);
+                        if (! $p instanceof SyscomProduct) {
+                            continue;
+                        }
+
+                        try {
+                            $isManual = strtolower((string) ($q->price_mode ?? 'auto')) === 'manual';
+                            // Fallback puntual solo si las 3 columnas numéricas de precio están en 0.
+                            if (
+                                ! $isManual
+                                && (float) ($p->precio_lista ?? 0) <= 0
+                                && (float) ($p->precio_especial ?? 0) <= 0
+                                && (float) ($p->precio_descuento ?? 0) <= 0
+                            ) {
+                                $rawFallback = SyscomProduct::query()
+                                    ->select(['id', 'raw_list', 'raw_detail'])
+                                    ->find($p->id);
+                                if ($rawFallback) {
+                                    $p->raw_list = $rawFallback->raw_list;
+                                    $p->raw_detail = $rawFallback->raw_detail;
+                                }
+                            }
+
+                            $scope = (string) ($q->price_scope ?: 'llanta');
+                            $price = (float) $pricing->priceFor($p, $scope, $q);
+                            $stock = (int) ($p->stock_hermosillo ?? 0);
+
+                            if ($price <= 0) {
+                                Log::warning("MELI SYNC: [SYSCOM] precio 0, omite -> {$q->mlm}");
+
+                                continue;
+                            }
+
+                            $sku = $publisher->makeSku((int) $p->syscom_producto_id);
+                            if ($isManual) {
+                                Log::debug("MELI SYNC: [SYSCOM] precio MANUAL \${$price} -> {$q->mlm}");
+                            }
+
+                            $mlm = (string) $q->mlm;
+                            $row = [
+                                'sku' => $sku,
+                                'mlm' => $mlm,
+                                'stock' => $stock,
+                                'price' => $price,
+                            ];
+
+                            $pub = $pubsByMlm->get($mlm);
+                            $mlStatus = mb_strtolower((string) ($pub->status ?? ''));
+
+                            if ($pauseAtOrBelow >= 0 && $stock <= $pauseAtOrBelow) {
+                                // Sin stock en Hermosillo: pausar en ML (no surtir de otra sucursal).
+                                $row['status'] = 'paused';
+                                Log::info("MELI SYNC: [SYSCOM] stock={$stock} (Hermosillo) -> pausada en ML ({$mlm})");
+                            } elseif ($mlStatus === 'paused' && $stock > $pauseAtOrBelow) {
+                                // Volvió a haber stock: reactivar la publicación.
+                                $row['status'] = 'active';
+                                Log::info("MELI SYNC: [SYSCOM] stock={$stock} (Hermosillo) -> reactivada en ML ({$mlm})");
+                            }
+
+                            $rows[] = $row;
+                        } catch (\Throwable $e) {
+                            $stats['failed']++;
+                            Log::error("MELI SYNC: [SYSCOM] error armando fila {$q->mlm}: ".$e->getMessage());
+                        }
+                    }
+
+                    $stats['evaluated'] += count($rows);
+
+                    $batchResult = $this->applyItemUpdatesConcurrent($rows, $pubsByMlm);
+                    $confirmedMlms = $batchResult['confirmed_mlms'];
+
+                    $stats['confirmed'] += count($confirmedMlms);
+                    $stats['skipped_noop'] += $batchResult['skipped_noop'];
+                    $stats['updated'] += $batchResult['updated'];
+                    $stats['failed'] += $batchResult['failed'];
+
+                    if ($confirmedMlms !== []) {
+                        $syncedAt = now();
+                        DB::table('syscom_meli_queues')
+                            ->where('user_id', $mlUser->id)
+                            ->whereIn('mlm', $confirmedMlms)
+                            ->update([
+                                'last_stock_synced_at' => $syncedAt,
+                                'last_price_synced_at' => $syncedAt,
+                                'updated_at' => $syncedAt,
+                            ]);
+                    }
+
+                    unset($rows, $pubsByMlm, $productsById, $mlms, $productIds, $confirmedMlms, $batchResult, $chunk);
+                    if ($batchNumber % 5 === 0) {
+                        gc_collect_cycles();
+                    }
+                }, 'syscom_meli_queues.id', 'id');
             });
         }
+
+        Log::info('MELI SYNC: Sincronización SYSCOM completada', $stats);
+
+        return $stats;
     }
 
     protected function runWithMeliUser(User $user, \Closure $fn): void
@@ -472,152 +665,182 @@ class MeliSyncService
 
     /**
      * Varios PUT /items/{id} en paralelo y persiste desde la respuesta (sin GET previo).
+     * Procesa en sublotes acotados para evitar picos de RAM si recibe cientos/miles de filas.
      *
      * @param  array<int, array{sku: string, mlm: string, stock: int, price: float, status?: ?string}>  $rows
-     * @param  Collection<string, MeliPublication>|null  $pubScopeByMlm  colección ya cargada (evita segundo SELECT en llantas)
+     * @param  Collection<string, MeliPublication>|null  $pubScopeByMlm  colección ya cargada (evita segundo SELECT)
+     * @return array{confirmed_mlms: list<string>, skipped_noop: int, updated: int, failed: int}
      */
-    protected function applyItemUpdatesConcurrent(array $rows, ?Collection $pubScopeByMlm = null): void
+    protected function applyItemUpdatesConcurrent(array $rows, ?Collection $pubScopeByMlm = null): array
     {
+        $result = [
+            'confirmed_mlms' => [],
+            'skipped_noop' => 0,
+            'updated' => 0,
+            'failed' => 0,
+        ];
+
         $rows = array_values($rows);
         if ($rows === []) {
-            return;
+            return $result;
         }
 
         $legacyAccountId = $this->stockOwnership->legacyAccountIdForUser(
             (int) $this->user->id,
             (string) $this->meliId,
         );
-        $inventoryOwnsStock = [];
-        foreach ($rows as $row) {
-            $mlm = (string) ($row['mlm'] ?? '');
-            $inventoryOwnsStock[$mlm] = $this->stockOwnership->shouldSkipLegacyListing($legacyAccountId, $mlm);
-            if ($inventoryOwnsStock[$mlm]) {
-                Log::warning('MELI SYNC: Inventory owns stock; legacy available_quantity omitted', [
-                    'account_id' => $legacyAccountId,
-                    'mlm' => $row['mlm'] ?? null,
-                    'sku' => $row['sku'] ?? null,
-                ]);
-            }
-        }
-
-        $shouldPutRows = [];
-        $skippedMlms = [];
-
-        if ($this->noopSkipPutEnabled()) {
-            $pubMap = $pubScopeByMlm;
-            if ($pubMap === null) {
-                $mlms = array_values(array_unique(array_map(static fn (array $r) => $r['mlm'], $rows)));
-                $pubMap = MeliPublication::query()
-                    ->where('user_id', $this->user->id)
-                    ->whereIn('mlm', $mlms)
-                    ->get()
-                    ->keyBy('mlm');
-            }
-
-            foreach ($rows as $row) {
-                $pub = $pubMap->get($row['mlm']);
-                $includeStock = ! ($inventoryOwnsStock[(string) $row['mlm']] ?? false);
-                if ($this->rowMatchesPublication($row, $pub, $includeStock)) {
-                    $skippedMlms[] = $row['mlm'];
-
-                    continue;
-                }
-                $shouldPutRows[] = $row;
-            }
-
-            if ($skippedMlms !== []) {
-                $uniqueSkipped = array_values(array_unique($skippedMlms));
-                MeliPublication::query()
-                    ->where('user_id', $this->user->id)
-                    ->whereIn('mlm', $uniqueSkipped)
-                    ->update(['last_sync_at' => now()]);
-                Log::debug('MELI SYNC: PUT omitidos (sin cambios vs raw) '.count($uniqueSkipped).' ítems');
-            }
-        } else {
-            $shouldPutRows = $rows;
-        }
-
-        $rows = array_values($shouldPutRows);
-        if ($rows === []) {
-            return;
-        }
-
         $concurrency = $this->syncConcurrency();
-        $indexes401 = [];
+        $confirmedMap = [];
 
-        $requests = function () use ($rows, $inventoryOwnsStock) {
-            foreach ($rows as $row) {
-                yield function () use ($row, $inventoryOwnsStock) {
-                    $body = ['price' => $row['price']];
-                    if (! ($inventoryOwnsStock[(string) $row['mlm']] ?? false)) {
-                        $body['available_quantity'] = $row['stock'];
-                    }
-                    if (isset($row['status']) && $row['status'] !== null && $row['status'] !== '') {
-                        $body['status'] = $row['status'];
-                    }
-
-                    return $this->client->putAsync(
-                        'https://api.mercadolibre.com/items/'.$row['mlm'],
-                        ['json' => $body]
-                    );
-                };
+        foreach (array_chunk($rows, 100) as $slice) {
+            $inventoryOwnsStock = [];
+            foreach ($slice as $row) {
+                $mlm = (string) ($row['mlm'] ?? '');
+                $inventoryOwnsStock[$mlm] = $this->stockOwnership->shouldSkipLegacyListing($legacyAccountId, $mlm);
+                if ($inventoryOwnsStock[$mlm]) {
+                    Log::warning('MELI SYNC: Inventory owns stock; legacy available_quantity omitted', [
+                        'account_id' => $legacyAccountId,
+                        'mlm' => $row['mlm'] ?? null,
+                        'sku' => $row['sku'] ?? null,
+                    ]);
+                }
             }
-        };
 
-        $pool = new Pool($this->client, $requests(), [
-            'concurrency' => $concurrency,
-            'fulfilled' => function ($response, $index) use ($rows, &$indexes401) {
-                $row = $rows[$index];
-                $mlm = $row['mlm'];
-                $http = $response->getStatusCode();
-                $respBody = (string) $response->getBody();
+            $shouldPutRows = [];
+            $skippedMlms = [];
 
-                if ($http === 401) {
-                    $indexes401[] = $index;
-                    Log::warning("MELI SYNC: updateItem (pool) HTTP 401 | item {$mlm} | body={$respBody}");
-
-                    return;
+            if ($this->noopSkipPutEnabled()) {
+                $pubMap = $pubScopeByMlm;
+                if ($pubMap === null) {
+                    $mlms = array_values(array_unique(array_map(static fn (array $r) => $r['mlm'], $slice)));
+                    $pubMap = MeliPublication::query()
+                        ->select(['id', 'user_id', 'mlm', 'sku', 'status', 'raw'])
+                        ->where('user_id', $this->user->id)
+                        ->whereIn('mlm', $mlms)
+                        ->get()
+                        ->keyBy('mlm');
                 }
 
-                if ($http !== 200) {
-                    Log::error("MELI SYNC: Error actualizando item {$mlm} (HTTP {$http}) | body={$respBody}");
+                foreach ($slice as $row) {
+                    $pub = $pubMap->get($row['mlm']);
+                    $includeStock = ! ($inventoryOwnsStock[(string) $row['mlm']] ?? false);
+                    if ($this->rowMatchesPublication($row, $pub, $includeStock)) {
+                        $skippedMlms[] = (string) $row['mlm'];
 
-                    return;
+                        continue;
+                    }
+                    $shouldPutRows[] = $row;
                 }
 
-                $data = json_decode($respBody, true);
-                if (is_array($data)) {
-                    $this->upsertPublicationFromItemPayload($row['sku'], $mlm, $data);
+                if ($skippedMlms !== []) {
+                    $uniqueSkipped = array_values(array_unique($skippedMlms));
+                    MeliPublication::query()
+                        ->where('user_id', $this->user->id)
+                        ->whereIn('mlm', $uniqueSkipped)
+                        ->update(['last_sync_at' => now()]);
+                    foreach ($uniqueSkipped as $skippedMlm) {
+                        $confirmedMap[$skippedMlm] = true;
+                    }
+                    $result['skipped_noop'] += count($uniqueSkipped);
+                    Log::debug('MELI SYNC: PUT omitidos (sin cambios vs raw) '.count($uniqueSkipped).' ítems');
                 }
-            },
-            'rejected' => function ($reason, $index) use ($rows) {
-                $mlm = $rows[$index]['mlm'] ?? '?';
-                $msg = $reason instanceof TransferException ? $reason->getMessage() : (string) $reason;
-                Log::error("MELI SYNC: fallo pool PUT item {$mlm}: {$msg}");
-            },
-        ]);
+            } else {
+                $shouldPutRows = $slice;
+            }
 
-        $pool->promise()->wait();
+            $putRows = array_values($shouldPutRows);
+            if ($putRows === []) {
+                continue;
+            }
 
-        if ($indexes401 !== []) {
-            $this->refreshTokenNow();
-            foreach ($indexes401 as $index) {
-                $row = $rows[$index];
-                $wantStatus = (isset($row['status']) && $row['status'] !== '')
-                    ? (string) $row['status']
-                    : null;
-                $payload = $this->updateItem(
-                    $row['mlm'],
-                    (int) $row['stock'],
-                    (float) $row['price'],
-                    $wantStatus,
-                    ! ($inventoryOwnsStock[(string) $row['mlm']] ?? false),
-                );
-                if (is_array($payload)) {
-                    $this->upsertPublicationFromItemPayload($row['sku'], $row['mlm'], $payload);
+            $indexes401 = [];
+
+            $requests = function () use ($putRows, $inventoryOwnsStock) {
+                foreach ($putRows as $row) {
+                    yield function () use ($row, $inventoryOwnsStock) {
+                        $body = ['price' => $row['price']];
+                        if (! ($inventoryOwnsStock[(string) $row['mlm']] ?? false)) {
+                            $body['available_quantity'] = $row['stock'];
+                        }
+                        if (isset($row['status']) && $row['status'] !== null && $row['status'] !== '') {
+                            $body['status'] = $row['status'];
+                        }
+
+                        return $this->client->putAsync(
+                            'https://api.mercadolibre.com/items/'.$row['mlm'],
+                            ['json' => $body]
+                        );
+                    };
+                }
+            };
+
+            $pool = new Pool($this->client, $requests(), [
+                'concurrency' => $concurrency,
+                'fulfilled' => function ($response, $index) use ($putRows, &$indexes401, &$confirmedMap, &$result) {
+                    $row = $putRows[$index];
+                    $mlm = (string) $row['mlm'];
+                    $http = $response->getStatusCode();
+                    $respBody = (string) $response->getBody();
+
+                    if ($http === 401) {
+                        $indexes401[] = $index;
+                        Log::warning("MELI SYNC: updateItem (pool) HTTP 401 | item {$mlm} | body={$respBody}");
+
+                        return;
+                    }
+
+                    if ($http !== 200) {
+                        $result['failed']++;
+                        Log::error("MELI SYNC: Error actualizando item {$mlm} (HTTP {$http}) | body={$respBody}");
+
+                        return;
+                    }
+
+                    $data = json_decode($respBody, true);
+                    if (is_array($data)) {
+                        $this->upsertPublicationFromItemPayload($row['sku'], $mlm, $data);
+                    }
+                    $confirmedMap[$mlm] = true;
+                    $result['updated']++;
+                },
+                'rejected' => function ($reason, $index) use ($putRows, &$result) {
+                    $result['failed']++;
+                    $mlm = $putRows[$index]['mlm'] ?? '?';
+                    $msg = $reason instanceof TransferException ? $reason->getMessage() : (string) $reason;
+                    Log::error("MELI SYNC: fallo pool PUT item {$mlm}: {$msg}");
+                },
+            ]);
+
+            $pool->promise()->wait();
+
+            if ($indexes401 !== []) {
+                $this->refreshTokenNow();
+                foreach ($indexes401 as $index) {
+                    $row = $putRows[$index];
+                    $wantStatus = (isset($row['status']) && $row['status'] !== '')
+                        ? (string) $row['status']
+                        : null;
+                    $payload = $this->updateItem(
+                        $row['mlm'],
+                        (int) $row['stock'],
+                        (float) $row['price'],
+                        $wantStatus,
+                        ! ($inventoryOwnsStock[(string) $row['mlm']] ?? false),
+                    );
+                    if (is_array($payload)) {
+                        $this->upsertPublicationFromItemPayload($row['sku'], $row['mlm'], $payload);
+                        $confirmedMap[(string) $row['mlm']] = true;
+                        $result['updated']++;
+                    } else {
+                        $result['failed']++;
+                    }
                 }
             }
         }
+
+        $result['confirmed_mlms'] = array_keys($confirmedMap);
+
+        return $result;
     }
 
     /**
