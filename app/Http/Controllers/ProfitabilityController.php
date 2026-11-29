@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Services\Profitability\ProfitabilityService;
+use App\Services\Profitability\ReturnCaseService;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -11,7 +12,8 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 class ProfitabilityController extends Controller
 {
     public function __construct(
-        protected ProfitabilityService $profitabilityService
+        protected ProfitabilityService $profitabilityService,
+        protected ReturnCaseService $returnCaseService,
     ) {}
 
     /**
@@ -45,12 +47,31 @@ class ProfitabilityController extends Controller
             $summary = $this->profitabilityService->getEmptySummary($filters, $e->getMessage());
         }
 
+        $returnFilters = $request->only([
+            'account_id',
+            'channel',
+            'return_status',
+            'from',
+            'to',
+            'return_search',
+            'search',
+        ]);
+        $user = $request->user();
+        $returnsSection = $user
+            ? $this->returnCaseService->listCasesForUser($user, $returnFilters)
+            : ['cases' => [], 'kpis' => [], 'status_labels' => []];
+
         return Inertia::render('Profitability/Index', [
             'metrics' => $summary['metrics'],
             'timeline' => $summary['timeline'],
             'orders' => $summary['orders'],
             'accounts' => $summary['accounts'] ?? [],
-            'filters' => $summary['filters'],
+            'filters' => array_merge($summary['filters'], [
+                'return_status' => $request->string('return_status', 'all')->toString(),
+                'return_search' => $request->string('return_search', '')->toString(),
+                'tab' => $request->string('tab', 'rentabilidad')->toString(),
+            ]),
+            'returnsSection' => $returnsSection,
             'error' => $summary['error'] ?? null,
         ]);
     }

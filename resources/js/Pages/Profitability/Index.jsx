@@ -1,4 +1,4 @@
-import { Head, router } from '@inertiajs/react'
+import { Head, Link, router } from '@inertiajs/react'
 import { useState, useMemo } from 'react'
 import AppShell from '@/Components/layout/AppShell'
 import Pagination from '@/Components/ui/Pagination'
@@ -56,7 +56,7 @@ function StatCard({ title, value, subtitle, badge, badgeColor = 'bg-slate-100 te
     )
 }
 
-export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders = { data: [] }, accounts = [], filters = {}, error = null }) {
+export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders = { data: [] }, accounts = [], filters = {}, returnsSection = { cases: [], kpis: {}, status_labels: {} }, error = null }) {
     const [period, setPeriod] = useState(filters.period || 'este_mes')
     const [from, setFrom] = useState(filters.from || '')
     const [to, setTo] = useState(filters.to || '')
@@ -64,6 +64,8 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
     const [status, setStatus] = useState(filters.status || 'all')
     const [accountId, setAccountId] = useState(String(filters.account_id || 'all'))
     const [search, setSearch] = useState(filters.search || '')
+    const [returnStatus, setReturnStatus] = useState(filters.return_status || 'all')
+    const [returnSearch, setReturnSearch] = useState(filters.return_search || '')
     const [fallbackFeePct] = useState(filters.fallback_fee_pct ?? 15)
 
     // Simulador referencial en cliente (NO habilita cierres ni pagos de comisiones)
@@ -896,6 +898,143 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
 
                     <div className="mt-5 flex items-center justify-between border-t border-slate-100 pt-4 dark:border-neutral-800 print:hidden">
                         <Pagination links={orders.links} />
+                    </div>
+                </div>
+
+                {/* SECCIÓN DEVOLUCIONES (SYSCOM & LLANTAS) */}
+                <div id="devoluciones" className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs dark:border-neutral-800 dark:bg-neutral-900">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-slate-100 pb-4 dark:border-neutral-800">
+                        <div>
+                            <h2 className="text-lg font-black text-slate-900 dark:text-white">Devoluciones (Syscom &amp; Llantas)</h2>
+                            <p className="text-xs text-slate-500 dark:text-neutral-400">
+                                Expedientes internos vinculados al ledger financiero de Mercado Libre. Sin modificación automática de existencias ni publicaciones.
+                            </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <select
+                                value={returnStatus}
+                                onChange={(e) => {
+                                    const val = e.target.value
+                                    setReturnStatus(val)
+                                    router.get('/rentabilidad-comisiones', {
+                                        period, from, to, channel, status, account_id: accountId, search,
+                                        return_status: val, return_search: returnSearch, tab: 'devoluciones',
+                                    }, { preserveState: true, preserveScroll: true })
+                                }}
+                                className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs dark:border-neutral-700 dark:bg-neutral-800"
+                            >
+                                <option value="all">Todos los estados</option>
+                                {Object.entries(returnsSection.status_labels || {}).map(([k, lbl]) => (
+                                    <option key={k} value={k}>{lbl}</option>
+                                ))}
+                            </select>
+                            <input
+                                type="text"
+                                placeholder="Buscar orden, SKU o reclamo..."
+                                value={returnSearch}
+                                onChange={(e) => setReturnSearch(e.target.value)}
+                                onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                        router.get('/rentabilidad-comisiones', {
+                                            period, from, to, channel, status, account_id: accountId, search,
+                                            return_status: returnStatus, return_search: returnSearch, tab: 'devoluciones',
+                                        }, { preserveState: true, preserveScroll: true })
+                                    }
+                                }}
+                                className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs dark:border-neutral-700 dark:bg-neutral-800"
+                            />
+                        </div>
+                    </div>
+
+                    {/* KPIs de Devoluciones */}
+                    <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-5">
+                        <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                            <p className="text-[10px] font-bold uppercase text-slate-500">Devoluciones Pendientes</p>
+                            <p className="mt-1 text-xl font-black text-amber-600 dark:text-amber-400">{returnsSection.kpis?.pending_count ?? 0}</p>
+                        </div>
+                        <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                            <p className="text-[10px] font-bold uppercase text-slate-500">Pérdidas Definitivas</p>
+                            <p className="mt-1 text-xl font-black text-rose-600 dark:text-rose-400">{formatMoney(returnsSection.kpis?.definitive_loss_total ?? 0)}</p>
+                        </div>
+                        <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                            <p className="text-[10px] font-bold uppercase text-slate-500">Capital Recuperable</p>
+                            <p className="mt-1 text-xl font-black text-emerald-600 dark:text-emerald-400">{formatMoney(returnsSection.kpis?.recoverable_capital_total ?? 0)}</p>
+                        </div>
+                        <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                            <p className="text-[10px] font-bold uppercase text-slate-500">Reembolsos Pend. Proveedor</p>
+                            <p className="mt-1 text-xl font-black text-sky-600 dark:text-sky-400">{formatMoney(returnsSection.kpis?.pending_provider_refunds_total ?? 0)}</p>
+                        </div>
+                        <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                            <p className="text-[10px] font-bold uppercase text-slate-500">Costo Logístico Dev.</p>
+                            <p className="mt-1 text-xl font-black text-slate-800 dark:text-neutral-200">{formatMoney(returnsSection.kpis?.return_logistic_cost_total ?? 0)}</p>
+                        </div>
+                    </div>
+
+                    {/* Listado de Expedientes */}
+                    <div className="mt-4 overflow-x-auto">
+                        <table className="w-full text-left text-xs">
+                            <thead>
+                                <tr className="border-b border-slate-200 text-[11px] font-bold uppercase text-slate-500 dark:border-neutral-800">
+                                    <th className="py-2.5 px-2">Expediente / Orden</th>
+                                    <th className="py-2.5 px-2">Canal / SKU</th>
+                                    <th className="py-2.5 px-2">Estados</th>
+                                    <th className="py-2.5 px-2 text-right">Físico Rec./Afec.</th>
+                                    <th className="py-2.5 px-2 text-right">Recup. Prov.</th>
+                                    <th className="py-2.5 px-2 text-right">Val. Recup. Merc.</th>
+                                    <th className="py-2.5 px-2 text-right">Pérdida Def.</th>
+                                    <th className="py-2.5 px-2 text-right">Acción</th>
+                                </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-neutral-800">
+                                {(!returnsSection.cases || returnsSection.cases.length === 0) && (
+                                    <tr>
+                                        <td colSpan={8} className="py-8 text-center text-slate-500">
+                                            Sin expedientes de devolución registrados para los filtros actuales.
+                                        </td>
+                                    </tr>
+                                )}
+                                {(returnsSection.cases || []).map((rc) => (
+                                    <tr key={rc.id} className="hover:bg-slate-50/80 dark:hover:bg-neutral-800/40">
+                                        <td className="py-2.5 px-2">
+                                            <p className="font-bold text-slate-900 dark:text-white">Exp. #{rc.id} · Ord. #{rc.order_id}</p>
+                                            <p className="text-[10px] text-slate-500">{rc.account_nickname}{rc.claim_id ? ` · Claim #${rc.claim_id}` : ''}</p>
+                                        </td>
+                                        <td className="py-2.5 px-2">
+                                            <StatusPill label={rc.channel_label} tone={rc.channel === 'syscom' ? 'amber' : 'sky'} />
+                                            <p className="mt-0.5 font-mono text-[10px] text-slate-500">{rc.sku}</p>
+                                        </td>
+                                        <td className="py-2.5 px-2 space-y-0.5">
+                                            <div><StatusPill label={rc.status_label} tone={rc.status === 'conciliado' ? 'emerald' : 'amber'} /></div>
+                                            <p className="text-[10px] text-slate-500">ML: {rc.ml_financial_status}</p>
+                                        </td>
+                                        <td className="py-2.5 px-2 text-right font-mono">
+                                            {rc.total_physical_received} / {rc.total_physical_affected}
+                                        </td>
+                                        <td className="py-2.5 px-2 text-right font-semibold text-sky-700 dark:text-sky-400">
+                                            {formatMoney(rc.economics?.received_provider_recoveries ?? 0)}
+                                        </td>
+                                        <td className="py-2.5 px-2 text-right font-semibold text-emerald-700 dark:text-emerald-400">
+                                            {rc.economics?.recoverable_merchandise_value !== null
+                                                ? formatMoney(rc.economics.recoverable_merchandise_value)
+                                                : 'Pendiente'}
+                                        </td>
+                                        <td className="py-2.5 px-2 text-right font-black text-rose-600 dark:text-rose-400">
+                                            {rc.economics?.definitive_loss !== null
+                                                ? formatMoney(rc.economics.definitive_loss)
+                                                : 'Pendiente'}
+                                        </td>
+                                        <td className="py-2.5 px-2 text-right">
+                                            <Link
+                                                href={`/rentabilidad-comisiones/devoluciones/${rc.id}`}
+                                                className="inline-flex items-center rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-slate-800 dark:bg-indigo-600"
+                                            >
+                                                Ver detalle
+                                            </Link>
+                                        </td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
                     </div>
                 </div>
             </div>

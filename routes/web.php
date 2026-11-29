@@ -53,6 +53,7 @@ use App\Http\Controllers\ProductoCompuestoController;
 use App\Http\Controllers\ProductoController;
 use App\Http\Controllers\ProductoSyncController;
 use App\Http\Controllers\ProfitabilityController;
+use App\Http\Controllers\ReturnCaseController;
 use App\Http\Controllers\Purchasing\PurchaseOrderController;
 use App\Http\Controllers\Purchasing\SupplierController;
 use App\Http\Controllers\QzTrayController;
@@ -133,6 +134,26 @@ Route::middleware(['auth', 'role'])->group(function () {
         ->name('profitability.index');
     Route::get('/rentabilidad-comisiones/export', [ProfitabilityController::class, 'exportCsv'])
         ->name('profitability.export');
+
+    // GESTIÓN INTERNA DE DEVOLUCIONES (SYSCOM & LLANTAS)
+    Route::post('/rentabilidad-comisiones/devoluciones', [ReturnCaseController::class, 'store'])
+        ->name('profitability.returns.store');
+    Route::get('/rentabilidad-comisiones/devoluciones/{returnCase}', [ReturnCaseController::class, 'show'])
+        ->name('profitability.returns.show');
+    Route::post('/rentabilidad-comisiones/devoluciones/{returnCase}/transition', [ReturnCaseController::class, 'transition'])
+        ->name('profitability.returns.transition');
+    Route::post('/rentabilidad-comisiones/devoluciones/{returnCase}/receipt', [ReturnCaseController::class, 'registerReceipt'])
+        ->name('profitability.returns.receipt');
+    Route::post('/rentabilidad-comisiones/devoluciones/{returnCase}/syscom', [ReturnCaseController::class, 'updateSyscom'])
+        ->name('profitability.returns.syscom');
+    Route::post('/rentabilidad-comisiones/devoluciones/{returnCase}/items/{item}/inspection', [ReturnCaseController::class, 'updateInspection'])
+        ->name('profitability.returns.inspection');
+    Route::post('/rentabilidad-comisiones/devoluciones/{returnCase}/items/{item}/inspection-splits', [ReturnCaseController::class, 'storeInspectionSplits'])
+        ->name('profitability.returns.inspection-splits');
+    Route::post('/rentabilidad-comisiones/devoluciones/{returnCase}/movements', [ReturnCaseController::class, 'storeMovement'])
+        ->name('profitability.returns.movements.store');
+    Route::post('/rentabilidad-comisiones/devoluciones/{returnCase}/reopen', [ReturnCaseController::class, 'reopen'])
+        ->name('profitability.returns.reopen');
 
     // CENTRO DE NOTIFICACIONES
     Route::prefix('notificaciones')->name('notifications.')->group(function () {

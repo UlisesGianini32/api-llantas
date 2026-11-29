@@ -92,4 +92,9 @@ class MeliOrder extends Model
     {
         return $this->hasOne(MeliOrderFinancialReconciliation::class, 'meli_order_id');
     }
+
+    public function returnCases(): HasMany
+    {
+        return $this->hasMany(ReturnCase::class, 'meli_order_id');
+    }
 }
