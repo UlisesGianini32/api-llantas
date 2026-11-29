@@ -122,4 +122,9 @@ class ReturnCase extends Model
     {
         return $this->hasMany(ReturnCaseAudit::class, 'return_case_id')->orderByDesc('id');
     }
+
+    public function recoveredLots(): HasMany
+    {
+        return $this->hasMany(RecoveredMerchandiseLot::class, 'return_case_id')->orderByDesc('id');
+    }
 }

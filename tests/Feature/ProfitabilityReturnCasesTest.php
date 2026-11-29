@@ -503,7 +503,12 @@ class ProfitabilityReturnCasesTest extends TestCase
         $this->get('/rentabilidad-comisiones/devoluciones/'.$caseB->id)->assertStatus(200);
         $this->assertSame(0, $writeQueries);
 
-        // Reversibilidad de migración PASO 3.2 (down + up)
+        // Reversibilidad de migración PASO 3.2 (respetando orden LIFO de migraciones dependientes)
+        $migration35 = file_exists(database_path('migrations/2026_11_29_000003_create_recovered_merchandise_lots_tables.php'))
+            ? require database_path('migrations/2026_11_29_000003_create_recovered_merchandise_lots_tables.php')
+            : null;
+        $migration35?->down();
+
         $migration = require database_path('migrations/2026_11_29_000001_create_return_cases_tables.php');
         $migration->down();
         $this->assertFalse(Schema::hasTable('return_case_audits'));
@@ -512,6 +517,7 @@ class ProfitabilityReturnCasesTest extends TestCase
         $this->assertFalse(Schema::hasTable('return_case_items'));
         $this->assertFalse(Schema::hasTable('return_cases'));
         $migration->up();
+        $migration35?->up();
         $this->assertTrue(Schema::hasTable('return_cases'));
         $this->assertTrue(Schema::hasTable('return_case_item_inspections'));
     }

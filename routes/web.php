@@ -155,6 +155,10 @@ Route::middleware(['auth', 'role'])->group(function () {
         ->name('profitability.returns.movements.store');
     Route::post('/rentabilidad-comisiones/devoluciones/{returnCase}/reopen', [ReturnCaseController::class, 'reopen'])
         ->name('profitability.returns.reopen');
+    Route::post('/rentabilidad-comisiones/devoluciones/{returnCase}/items/{item}/restock', [ReturnCaseController::class, 'restockItem'])
+        ->name('profitability.returns.restock');
+    Route::post('/rentabilidad-comisiones/devoluciones/{returnCase}/lots/{lot}/reverse', [ReturnCaseController::class, 'reverseLot'])
+        ->name('profitability.returns.lots.reverse');
 
     // CONCILIACIÓN MERCADO PAGO (IMPORTACIÓN DE REPORTES OFICIALES CSV)
     Route::post('/rentabilidad-comisiones/mercado-pago/preview', [MercadoPagoReportImportController::class, 'preview'])

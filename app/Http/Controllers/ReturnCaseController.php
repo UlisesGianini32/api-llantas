@@ -3,15 +3,18 @@
 namespace App\Http\Controllers;
 
 use App\Models\MeliOrder;
+use App\Models\RecoveredMerchandiseLot;
 use App\Models\ReturnCase;
 use App\Models\ReturnCaseItem;
 use App\Models\ReturnCaseMovement;
 use App\Policies\ReturnCasePolicy;
+use App\Services\Profitability\RecoveredInventoryService;
 use App\Services\Profitability\ReturnCaseEconomicsService;
 use App\Services\Profitability\ReturnCaseService;
 use App\Services\Profitability\ReturnCaseStateMachine;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Schema;
 use Inertia\Inertia;
 use Inertia\Response;
 use InvalidArgumentException;
@@ -24,6 +27,7 @@ class ReturnCaseController extends Controller
         private readonly ReturnCaseEconomicsService $economicsService,
         private readonly ReturnCaseStateMachine $stateMachine,
         private readonly ReturnCasePolicy $policy,
+        private readonly RecoveredInventoryService $recoveredInventoryService,
     ) {}
 
     /**
@@ -46,6 +50,31 @@ class ReturnCaseController extends Controller
         ]);
 
         $economics = $this->economicsService->calculate($returnCase);
+
+        $restockPreviews = [];
+        foreach ($returnCase->items as $it) {
+            $restockPreviews[$it->id] = $this->recoveredInventoryService->previewRestock($returnCase, $it);
+        }
+
+        $recoveredLots = Schema::hasTable('recovered_merchandise_lots')
+            ? $returnCase->recoveredLots()->with('consumptions')->get()->map(fn (RecoveredMerchandiseLot $l) => [
+                'id' => $l->id,
+                'sku' => $l->sku,
+                'disposition' => $l->disposition,
+                'status' => $l->status,
+                'quantity_total' => $l->quantity_total,
+                'quantity_restocked' => $l->quantity_restocked,
+                'quantity_available' => $l->quantity_available,
+                'quantity_consumed' => $l->quantity_consumed,
+                'original_unit_cost' => round($l->original_unit_cost_cents / 100, 2),
+                'carrying_value_unit' => round($l->carrying_value_unit_cents / 100, 2),
+                'impairment_unit' => round($l->impairment_unit_cents / 100, 2),
+                'currency_id' => $l->currency_id,
+                'inventory_movement_id' => $l->inventory_movement_id,
+                'restocked_at' => $l->restocked_at?->format('d/m/Y H:i'),
+                'reason' => $l->reason,
+            ])->values()->all()
+            : [];
 
         return Inertia::render('Profitability/ReturnShow', [
             'returnCase' => [
@@ -130,6 +159,9 @@ class ReturnCaseController extends Controller
             'economics' => $economics,
             'conditions' => ReturnCaseItem::ALL_CONDITIONS,
             'movementTypes' => ReturnCaseMovement::ALL_TYPES,
+            'restockFeatureEnabled' => (bool) config('profitability.return_restock_enabled', false),
+            'restockPreviews' => $restockPreviews,
+            'recoveredLots' => $recoveredLots,
         ]);
     }
 
@@ -330,5 +362,47 @@ class ReturnCaseController extends Controller
         }
 
         return back()->with('success', 'Inspección por cantidades registrada.');
+    }
+
+    public function restockItem(Request $request, ReturnCase $returnCase, ReturnCaseItem $item): RedirectResponse
+    {
+        $user = $request->user();
+        abort_unless($user && $this->policy->update($user, $returnCase), 403);
+
+        $validated = $request->validate([
+            'quantity' => ['required', 'integer', 'min:1'],
+            'disposition' => ['nullable', 'string', 'in:reingreso_vendible,reingreso_condicionado'],
+            'inspection_id' => ['nullable', 'integer'],
+            'reason' => ['required', 'string', 'max:255'],
+            'evidence' => ['nullable', 'string', 'max:2000'],
+            'idempotency_key' => ['nullable', 'string', 'max:120'],
+        ]);
+
+        try {
+            $this->recoveredInventoryService->confirmRestock($returnCase, $item, $validated, $user);
+        } catch (InvalidArgumentException|RuntimeException $e) {
+            return back()->withErrors(['restock' => $e->getMessage()]);
+        }
+
+        return back()->with('success', 'Reingreso físico a inventario registrado con trazabilidad de valor en libros.');
+    }
+
+    public function reverseLot(Request $request, ReturnCase $returnCase, RecoveredMerchandiseLot $lot): RedirectResponse
+    {
+        $user = $request->user();
+        abort_unless($user && $this->policy->update($user, $returnCase), 403);
+        abort_unless((int) $lot->return_case_id === (int) $returnCase->id, 404);
+
+        $validated = $request->validate([
+            'reason' => ['required', 'string', 'max:255'],
+        ]);
+
+        try {
+            $this->recoveredInventoryService->reverseRestock($lot, $user, $validated['reason']);
+        } catch (InvalidArgumentException|RuntimeException $e) {
+            return back()->withErrors(['restock' => $e->getMessage()]);
+        }
+
+        return back()->with('success', 'Reingreso revertido de forma auditada.');
     }
 }

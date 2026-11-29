@@ -47,7 +47,7 @@ const MOVEMENT_LABELS = {
     correction: 'Corrección auditable',
 }
 
-export default function ReturnShow({ returnCase, economics, conditions = [], movementTypes = [] }) {
+export default function ReturnShow({ returnCase, economics, conditions = [], movementTypes = [], restockFeatureEnabled = false, restockPreviews = {}, recoveredLots = [] }) {
     const ledger = economics?.ledger || {}
 
     const transitionForm = useForm({
@@ -590,6 +590,108 @@ export default function ReturnShow({ returnCase, economics, conditions = [], mov
                             ))}
                         </div>
                     </div>
+                </div>
+
+                {/* VALORACIÓN RECUPERADA Y REINGRESO CONTROLADO A INVENTARIO (PASO 3.5) */}
+                <div className="rounded-2xl border border-emerald-200 bg-white p-5 shadow-2xs dark:border-emerald-900/50 dark:bg-neutral-900">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-neutral-800">
+                        <div>
+                            <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                                Valoración Recuperada y Reingreso Controlado a Inventario
+                            </h2>
+                            <p className="text-[11px] text-slate-500">
+                                Diferencia mercancía recuperada económicamente vs reincorporada físicamente. No sobrescribe costo maestro ni sincroniza publicaciones ML.
+                            </p>
+                        </div>
+                        <span className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
+                            restockFeatureEnabled
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                                : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                        }`}>
+                            {restockFeatureEnabled ? 'Reingreso habilitado' : 'Reingreso deshabilitado por configuración'}
+                        </span>
+                    </div>
+
+                    <div className="mt-4 space-y-3">
+                        {(returnCase.items || []).map((item) => {
+                            const prev = restockPreviews?.[item.id] || {}
+                            return (
+                                <div key={item.id} className="rounded-xl border border-slate-200 p-3 text-xs dark:border-neutral-800 space-y-2">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <p className="font-bold text-slate-900 dark:text-white">
+                                            SKU: {item.sku || '—'} · Destino: {prev.target_source || '—'} ({prev.target_sku || 'Sin resolver'})
+                                        </p>
+                                        <span className="font-mono text-[11px] text-slate-600 dark:text-neutral-300">
+                                            Recibidas: {prev.qty_received_physical ?? 0} · Aptas: {prev.eligible_physical_qty ?? 0} · Reingresadas: {prev.already_restocked_qty ?? 0} · Pendientes: {prev.remaining_eligible_qty ?? 0}
+                                        </span>
+                                    </div>
+                                    <div className="grid grid-cols-3 gap-2 text-[11px]">
+                                        <div className="rounded bg-slate-50 p-2 dark:bg-neutral-800">
+                                            <span className="text-slate-500">Costo original u.: </span>
+                                            <strong>{prev.original_unit_cost_cents !== null && prev.original_unit_cost_cents !== undefined ? formatMoney(prev.original_unit_cost_cents / 100) : 'Desconocido'}</strong>
+                                        </div>
+                                        <div className="rounded bg-emerald-50 p-2 dark:bg-emerald-950/30">
+                                            <span className="text-emerald-700">Valor en libros u.: </span>
+                                            <strong className="text-emerald-700">{prev.carrying_value_unit_cents !== null && prev.carrying_value_unit_cents !== undefined ? formatMoney(prev.carrying_value_unit_cents / 100) : 'Pendiente'}</strong>
+                                        </div>
+                                        <div className="rounded bg-rose-50 p-2 dark:bg-rose-950/30">
+                                            <span className="text-rose-700">Deterioro u.: </span>
+                                            <strong className="text-rose-700">{prev.impairment_unit_cents !== null && prev.impairment_unit_cents !== undefined ? formatMoney(prev.impairment_unit_cents / 100) : '—'}</strong>
+                                        </div>
+                                    </div>
+                                    {prev.blocking_reasons?.length > 0 && (
+                                        <ul className="list-disc pl-5 text-[11px] text-amber-700 dark:text-amber-400">
+                                            {prev.blocking_reasons.map((br, i) => <li key={i}>{br}</li>)}
+                                        </ul>
+                                    )}
+                                    {prev.can_restock && restockFeatureEnabled && (
+                                        <button
+                                            type="button"
+                                            onClick={() => router.post(`/rentabilidad-comisiones/devoluciones/${returnCase.id}/items/${item.id}/restock`, {
+                                                quantity: prev.remaining_eligible_qty,
+                                                disposition: prev.disposition,
+                                                reason: 'Confirmación manual de reingreso desde expediente de devolución',
+                                            }, { preserveScroll: true })}
+                                            className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700"
+                                        >
+                                            Confirmar reingreso ({prev.remaining_eligible_qty} pzas)
+                                        </button>
+                                    )}
+                                </div>
+                            )
+                        })}
+                    </div>
+
+                    {recoveredLots.length > 0 && (
+                        <div className="mt-4 border-t border-slate-100 pt-3 dark:border-neutral-800">
+                            <h3 className="text-xs font-bold uppercase text-slate-500">Lotes Recuperados (Trazabilidad de Valor en Libros)</h3>
+                            <div className="mt-2 divide-y divide-slate-100 text-xs dark:divide-neutral-800">
+                                {recoveredLots.map((lot) => (
+                                    <div key={lot.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                                        <div>
+                                            <p className="font-bold text-slate-800 dark:text-neutral-200">
+                                                Lote #{lot.id} · {lot.sku} · {lot.disposition} ({lot.status})
+                                            </p>
+                                            <p className="text-[11px] text-slate-500">
+                                                Reingresadas: {lot.quantity_restocked} · Disponibles: {lot.quantity_available} · Consumidas: {lot.quantity_consumed} · Valor libros: {formatMoney(lot.carrying_value_unit)} (Deterioro: {formatMoney(lot.impairment_unit)})
+                                            </p>
+                                        </div>
+                                        {lot.status === 'restocked' && lot.quantity_consumed === 0 && (
+                                            <button
+                                                type="button"
+                                                onClick={() => router.post(`/rentabilidad-comisiones/devoluciones/${returnCase.id}/lots/${lot.id}/reverse`, {
+                                                    reason: 'Reversión auditada desde detalle de expediente',
+                                                }, { preserveScroll: true })}
+                                                className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-700"
+                                            >
+                                                Revertir lote
+                                            </button>
+                                        )}
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
                 </div>
 
                 {/* HISTORIAL DE CAMBIOS (AUDITORÍA) */}
