@@ -31,6 +31,16 @@ class InventoryMeliFulfillShippedOrdersCommand extends Command
 
         if ($isDryRun) {
             $this->warn('--- MODO PREVISUALIZACIÓN (DRY-RUN): No se aplicarán cambios ---');
+        } elseif (! (bool) config('inventory.meli_order_reservations.automatic', false)) {
+            $allowManualSingleOverride = $force && filled($orderFilter);
+            if (! $allowManualSingleOverride) {
+                $this->warn(
+                    'Fulfillment automático de reservas ML suspendido (INVENTORY_MELI_ORDER_RESERVATIONS_AUTOMATIC=false). '.
+                    'No se aplicaron salidas de inventario. Usa --dry-run para inspeccionar o --force --order=<ORDER_ID> para cumplimiento manual puntual.'
+                );
+
+                return self::SUCCESS;
+            }
         }
 
         // Buscar órdenes que tienen paquetes enviados/entregados y que tienen reservas o asignaciones activas

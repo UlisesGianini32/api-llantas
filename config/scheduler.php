@@ -1,0 +1,70 @@
+<?php
+
+$recoveryMode = filter_var(env('SCHEDULER_OPERATIONAL_RECOVERY_MODE', false), FILTER_VALIDATE_BOOL);
+
+return [
+    /*
+    |--------------------------------------------------------------------------
+    | Modo de recuperación operativa del scheduler (R4.3)
+    |--------------------------------------------------------------------------
+    |
+    | Cuando SCHEDULER_OPERATIONAL_RECOVERY_MODE=true, solo se programan las
+    | tareas esenciales de operación (tokens, preguntas, reclamos, pedidos del
+    | día de ambas cuentas, etiquetas AMS, pedidos/cancelaciones SYSCOM y
+    | heartbeat), deshabilitando barridos históricos y escrituras automáticas
+    | de stock o precios hacia Mercado Libre para evitar acumulación de jobs y
+    | saturación de RAM en servidores con recursos acotados.
+    |
+    */
+    'operational_recovery_mode' => $recoveryMode,
+
+    /*
+    |--------------------------------------------------------------------------
+    | Toggles granulares por grupo de tareas
+    |--------------------------------------------------------------------------
+    |
+    | Por defecto se habilitan en operación normal y se deshabilitan cuando
+    | operational_recovery_mode=true. Pueden sobrescribirse individualmente
+    | por variable de entorno para reactivación progresiva controlada.
+    |
+    */
+    'tasks' => [
+        'stock_sync' => filter_var(
+            env('SCHEDULER_RUN_STOCK_SYNC', ! $recoveryMode),
+            FILTER_VALIDATE_BOOL
+        ),
+        'full_stock_sync' => filter_var(
+            env('SCHEDULER_RUN_FULL_STOCK_SYNC', ! $recoveryMode),
+            FILTER_VALIDATE_BOOL
+        ),
+        'historical_orders_sync' => filter_var(
+            env('SCHEDULER_RUN_HISTORICAL_ORDERS_SYNC', ! $recoveryMode),
+            FILTER_VALIDATE_BOOL
+        ),
+        'syscom_stock_fast' => filter_var(
+            env('SCHEDULER_RUN_SYSCOM_STOCK_FAST', ! $recoveryMode),
+            FILTER_VALIDATE_BOOL
+        ),
+        'price_manager_sync' => filter_var(
+            env('SCHEDULER_RUN_PRICE_MANAGER_SYNC', ! $recoveryMode),
+            FILTER_VALIDATE_BOOL
+        ),
+        'beauty_scheduled_prices' => filter_var(
+            env('SCHEDULER_RUN_BEAUTY_SCHEDULED_PRICES', ! $recoveryMode),
+            FILTER_VALIDATE_BOOL
+        ),
+        'photo_index_reconcile' => filter_var(
+            env('SCHEDULER_RUN_PHOTO_INDEX_RECONCILE', ! $recoveryMode),
+            FILTER_VALIDATE_BOOL
+        ),
+    ],
+
+    // En modo recuperación evitamos runInBackground() para no lanzar múltiples procesos PHP concurrentes en 1.6 GiB RAM.
+    'allow_background_processes' => filter_var(
+        env('SCHEDULER_ALLOW_BACKGROUND_PROCESSES', ! $recoveryMode),
+        FILTER_VALIDATE_BOOL
+    ),
+
+    // Lote máximo para syscom:sync-orders-from-ml desde el scheduler (más acotado en recuperación).
+    'syscom_orders_max' => max(1, (int) env('SCHEDULER_SYSCOM_ORDERS_MAX', $recoveryMode ? 50 : 100)),
+];

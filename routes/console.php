@@ -81,102 +81,131 @@ Artisan::command('syscom:order-pago-methods', function (SyscomApiService $api) {
 // ✅ SCHEDULE (Laravel 12)
 // ===============================
 
-// Refrescar tokens antes de expirar (cada 10 min)
+$recoveryMode = (bool) config('scheduler.operational_recovery_mode', false);
+$allowBackground = (bool) config('scheduler.allow_background_processes', ! $recoveryMode);
+$runStockSync = (bool) config('scheduler.tasks.stock_sync', ! $recoveryMode);
+$runFullStockSync = (bool) config('scheduler.tasks.full_stock_sync', ! $recoveryMode);
+$runHistoricalOrdersSync = (bool) config('scheduler.tasks.historical_orders_sync', ! $recoveryMode);
+$runSyscomStockFast = (bool) config('scheduler.tasks.syscom_stock_fast', ! $recoveryMode);
+$runPriceManagerSync = (bool) config('scheduler.tasks.price_manager_sync', ! $recoveryMode);
+$runBeautyScheduledPrices = (bool) config('scheduler.tasks.beauty_scheduled_prices', ! $recoveryMode);
+$runPhotoIndexReconcile = (bool) config('scheduler.tasks.photo_index_reconcile', ! $recoveryMode);
+$syscomOrdersMax = max(1, (int) config('scheduler.syscom_orders_max', $recoveryMode ? 50 : 100));
+
+// Refrescar tokens antes de expirar (cada 10 min) — ESENCIAL
 Schedule::command('meli:refresh-token')
     ->everyTenMinutes()
-    ->withoutOverlapping();
+    ->withoutOverlapping(15);
 
-// Preguntas preventa de todas las cuentas vinculadas.
-Schedule::command('meli:sync-questions --pages=4')
+// Preguntas preventa de todas las cuentas vinculadas — ESENCIAL
+$questionsEvent = Schedule::command('meli:sync-questions --pages=4')
     ->everyTwoMinutes()
-    ->withoutOverlapping()
-    ->runInBackground()
+    ->withoutOverlapping(10)
     ->appendOutputTo(storage_path('logs/meli-questions-sync.log'));
+if ($allowBackground) {
+    $questionsEvent->runInBackground();
+}
 
-Schedule::command('meli:sync-claims --status=opened --days=0')
+// Reclamos abiertos — ESENCIAL
+$claimsEvent = Schedule::command('meli:sync-claims --status=opened --days=0')
     ->everyFiveMinutes()
-    ->withoutOverlapping()
-    ->runInBackground()
+    ->withoutOverlapping(15)
     ->appendOutputTo(storage_path('logs/meli-claims-sync.log'));
+if ($allowBackground) {
+    $claimsEvent->runInBackground();
+}
 
 // Sincronizar inventario/precio local con Mercado Libre cada 15 minutos.
-// Este comando ya no consulta SYSCOM; la consulta rápida de SYSCOM corre aparte cada hora.
-Schedule::command('meli:sync-stock')
-    ->everyFifteenMinutes()
-    ->withoutOverlapping();
+// Deshabilitado en modo recuperación operativa (escribe stock/precio en ML).
+if ($runStockSync) {
+    Schedule::command('meli:sync-stock')
+        ->everyFifteenMinutes()
+        ->withoutOverlapping(30);
+}
 
 // Sincronizar catálogo e inventario de bodegas FULL de Mercado Libre.
-// Corre dos veces al día (04:00 y 14:00) en segundo plano para mantener actualizado el stock
-// disponible en FULL sin saturar los límites de peticiones (100 RPM) de Mercado Libre.
-Schedule::command('meli:sync-full-stock')
-    ->twiceDaily(4, 14)
-    ->withoutOverlapping()
-    ->runInBackground()
-    ->appendOutputTo(storage_path('logs/meli-full-stock-sync.log'));
-
+// Deshabilitado en modo recuperación operativa (barrido pesado de inventario).
+if ($runFullStockSync) {
+    $fullStockEvent = Schedule::command('meli:sync-full-stock')
+        ->twiceDaily(4, 14)
+        ->withoutOverlapping(60)
+        ->appendOutputTo(storage_path('logs/meli-full-stock-sync.log'));
+    if ($allowBackground) {
+        $fullStockEvent->runInBackground();
+    }
+}
 
 $meliSyncOrdersUserId = (int) config('services.meli.sync_orders_user_id');
 if ($meliSyncOrdersUserId > 0) {
+    // Pedidos del día de todas las cuentas — ESENCIAL
     Schedule::command('meli:sync-orders --all-accounts --today')
         ->everyFiveMinutes()
-        ->withoutOverlapping();
+        ->withoutOverlapping(15);
 
-    // Re-sync de respaldo para órdenes que cambian de estado después del día de creación.
-    // AMS "Como ML · etiqueta lista" no filtra por día; Mercado puede mostrar pedidos
-    // de varios días atrás que recién quedaron listos para imprimir.
-    Schedule::command('meli:sync-orders --all-accounts --days=14')
-        ->everyThirtyMinutes()
-        ->withoutOverlapping();
+    // Barridos históricos (14 y 60 días): deshabilitados en modo recuperación operativa
+    // para evitar reprocesar históricos y saturar RAM/colas.
+    if ($runHistoricalOrdersSync) {
+        Schedule::command('meli:sync-orders --all-accounts --days=14')
+            ->everyThirtyMinutes()
+            ->withoutOverlapping(45);
 
-    // Barrido amplio para que AMS no se quede corto frente al filtro "Últimos 2 meses" de ML.
-    Schedule::command('meli:sync-orders --all-accounts --days=60')
-        ->dailyAt('03:30')
-        ->withoutOverlapping();
+        Schedule::command('meli:sync-orders --all-accounts --days=60')
+            ->dailyAt('03:30')
+            ->withoutOverlapping(120);
+    }
 }
 
 // Stock y precios SYSCOM por lotes de hasta 300 IDs.
-// Corre al minuto 5 de cada hora y solo llama a Mercado Libre cuando detecta cambios.
-Schedule::command('syscom:sync-stock-fast')
-    ->hourlyAt(5)
-    ->withoutOverlapping(55)
-    ->runInBackground()
-    ->appendOutputTo(storage_path('logs/syscom-stock-fast.log'));
+// Deshabilitado en modo recuperación operativa (escribe stock/precio en ML).
+if ($runSyscomStockFast) {
+    $syscomStockFastEvent = Schedule::command('syscom:sync-stock-fast')
+        ->hourlyAt(5)
+        ->withoutOverlapping(55)
+        ->appendOutputTo(storage_path('logs/syscom-stock-fast.log'));
+    if ($allowBackground) {
+        $syscomStockFastEvent->runInBackground();
+    }
+}
 
-// Convierte órdenes ML pagadas a pedidos SYSCOM (solo para publicaciones SYSCOM-*).
-Schedule::command('syscom:sync-orders-from-ml --max=100')
+// Convierte órdenes ML pagadas vigentes a pedidos SYSCOM (solo publicaciones SYSCOM-*) — ESENCIAL
+Schedule::command("syscom:sync-orders-from-ml --max={$syscomOrdersMax}")
     ->everyTenMinutes()
-    ->withoutOverlapping();
+    ->withoutOverlapping(15);
 
 Schedule::command('syscom:cancel-orders-from-ml --max=50')
     ->everyTenMinutes()
-    ->withoutOverlapping();
+    ->withoutOverlapping(15);
 
-// Mantiene alineado el listado AMS "Como ML · etiqueta lista" con el filtro real de ML.
-// El sync por día de creación no toca órdenes antiguas; sin esto, las órdenes que ML ya
-// pasó a printed/picked_up/shipped quedan como ready_to_print en BD y aparecen de más.
+// Mantiene alineado el listado AMS "Como ML · etiqueta lista" con el filtro real de ML — ESENCIAL
 Schedule::command('ams:refresh-ready-to-print --max=300')
     ->everyTenMinutes()
-    ->withoutOverlapping();
+    ->withoutOverlapping(15);
 
-// Heartbeat del panel de salud.
+// Heartbeat del panel de salud — ESENCIAL
 Schedule::command('system:heartbeat')
     ->everyMinute()
-    ->withoutOverlapping();
+    ->withoutOverlapping(5);
 
-MeliBeautyScheduledPriceSchedule::register();
+if ($runBeautyScheduledPrices) {
+    MeliBeautyScheduledPriceSchedule::register();
+}
 
 // Photo index reconciliation. Opt-in after the initial backfill.
 // Advisory lock also protects against concurrent CLI rebuilds.
-if (config('services.meli.photo_index_reconcile_enabled', false)) {
-    Schedule::command('purchasing:sync-meli-photo-sku-index --incremental --scheduled --chunk=200')
+if ($runPhotoIndexReconcile && config('services.meli.photo_index_reconcile_enabled', false)) {
+    $photoIndexEvent = Schedule::command('purchasing:sync-meli-photo-sku-index --incremental --scheduled --chunk=200')
         ->everyThirtyMinutes()
         ->withoutOverlapping(60)
-        ->runInBackground()
         ->appendOutputTo(storage_path('logs/meli-photo-index-reconcile.log'));
+    if ($allowBackground) {
+        $photoIndexEvent->runInBackground();
+    }
 }
 
-// Meli-Price-Manager
-Schedule::command('meli-price-manager:sync-categories')
-    ->dailyAt('03:10')
-    ->withoutOverlapping()
-    ->appendOutputTo(storage_path('logs/meli-price-manager-categories.log'));
+// Meli-Price-Manager — deshabilitado en modo recuperación operativa
+if ($runPriceManagerSync) {
+    Schedule::command('meli-price-manager:sync-categories')
+        ->dailyAt('03:10')
+        ->withoutOverlapping(60)
+        ->appendOutputTo(storage_path('logs/meli-price-manager-categories.log'));
+}

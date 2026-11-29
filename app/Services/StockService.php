@@ -210,6 +210,19 @@ class StockService
      */
     public function applyStockFromMeliOrderIfNeeded(MeliOrder $order): void
     {
+        if (! (bool) config('inventory.meli_order_reservations.automatic', false)) {
+            Log::info(
+                'StockService: descuento automático de inventario por venta ML suspendido',
+                [
+                    'meli_account_id' => $order->meli_account_id,
+                    'meli_order_id' => $order->id,
+                    'order_id' => $order->order_id,
+                ]
+            );
+
+            return;
+        }
+
         $order->refresh();
 
         /*

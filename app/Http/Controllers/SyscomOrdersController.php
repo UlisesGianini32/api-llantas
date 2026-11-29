@@ -212,7 +212,7 @@ class SyscomOrdersController extends Controller
         $order->syscom_order_error = null;
         $order->save();
 
-        $service->syncIfEligible($user, $order);
+        $service->syncIfEligible($user, $order, bypassTemporalWindow: true);
         $order->refresh();
 
         if (! empty($order->syscom_order_folio)) {

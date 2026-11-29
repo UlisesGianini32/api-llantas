@@ -15,6 +15,10 @@ class MeliSharedStockOrderService
 {
     public function reconcile(MeliOrder $order): void
     {
+        if (! (bool) config('inventory.meli_order_reservations.automatic', false)) {
+            return;
+        }
+
         $accountId = (int) ($order->meli_account_id ?? 0);
         if ($accountId <= 0) {
             return;
