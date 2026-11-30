@@ -361,6 +361,11 @@ class MeliBillingNormalizer
         Carbon $observedAt,
         array &$taxRefundState,
     ): array {
+        $paymentStatus = strtolower(trim((string) ($payment['status'] ?? '')));
+        if (in_array($paymentStatus, ['rejected', 'cancelled', 'canceled', 'expired'], true)) {
+            return [];
+        }
+
         $taxDetailsRaw = $payment['tax_details'] ?? null;
         if (! is_array($taxDetailsRaw) || $taxDetailsRaw === []) {
             return [];
@@ -524,6 +529,8 @@ class MeliBillingNormalizer
         $candidates = [
             $tax['concept'] ?? null,
             $tax['tax_type'] ?? null,
+            $tax['mov_financial_entity_code'] ?? null,
+            $tax['mov_detail_code'] ?? null,
             $tax['type'] ?? null,
             $tax['name'] ?? null,
             $tax['description'] ?? null,

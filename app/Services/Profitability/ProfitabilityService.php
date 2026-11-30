@@ -376,6 +376,7 @@ class ProfitabilityService
         $productCost = $costResolution['amount']; // ?float
         $costStatus = $costResolution['status']; // confirmed | estimated | unknown
         $costSource = $costResolution['source'];
+        $costObservedAt = $costResolution['observed_at'] ?? null;
         $costHasHistoricalEvidence = $costResolution['has_historical_evidence'];
         $physicalUnits = $costResolution['physical_units'];
 
@@ -532,6 +533,7 @@ class ProfitabilityService
             'product_cost' => $productCost,
             'cost_status' => $costStatus,
             'cost_source' => $costSource,
+            'cost_observed_at' => $costObservedAt,
             'cost_has_historical_evidence' => $costHasHistoricalEvidence,
             'meli_fee' => $meliFee,
             'meli_fee_pct' => $meliFeePct,
@@ -925,21 +927,125 @@ class ProfitabilityService
             }
             $physicalUnits = max(1, $physicalUnits);
 
-            // Evidencia histórica exacta: total real del pedido generado en SYSCOM
+            // Pedido Syscom cancelado: no asumir el total cancelado como costo confirmado activo
+            if ($order->syscom_order_cancelled_at !== null) {
+                return [
+                    'amount' => null,
+                    'status' => 'unknown',
+                    'source' => 'syscom_order_cancelled',
+                    'has_historical_evidence' => false,
+                    'physical_units' => $physicalUnits,
+                    'observed_at' => $order->syscom_order_cancelled_at->toIso8601String(),
+                ];
+            }
+
+            // Evidencia histórica exacta: estructura real de producción `totales` + `resumen.moneda/tipo_cambio/iva_aplicado`
             if (! empty($order->syscom_order_raw) && is_array($order->syscom_order_raw)) {
-                $rawCost = data_get($order->syscom_order_raw, 'resumen.total')
-                    ?? data_get($order->syscom_order_raw, 'total');
+                $rawSys = $order->syscom_order_raw;
+                $observedAt = is_string(data_get($rawSys, 'resumen.fecha_creacion')) && trim((string) data_get($rawSys, 'resumen.fecha_creacion')) !== ''
+                    ? trim((string) data_get($rawSys, 'resumen.fecha_creacion'))
+                    : $order->syscom_order_synced_at?->toIso8601String();
+
+                $monedaRaw = strtoupper(trim((string) (data_get($rawSys, 'resumen.moneda') ?? data_get($rawSys, 'moneda') ?? '')));
+                $tipoCambioRaw = data_get($rawSys, 'resumen.tipo_cambio') ?? data_get($rawSys, 'tipo_cambio');
+                $tipoCambio = (is_numeric($tipoCambioRaw) && (float) $tipoCambioRaw > 0) ? (float) $tipoCambioRaw : null;
+
+                $totales = data_get($rawSys, 'totales');
+                if (is_array($totales) && ! empty($totales)) {
+                    $rawTotal = null;
+                    if (isset($totales['total']) && is_numeric($totales['total']) && (float) $totales['total'] > 0) {
+                        $rawTotal = (float) $totales['total'];
+                    } elseif (isset($totales['subtotal']) && is_numeric($totales['subtotal']) && (float) $totales['subtotal'] > 0
+                        && isset($totales['iva']) && is_numeric($totales['iva'])) {
+                        $flete = (isset($totales['flete']) && is_numeric($totales['flete'])) ? (float) $totales['flete'] : 0.0;
+                        $descuento = (isset($totales['descuento']) && is_numeric($totales['descuento'])) ? (float) $totales['descuento'] : 0.0;
+                        $rawTotal = (float) $totales['subtotal'] + $flete + (float) $totales['iva'] - $descuento;
+                    }
+
+                    if ($rawTotal !== null && $rawTotal > 0) {
+                        // MXN (o sin moneda explícita): ya está en MXN con IVA incluido; no reconvertir ni duplicar IVA
+                        if ($monedaRaw === '' || in_array($monedaRaw, ['MXN', 'MN', 'PESOS'], true)) {
+                            return [
+                                'amount' => round($rawTotal, 2),
+                                'status' => 'confirmed',
+                                'source' => 'syscom_order_raw_totales_mxn',
+                                'has_historical_evidence' => true,
+                                'physical_units' => $physicalUnits,
+                                'observed_at' => $observedAt,
+                            ];
+                        }
+
+                        // USD: exige tipo de cambio histórico verificable; convierte una sola vez sin duplicar IVA
+                        if ($monedaRaw === 'USD') {
+                            if ($tipoCambio === null) {
+                                return [
+                                    'amount' => null,
+                                    'status' => 'unknown',
+                                    'source' => 'syscom_order_raw_usd_missing_fx',
+                                    'has_historical_evidence' => false,
+                                    'physical_units' => $physicalUnits,
+                                    'observed_at' => $observedAt,
+                                ];
+                            }
+
+                            return [
+                                'amount' => round($rawTotal * $tipoCambio, 2),
+                                'status' => 'confirmed',
+                                'source' => 'syscom_order_raw_totales_usd_fx',
+                                'has_historical_evidence' => true,
+                                'physical_units' => $physicalUnits,
+                                'observed_at' => $observedAt,
+                            ];
+                        }
+
+                        return [
+                            'amount' => null,
+                            'status' => 'unknown',
+                            'source' => 'syscom_order_raw_unknown_currency',
+                            'has_historical_evidence' => false,
+                            'physical_units' => $physicalUnits,
+                            'observed_at' => $observedAt,
+                        ];
+                    }
+                }
+
+                // Compatibilidad con formatos históricos previos (`resumen.total` / `total`)
+                $rawCost = data_get($rawSys, 'resumen.total')
+                    ?? data_get($rawSys, 'total');
                 if (is_numeric($rawCost) && (float) $rawCost > 0) {
+                    if ($monedaRaw === 'USD') {
+                        if ($tipoCambio === null) {
+                            return [
+                                'amount' => null,
+                                'status' => 'unknown',
+                                'source' => 'syscom_order_raw_usd_missing_fx',
+                                'has_historical_evidence' => false,
+                                'physical_units' => $physicalUnits,
+                                'observed_at' => $observedAt,
+                            ];
+                        }
+
+                        return [
+                            'amount' => round(((float) $rawCost) * $tipoCambio, 2),
+                            'status' => 'confirmed',
+                            'source' => 'syscom_order_raw_usd_fx',
+                            'has_historical_evidence' => true,
+                            'physical_units' => $physicalUnits,
+                            'observed_at' => $observedAt,
+                        ];
+                    }
+
                     return [
                         'amount' => round((float) $rawCost, 2),
                         'status' => 'confirmed',
                         'source' => 'syscom_order_raw',
                         'has_historical_evidence' => true,
                         'physical_units' => $physicalUnits,
+                        'observed_at' => $observedAt,
                     ];
                 }
 
-                $syscomProds = data_get($order->syscom_order_raw, 'productos', []);
+                $syscomProds = data_get($rawSys, 'productos', []);
                 if (is_array($syscomProds) && ! empty($syscomProds)) {
                     $sum = 0.0;
                     foreach ($syscomProds as $sp) {
@@ -950,12 +1056,27 @@ class ProfitabilityService
                         }
                     }
                     if ($sum > 0) {
+                        if ($monedaRaw === 'USD') {
+                            if ($tipoCambio === null) {
+                                return [
+                                    'amount' => null,
+                                    'status' => 'unknown',
+                                    'source' => 'syscom_order_raw_items_usd_missing_fx',
+                                    'has_historical_evidence' => false,
+                                    'physical_units' => $physicalUnits,
+                                    'observed_at' => $observedAt,
+                                ];
+                            }
+                            $sum = $sum * $tipoCambio;
+                        }
+
                         return [
                             'amount' => round($sum, 2),
                             'status' => 'confirmed',
                             'source' => 'syscom_order_raw_items',
                             'has_historical_evidence' => true,
                             'physical_units' => $physicalUnits,
+                            'observed_at' => $observedAt,
                         ];
                     }
                 }
