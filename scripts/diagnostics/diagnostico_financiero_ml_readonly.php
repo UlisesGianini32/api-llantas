@@ -59,6 +59,11 @@ final class MlFinancialDiagnosticRunner
     /** @var list<array<string, mixed>> */
     private array $httpAuditLog = [];
 
+    /** @var list<array<string, mixed>> */
+    private array $rateLimitEvents = [];
+
+    private bool $rateLimitTriggered = false;
+
     /** @var list<string> */
     private array $executionIncompletenessReasons = [];
 
@@ -452,6 +457,19 @@ final class MlFinancialDiagnosticRunner
             ];
         }
 
+        if ($this->rateLimitTriggered) {
+            return [
+                'ok' => false,
+                'http_status' => 429,
+                'provider' => $provider,
+                'availability' => 'omitido_por_rate_limit_429',
+                'reason' => 'Ejecución detenida inmediatamente tras HTTP 429 previo (sin reintentos ni rotación).',
+                'is_partial_206' => false,
+                'data' => null,
+                'timeout_used' => null,
+            ];
+        }
+
         $remaining = $this->remainingSeconds();
         if ($remaining < 1.0) {
             $this->addExecutionGap("Tiempo máximo global ({$this->maxSeconds}s) alcanzado antes de {$path}.");
@@ -528,9 +546,12 @@ final class MlFinancialDiagnosticRunner
         $body = (string) ($rawResp['body'] ?? '');
         $exceptionClass = $rawResp['exception_class'] ?? null;
         $isPartial206 = ($status === 206);
+        $observedAt = gmdate('Y-m-d\TH:i:s\Z');
+        $retryAfterSanitized = self::sanitizeRetryAfter(isset($rawResp['retry_after']) ? (string) $rawResp['retry_after'] : null);
 
         $this->httpAuditLog[] = [
             'seq' => $this->httpCounter,
+            'observed_at' => $observedAt,
             'account_id' => $accountId,
             'provider' => $provider,
             'host' => $host,
@@ -539,6 +560,7 @@ final class MlFinancialDiagnosticRunner
             'timeout_used' => $reqTimeout,
             'http_status' => $status ?? ($exceptionClass !== null ? 'EXCEPTION' : 'UNKNOWN'),
             'is_partial_206' => $isPartial206,
+            'retry_after' => $retryAfterSanitized,
         ];
 
         if ($exceptionClass !== null) {
@@ -591,8 +613,17 @@ final class MlFinancialDiagnosticRunner
         }
 
         if ($status === 429) {
-            $reason = "HTTP 429 Rate Limit en {$provider}; consultas detenidas para cuenta {$accountId} en este proveedor.";
+            $reason = "HTTP 429 Rate Limit en {$provider}; detención inmediata sin reintentos para cuenta {$accountId}.";
             $this->blockedByAccountProvider[$blockKey] = $reason;
+            $this->rateLimitTriggered = true;
+            $this->rateLimitEvents[] = [
+                'observed_at' => $observedAt,
+                'account_id' => $accountId,
+                'provider' => $provider,
+                'path' => $path,
+                'http_status' => 429,
+                'retry_after' => $retryAfterSanitized,
+            ];
             $this->addExecutionGap($reason);
             $this->addFinancialGap($reason);
 
@@ -602,6 +633,8 @@ final class MlFinancialDiagnosticRunner
                 'provider' => $provider,
                 'availability' => 'no_disponible_rate_limit_429',
                 'reason' => $reason,
+                'retry_after' => $retryAfterSanitized,
+                'observed_at' => $observedAt,
                 'is_partial_206' => false,
                 'data' => null,
                 'timeout_used' => $reqTimeout,
@@ -1601,6 +1634,7 @@ final class MlFinancialDiagnosticRunner
                     'status' => $response->status(),
                     'body' => $response->body(),
                     'redirect_location' => $response->header('Location') ?: null,
+                    'retry_after' => $response->header('Retry-After') ?: null,
                     'exception_class' => null,
                 ];
             } catch (Throwable $e) {
@@ -1778,6 +1812,101 @@ final class MlFinancialDiagnosticRunner
             'ambiguous_order_ids' => $ambiguous,
         ];
     }
+    public function isRateLimitTriggered(): bool
+    {
+        return $this->rateLimitTriggered;
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    public function getRateLimitEvents(): array
+    {
+        return $this->rateLimitEvents;
+    }
+
+    /**
+     * Sanitiza el encabezado Retry-After (solo segundos numéricos o HTTP-date RFC estándar; sin PII).
+     */
+    public static function sanitizeRetryAfter(?string $raw): ?string
+    {
+        if ($raw === null) {
+            return null;
+        }
+        $clean = trim($raw);
+        if ($clean === '' || strlen($clean) > 64) {
+            return null;
+        }
+        if (preg_match('/^\d{1,6}$/', $clean) === 1) {
+            return $clean;
+        }
+        if (preg_match('/^[A-Za-z]{3},\s\d{2}\s[A-Za-z]{3}\s\d{4}\s\d{2}:\d{2}:\d{2}\sGMT$/', $clean) === 1) {
+            return $clean;
+        }
+
+        return null;
+    }
+
+    /**
+     * Valida y normaliza la selección incremental de fuentes (--sources / --skip-billing-period).
+     *
+     * @return array{ok:bool,sources:list<string>,invalid_tokens:list<string>,error:?string}
+     */
+    public static function parseAndValidateSources(?string $rawSources, bool $skipBillingPeriod = false): array
+    {
+        $allowed = ['billing_order', 'billing_period', 'shipping_costs', 'claims'];
+
+        if ($rawSources === null || trim($rawSources) === '') {
+            $selected = $allowed;
+            if ($skipBillingPeriod) {
+                $selected = array_values(array_diff($selected, ['billing_period']));
+            }
+
+            return ['ok' => true, 'sources' => $selected, 'invalid_tokens' => [], 'error' => null];
+        }
+
+        $seen = [];
+        $valid = [];
+        $invalid = [];
+        foreach (explode(',', $rawSources) as $part) {
+            $tok = strtolower(trim($part));
+            if ($tok === '') {
+                continue;
+            }
+            if (! in_array($tok, $allowed, true)) {
+                $invalid[] = $tok;
+                continue;
+            }
+            if (! isset($seen[$tok])) {
+                $seen[$tok] = true;
+                $valid[] = $tok;
+            }
+        }
+
+        if ($invalid !== []) {
+            return [
+                'ok' => false,
+                'sources' => [],
+                'invalid_tokens' => $invalid,
+                'error' => 'Fuentes inválidas en --sources (permitidas: '.implode(', ', $allowed).'): '.implode(', ', $invalid),
+            ];
+        }
+
+        if ($skipBillingPeriod) {
+            $valid = array_values(array_diff($valid, ['billing_period']));
+        }
+
+        if ($valid === []) {
+            return [
+                'ok' => false,
+                'sources' => [],
+                'invalid_tokens' => [],
+                'error' => 'Debe quedar al menos una fuente activa en --sources.',
+            ];
+        }
+
+        return ['ok' => true, 'sources' => $valid, 'invalid_tokens' => [], 'error' => null];
+    }
 }
 
 // =========================================================================
@@ -1795,6 +1924,8 @@ if (PHP_SAPI === 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? ''))
     $daysBack = 120;
     $rawAccountArg = null;
     $rawOrderIdArgs = [];
+    $rawSourcesArg = null;
+    $skipBillingPeriod = false;
     $explicitMode = false;
 
     foreach (array_slice($argv, 1) as $arg) {
@@ -1810,6 +1941,8 @@ if (PHP_SAPI === 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? ''))
             $maxHttpExplicit = true;
         } elseif (str_starts_with($arg, '--max-seconds=')) {
             $maxSeconds = max(15, min(60, (int) substr($arg, strlen('--max-seconds='))));
+        } elseif (str_starts_with($arg, '--delay-ms=')) {
+            $delayMs = max(250, min(5000, (int) substr($arg, strlen('--delay-ms='))));
         } elseif (str_starts_with($arg, '--days=')) {
             $daysBack = max(7, min(365, (int) substr($arg, strlen('--days='))));
         } elseif (str_starts_with($arg, '--account-id=')) {
@@ -1822,8 +1955,19 @@ if (PHP_SAPI === 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? ''))
         } elseif (str_starts_with($arg, '--order-id=')) {
             $explicitMode = true;
             $rawOrderIdArgs[] = substr($arg, strlen('--order-id='));
+        } elseif (str_starts_with($arg, '--sources=')) {
+            $rawSourcesArg = substr($arg, strlen('--sources='));
+        } elseif ($arg === '--skip-billing-period') {
+            $skipBillingPeriod = true;
         }
     }
+
+    $sourcesValidation = MlFinancialDiagnosticRunner::parseAndValidateSources($rawSourcesArg, $skipBillingPeriod);
+    if (! $sourcesValidation['ok']) {
+        fwrite(STDERR, "ERROR: {$sourcesValidation['error']}\n");
+        exit(1);
+    }
+    $enabledSources = array_flip($sourcesValidation['sources']);
 
     $accountValidation = MlFinancialDiagnosticRunner::parseAndValidateAccountId($rawAccountArg);
     if (! $accountValidation['ok']) {
@@ -2134,23 +2278,51 @@ if (PHP_SAPI === 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? ''))
             continue;
         }
 
-        $progress("Billing ML por lote cuenta {$accId} (".count($oids).' órdenes)...');
-        $billingByAccount[$accId] = $runner->fetchBillingOrderDetails($accId, $token, $oids);
+        if (isset($enabledSources['billing_order']) && ! $runner->isRateLimitTriggered()) {
+            $progress("Billing ML por lote cuenta {$accId} (".count($oids).' órdenes)...');
+            $billingByAccount[$accId] = $runner->fetchBillingOrderDetails($accId, $token, $oids);
+            $billingByAccount[$accId]['observed_at'] = gmdate('Y-m-d\TH:i:s\Z');
+        } else {
+            $billingByAccount[$accId] = [
+                'meta' => ['availability' => $runner->isRateLimitTriggered() ? 'omitido_por_rate_limit_429' : 'omitido_por_seleccion_incremental'],
+                'by_order' => [],
+                'unlinked_rows' => [],
+                'observed_at' => null,
+            ];
+        }
 
         $allPeriods = array_keys($periodsToQueryByAccount[$accId] ?? []);
-        foreach ($allPeriods as $idx => $pKey) {
-            if ($idx >= 2) {
-                $runner->addFinancialGap("Periodo Billing {$pKey} (cuenta {$accId}) omitido por tope de 2 periodos en piloto.");
-                $billingPeriodsSummary[$accId][$pKey] = ['period_key' => $pKey, 'status' => 'omitted_pilot_period_cap', 'meta' => ['availability' => 'omitido_limite_piloto'], 'by_order' => [], 'unlinked_rows' => []];
-                continue;
+        if (! isset($enabledSources['billing_period'])) {
+            foreach ($allPeriods as $pKey) {
+                $billingPeriodsSummary[$accId][$pKey] = [
+                    'period_key' => $pKey,
+                    'status' => 'omitted_by_flag',
+                    'meta' => ['availability' => 'omitido_por_flag_skip_billing_period'],
+                    'by_order' => [],
+                    'unlinked_rows' => [],
+                    'observed_at' => null,
+                ];
             }
-            $billingPeriodsSummary[$accId][$pKey] = $runner->fetchBillingPeriodOrderDetails(
-                $accId,
-                $token,
-                $pKey,
-                $periodsToQueryByAccount[$accId][$pKey],
-                maxPages: 1
-            );
+        } else {
+            foreach ($allPeriods as $idx => $pKey) {
+                if ($runner->isRateLimitTriggered()) {
+                    $billingPeriodsSummary[$accId][$pKey] = ['period_key' => $pKey, 'status' => 'omitted_rate_limit_429', 'meta' => ['availability' => 'omitido_por_rate_limit_429'], 'by_order' => [], 'unlinked_rows' => [], 'observed_at' => null];
+                    continue;
+                }
+                if ($idx >= 2) {
+                    $runner->addFinancialGap("Periodo Billing {$pKey} (cuenta {$accId}) omitido por tope de 2 periodos en piloto.");
+                    $billingPeriodsSummary[$accId][$pKey] = ['period_key' => $pKey, 'status' => 'omitted_pilot_period_cap', 'meta' => ['availability' => 'omitido_limite_piloto'], 'by_order' => [], 'unlinked_rows' => [], 'observed_at' => null];
+                    continue;
+                }
+                $billingPeriodsSummary[$accId][$pKey] = $runner->fetchBillingPeriodOrderDetails(
+                    $accId,
+                    $token,
+                    $pKey,
+                    $periodsToQueryByAccount[$accId][$pKey],
+                    maxPages: 1
+                );
+                $billingPeriodsSummary[$accId][$pKey]['observed_at'] = gmdate('Y-m-d\TH:i:s\Z');
+            }
         }
     }
 
@@ -2174,44 +2346,59 @@ if (PHP_SAPI === 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? ''))
         $itemsBreakdown = $cls['items_breakdown'];
         $orderGaps = [];
 
-        foreach ($order->claims as $claim) {
-            $cid = trim((string) $claim->claim_id);
-            if ($cid === '') {
-                continue;
-            }
-            if ($claim->claimed_quantity !== null) {
-                $claimedQtySum = ($claimedQtySum ?? 0) + (int) $claim->claimed_quantity;
-            }
-            if ($token === '') {
-                $claimsDiag[] = ['claim_id' => $cid, 'availability' => 'no_disponible_cuenta_bloqueada'];
-                $orderGaps[] = "claim_{$cid}_cuenta_bloqueada";
-                continue;
-            }
-            $bundle = $runner->fetchClaimFinancialBundle($accId, $token, $cid);
-            $claimsDiag[] = $bundle;
-
-            foreach (['claim_api', 'return_cost_api', 'returns_v2_api'] as $sub) {
-                if (($bundle[$sub]['availability'] ?? '') !== 'disponible') {
-                    $orderGaps[] = "claim_{$cid}_{$sub}_".($bundle[$sub]['availability'] ?? 'unknown');
+        $claimsObservedAt = null;
+        if (isset($enabledSources['claims'])) {
+            foreach ($order->claims as $claim) {
+                if ($runner->isRateLimitTriggered()) {
+                    $orderGaps[] = 'claims_detenido_por_rate_limit_429';
+                    break;
                 }
-            }
+                $cid = trim((string) $claim->claim_id);
+                if ($cid === '') {
+                    continue;
+                }
+                if ($claim->claimed_quantity !== null) {
+                    $claimedQtySum = ($claimedQtySum ?? 0) + (int) $claim->claimed_quantity;
+                }
+                if ($token === '') {
+                    $claimsDiag[] = ['claim_id' => $cid, 'availability' => 'no_disponible_cuenta_bloqueada'];
+                    $orderGaps[] = "claim_{$cid}_cuenta_bloqueada";
+                    continue;
+                }
+                $bundle = $runner->fetchClaimFinancialBundle($accId, $token, $cid);
+                $claimsObservedAt = gmdate('Y-m-d\TH:i:s\Z');
+                $claimsDiag[] = $bundle;
 
-            foreach ((array) data_get($bundle, 'returns_v2_api.data.orders', []) as $ro) {
-                if (($ro['order_id'] ?? null) === $oid && isset($ro['return_quantity']) && is_numeric($ro['return_quantity'])) {
-                    $returnedMlQty = ($returnedMlQty ?? 0) + (int) $ro['return_quantity'];
-                    foreach ($itemsBreakdown as &$ib) {
-                        if ($ib['item_id'] !== null && $ib['item_id'] === ($ro['item_id'] ?? null)) {
-                            $ib['returned_ml'] = ($ib['returned_ml'] ?? 0) + (int) $ro['return_quantity'];
-                        }
+                foreach (['claim_api', 'return_cost_api', 'returns_v2_api'] as $sub) {
+                    if (($bundle[$sub]['availability'] ?? '') !== 'disponible') {
+                        $orderGaps[] = "claim_{$cid}_{$sub}_".($bundle[$sub]['availability'] ?? 'unknown');
                     }
-                    unset($ib);
+                }
+
+                foreach ((array) data_get($bundle, 'returns_v2_api.data.orders', []) as $ro) {
+                    if (($ro['order_id'] ?? null) === $oid && isset($ro['return_quantity']) && is_numeric($ro['return_quantity'])) {
+                        $returnedMlQty = ($returnedMlQty ?? 0) + (int) $ro['return_quantity'];
+                        foreach ($itemsBreakdown as &$ib) {
+                            if ($ib['item_id'] !== null && $ib['item_id'] === ($ro['item_id'] ?? null)) {
+                                $ib['returned_ml'] = ($ib['returned_ml'] ?? 0) + (int) $ro['return_quantity'];
+                            }
+                        }
+                        unset($ib);
+                    }
                 }
             }
         }
 
+        $shippingObservedAt = null;
         $outboundShipping = ['availability' => 'no_aplicable'];
-        if ($shippingId !== '' && $token !== '') {
+        if (! isset($enabledSources['shipping_costs'])) {
+            $outboundShipping = ['availability' => 'omitido_por_seleccion_incremental'];
+        } elseif ($runner->isRateLimitTriggered()) {
+            $outboundShipping = ['availability' => 'omitido_por_rate_limit_429'];
+            $orderGaps[] = 'outbound_shipping_detenido_por_rate_limit_429';
+        } elseif ($shippingId !== '' && $token !== '') {
             $outboundShipping = $runner->fetchOutboundShippingCost($accId, $token, $shippingId);
+            $shippingObservedAt = gmdate('Y-m-d\TH:i:s\Z');
             if (($outboundShipping['availability'] ?? '') !== 'disponible') {
                 $orderGaps[] = 'outbound_shipping_'.($outboundShipping['availability'] ?? 'unknown');
             }
@@ -2221,7 +2408,7 @@ if (PHP_SAPI === 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? ''))
         }
 
         $billingMovements = $billingByAccount[$accId]['by_order'][$oid] ?? [];
-        if ($billingMovements === []) {
+        if (isset($enabledSources['billing_order']) && $billingMovements === []) {
             $orderGaps[] = 'billing_order_sin_movimientos';
             $runner->addFinancialGap("Orden #{$oid} sin movimientos reconocidos en Billing order/details.");
         }
@@ -2255,6 +2442,11 @@ if (PHP_SAPI === 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? ''))
                 itemsBreakdown: $itemsBreakdown,
             ),
             'gross_sale_raw' => is_numeric(data_get($raw, 'total_amount')) ? round((float) data_get($raw, 'total_amount'), 2) : null,
+            'source_observed_at' => [
+                'billing_order' => $billingByAccount[$accId]['observed_at'] ?? null,
+                'shipping_costs' => $shippingObservedAt,
+                'claims' => $claimsObservedAt,
+            ],
             'outbound_shipping_costs_api' => $outboundShipping,
             'billing_order_details_api' => [
                 'meta' => $billingByAccount[$accId]['meta'] ?? null,
@@ -2307,10 +2499,15 @@ if (PHP_SAPI === 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? ''))
             'max_orders' => $maxOrders,
             'max_http_requests' => $maxHttp,
             'max_seconds' => $maxSeconds,
+            'delay_ms' => $delayMs,
+            'enabled_sources' => $sourcesValidation['sources'],
+            'skip_billing_period' => $skipBillingPeriod || ! isset($enabledSources['billing_period']),
             'probe_mp_enabled' => false,
             'http_requests_executed' => $runner->getHttpCounter(),
             'elapsed_seconds' => $runner->elapsedSeconds(),
         ],
+        'rate_limit_triggered' => $runner->isRateLimitTriggered(),
+        'rate_limit_events' => $runner->getRateLimitEvents(),
         'coverage' => $coverage,
         'source_coverage' => $sourceCoverage,
         'accounts' => $accountSummaries,

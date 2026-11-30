@@ -465,5 +465,51 @@ assertSame(['2000010001', '2000010002'], $resWithAcc['resolved_order_ids'], 'Con
 assertSame([], $resWithAcc['ambiguous_order_ids'], 'Sin ambigüedades al especificar --account-id=1');
 assertSame(['2000010004'], $resWithAcc['missing_order_ids'], 'Orden inexistente sigue reportándose con --account-id=1');
 
-echo "\nResumen pruebas simuladas + integración PASO 5.2.1: {$passed} passed, {$failed} failed.\n";
+// 15. PASO 5.2.2 — Diagnóstico incremental (--sources, --skip-billing-period, Retry-After sanitizado, halt inmediato 429 y observed_at)
+$srcDefault = MlFinancialDiagnosticRunner::parseAndValidateSources(null, false);
+assertSame(true, $srcDefault['ok'], 'Fuentes por defecto aceptadas');
+assertSame(['billing_order', 'billing_period', 'shipping_costs', 'claims'], $srcDefault['sources'], 'Todas las fuentes activas por defecto');
+
+$srcSkipPeriod = MlFinancialDiagnosticRunner::parseAndValidateSources(null, true);
+assertSame(true, $srcSkipPeriod['ok'], '--skip-billing-period aceptado');
+assertSame(['billing_order', 'shipping_costs', 'claims'], $srcSkipPeriod['sources'], '--skip-billing-period omite explícitamente billing_period');
+
+$srcShippingOnly = MlFinancialDiagnosticRunner::parseAndValidateSources('shipping_costs, shipping_costs', true);
+assertSame(true, $srcShippingOnly['ok'], '--sources=shipping_costs aceptado y deduplicado');
+assertSame(['shipping_costs'], $srcShippingOnly['sources'], 'Solo shipping_costs habilitado en piloto incremental');
+
+$srcInvalid = MlFinancialDiagnosticRunner::parseAndValidateSources('shipping_costs,mercadopago', false);
+assertSame(false, $srcInvalid['ok'], 'Fuente inválida/no permitida (mercadopago) rechazada');
+
+$srcEmptyAfterSkip = MlFinancialDiagnosticRunner::parseAndValidateSources('billing_period', true);
+assertSame(false, $srcEmptyAfterSkip['ok'], 'Combinación que deja 0 fuentes rechazadas');
+
+assertSame('120', MlFinancialDiagnosticRunner::sanitizeRetryAfter('120'), 'Retry-After numérico preservado');
+assertSame('Wed, 21 Oct 2026 07:28:00 GMT', MlFinancialDiagnosticRunner::sanitizeRetryAfter('Wed, 21 Oct 2026 07:28:00 GMT'), 'Retry-After HTTP-date estándar preservado');
+assertSame(null, MlFinancialDiagnosticRunner::sanitizeRetryAfter('token=secret_user@mail.com'), 'Retry-After arbitrario/con PII rechazado (-> null)');
+
+$callsAfter429 = 0;
+$runner429 = new MlFinancialDiagnosticRunner(
+    maxHttpRequests: 10,
+    maxSeconds: 60,
+    delayMs: 0,
+    probeMp: false,
+    httpTransport: static function () use (&$callsAfter429): array {
+        $callsAfter429++;
+
+        return ['status' => 429, 'body' => '{}', 'retry_after' => '45', 'exception_class' => null];
+    },
+);
+$first429 = $runner429->safeGet(1, 'tok1', 'https://api.mercadolibre.com/shipments/100/costs');
+$secondBlocked = $runner429->safeGet(2, 'tok2', 'https://api.mercadolibre.com/shipments/101/costs');
+assertSame(429, $first429['http_status'], 'Primer llamado captura HTTP 429');
+assertSame('45', $first429['retry_after'], 'Retry-After sanitizado devuelto en respuesta 429');
+assertSame(true, $runner429->isRateLimitTriggered(), 'Bandera global rateLimitTriggered activada tras HTTP 429');
+assertSame(1, $callsAfter429, 'Detención inmediata tras 429: 0 reintentos y 0 rotación hacia otra cuenta');
+assertSame('omitido_por_rate_limit_429', $secondBlocked['availability'], 'Segunda llamada bloqueada inmediatamente tras 429');
+assertSame(1, count($runner429->getRateLimitEvents()), 'Evento 429 registrado con observed_at y retry_after');
+assertSame('45', $runner429->getRateLimitEvents()[0]['retry_after'], 'retry_after preservado en rate_limit_events');
+assertTrue(! empty($runner429->getHttpAuditLog()[0]['observed_at']), 'observed_at ISO-8601 registrado en http_audit_log');
+
+echo "\nResumen pruebas simuladas + integración PASO 5.2.2: {$passed} passed, {$failed} failed.\n";
 exit($failed > 0 ? 1 : 0);
