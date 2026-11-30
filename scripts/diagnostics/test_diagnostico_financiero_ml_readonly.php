@@ -403,5 +403,67 @@ $mapsPartial = MlFinancialDiagnosticRunner::preloadCatalogMaps(['SKU1'], ['MLM1'
 assertSame(false, $capsPartial['inventory_channel_links_external_listing_id'], 'Columna opcional faltante marcada como false');
 assertTrue(in_array('inventory_channel_links.external_listing_id', $mapsPartial['unavailable_sources'], true), 'Columna faltante reportada en unavailable_sources sin excepción');
 
-echo "\nResumen pruebas simuladas + integración PASO 2.2.4: {$passed} passed, {$failed} failed.\n";
+// 14. PASO 5.2.1 — Selección explícita (--order-ids / --account-id), validaciones y desambiguación
+$pValid = MlFinancialDiagnosticRunner::parseAndValidateExplicitOrderIds(['2000010001, 2000010002 ,2000010001', '2000010003']);
+assertSame(true, $pValid['ok'], 'Lista válida con duplicados aceptada');
+assertSame(['2000010001', '2000010002', '2000010003'], $pValid['order_ids'], 'Duplicados eliminados preservando orden');
+
+$twelve = implode(',', array_map(static fn (int $i): string => (string) (2000010000 + $i), range(1, 12)));
+$pTwelve = MlFinancialDiagnosticRunner::parseAndValidateExplicitOrderIds([$twelve]);
+assertSame(true, $pTwelve['ok'], 'Máximo exacto de 12 órdenes aceptado');
+assertSame(12, count($pTwelve['order_ids']), 'Exactamente 12 órdenes devueltas');
+
+$thirteen = implode(',', array_map(static fn (int $i): string => (string) (2000010000 + $i), range(1, 13)));
+$pThirteen = MlFinancialDiagnosticRunner::parseAndValidateExplicitOrderIds([$thirteen]);
+assertSame(false, $pThirteen['ok'], '13 órdenes rechazadas (máximo 12)');
+
+$pBad = MlFinancialDiagnosticRunner::parseAndValidateExplicitOrderIds(['2000010001,ABC-999,12']);
+assertSame(false, $pBad['ok'], 'Identificadores no numéricos o cortos rechazados');
+assertSame(['ABC-999', '12'], $pBad['invalid_tokens'], 'Tokens inválidos reportados explícitamente');
+
+$pEmpty = MlFinancialDiagnosticRunner::parseAndValidateExplicitOrderIds([' , ']);
+assertSame(false, $pEmpty['ok'], 'Lista vacía rechazada');
+
+$accNull = MlFinancialDiagnosticRunner::parseAndValidateAccountId(null);
+assertSame(true, $accNull['ok'], 'account_id null aceptado');
+assertSame(null, $accNull['account_id'], 'account_id null permanece null');
+
+$accOk = MlFinancialDiagnosticRunner::parseAndValidateAccountId('3');
+assertSame(true, $accOk['ok'], 'account_id positivo aceptado');
+assertSame(3, $accOk['account_id'], 'account_id parseado como entero');
+
+$accBad = MlFinancialDiagnosticRunner::parseAndValidateAccountId('0');
+assertSame(false, $accBad['ok'], 'account_id 0 rechazado');
+
+$accAlpha = MlFinancialDiagnosticRunner::parseAndValidateAccountId('abc');
+assertSame(false, $accAlpha['ok'], 'account_id no numérico rechazado');
+
+$matchedFixture = [
+    ['order_id' => '2000010001', 'meli_account_id' => 1, 'row' => ['id' => 1, 'order_id' => '2000010001', 'has_claim' => false]],
+    ['order_id' => '2000010002', 'meli_account_id' => 1, 'row' => ['id' => 2, 'order_id' => '2000010002', 'has_claim' => true]],
+    ['order_id' => '2000010002', 'meli_account_id' => 2, 'row' => ['id' => 3, 'order_id' => '2000010002', 'has_claim' => false]],
+    ['order_id' => '2000099999', 'meli_account_id' => 1, 'row' => ['id' => 4, 'order_id' => '2000099999', 'has_claim' => true]], // Fuera de selección
+];
+
+$resNoAcc = MlFinancialDiagnosticRunner::resolveExplicitSelection(
+    ['2000010001', '2000010002', '2000010004'],
+    $matchedFixture,
+    null
+);
+assertSame(['2000010001'], $resNoAcc['resolved_order_ids'], 'Solo se resuelve la orden inequívoca (incluyendo venta normal sin reclamo)');
+assertSame(['2000010004'], $resNoAcc['missing_order_ids'], 'Orden inexistente reportada en missing_order_ids');
+assertSame(1, count($resNoAcc['ambiguous_order_ids']), 'Orden en múltiples cuentas reportada como ambigua y excluida');
+assertSame('2000010002', $resNoAcc['ambiguous_order_ids'][0]['order_id'], 'ID ambiguo identificado correctamente');
+assertSame([1, 2], $resNoAcc['ambiguous_order_ids'][0]['account_ids'], 'Cuentas en conflicto reportadas en ambigüedad');
+
+$resWithAcc = MlFinancialDiagnosticRunner::resolveExplicitSelection(
+    ['2000010001', '2000010002', '2000010004'],
+    $matchedFixture,
+    1
+);
+assertSame(['2000010001', '2000010002'], $resWithAcc['resolved_order_ids'], 'Con --account-id=1 se desambigua 2000010002 y nunca se incluye 2000099999');
+assertSame([], $resWithAcc['ambiguous_order_ids'], 'Sin ambigüedades al especificar --account-id=1');
+assertSame(['2000010004'], $resWithAcc['missing_order_ids'], 'Orden inexistente sigue reportándose con --account-id=1');
+
+echo "\nResumen pruebas simuladas + integración PASO 5.2.1: {$passed} passed, {$failed} failed.\n";
 exit($failed > 0 ? 1 : 0);

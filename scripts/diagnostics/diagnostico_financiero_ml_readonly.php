@@ -1613,6 +1613,171 @@ final class MlFinancialDiagnosticRunner
             }
         };
     }
+
+    /**
+     * Valida y normaliza identificadores explícitos de órdenes (--order-ids / --order-id).
+     * Exige formato numérico válido, elimina duplicados preservando orden y aplica tope máximo (12).
+     *
+     * @param  list<string>  $rawInputs
+     * @return array{ok:bool,order_ids:list<string>,invalid_tokens:list<string>,error:?string}
+     */
+    public static function parseAndValidateExplicitOrderIds(array $rawInputs, int $maxAllowed = 12): array
+    {
+        $maxCap = max(1, min(12, $maxAllowed));
+        $seen = [];
+        $valid = [];
+        $invalid = [];
+
+        foreach ($rawInputs as $chunk) {
+            foreach (explode(',', $chunk) as $part) {
+                $token = trim($part);
+                if ($token === '') {
+                    continue;
+                }
+                if (! ctype_digit($token) || strlen($token) < 4 || strlen($token) > 30) {
+                    $invalid[] = $token;
+                    continue;
+                }
+                if (! isset($seen[$token])) {
+                    $seen[$token] = true;
+                    $valid[] = $token;
+                }
+            }
+        }
+
+        if ($invalid !== []) {
+            return [
+                'ok' => false,
+                'order_ids' => [],
+                'invalid_tokens' => $invalid,
+                'error' => 'Identificadores de orden inválidos (solo dígitos de 4 a 30 caracteres): '.implode(', ', $invalid),
+            ];
+        }
+
+        if ($valid === []) {
+            return [
+                'ok' => false,
+                'order_ids' => [],
+                'invalid_tokens' => [],
+                'error' => 'Debe proporcionar al menos un identificador de orden válido en --order-ids.',
+            ];
+        }
+
+        if (count($valid) > $maxCap) {
+            return [
+                'ok' => false,
+                'order_ids' => [],
+                'invalid_tokens' => [],
+                'error' => "La selección explícita admite un máximo de {$maxCap} órdenes (solicitadas: ".count($valid).').',
+            ];
+        }
+
+        return [
+            'ok' => true,
+            'order_ids' => $valid,
+            'invalid_tokens' => [],
+            'error' => null,
+        ];
+    }
+
+    /**
+     * Valida estrictamente --account-id / --account (entero positivo).
+     *
+     * @return array{ok:bool,account_id:?int,error:?string}
+     */
+    public static function parseAndValidateAccountId(?string $rawValue): array
+    {
+        if ($rawValue === null) {
+            return ['ok' => true, 'account_id' => null, 'error' => null];
+        }
+
+        $trimmed = trim($rawValue);
+        if ($trimmed === '' || ! ctype_digit($trimmed) || (int) $trimmed <= 0) {
+            return [
+                'ok' => false,
+                'account_id' => null,
+                'error' => "Identificador de cuenta inválido en --account-id: '{$rawValue}'. Debe ser un entero positivo.",
+            ];
+        }
+
+        return ['ok' => true, 'account_id' => (int) $trimmed, 'error' => null];
+    }
+
+    /**
+     * Resuelve selección explícita de órdenes detectando inexistentes y ambiguas (múltiples cuentas o filas).
+     * Nunca incluye órdenes fuera de $requestedOrderIds ni órdenes ambiguas en resolved_rows.
+     *
+     * @param  list<string>  $requestedOrderIds
+     * @param  list<array{order_id:string,meli_account_id:int|null,row:mixed}>  $matchedRows
+     * @return array{
+     *   resolved_rows:list<mixed>,
+     *   resolved_order_ids:list<string>,
+     *   missing_order_ids:list<string>,
+     *   ambiguous_order_ids:list<array{order_id:string,matches_count:int,account_ids:list<int|null>,reason:string}>
+     * }
+     */
+    public static function resolveExplicitSelection(
+        array $requestedOrderIds,
+        array $matchedRows,
+        ?int $filterAccountId = null,
+    ): array {
+        $requestedMap = array_flip($requestedOrderIds);
+        $grouped = [];
+
+        foreach ($matchedRows as $entry) {
+            $oid = trim((string) ($entry['order_id'] ?? ''));
+            if ($oid === '' || ! isset($requestedMap[$oid])) {
+                continue;
+            }
+            $accId = $entry['meli_account_id'] !== null ? (int) $entry['meli_account_id'] : null;
+            if ($filterAccountId !== null && $accId !== $filterAccountId) {
+                continue;
+            }
+            $grouped[$oid][] = [
+                'meli_account_id' => $accId,
+                'row' => $entry['row'],
+            ];
+        }
+
+        $resolvedRows = [];
+        $resolvedIds = [];
+        $missingIds = [];
+        $ambiguous = [];
+
+        foreach ($requestedOrderIds as $oid) {
+            $hits = $grouped[$oid] ?? [];
+            if ($hits === []) {
+                $missingIds[] = $oid;
+                continue;
+            }
+
+            if (count($hits) > 1) {
+                $accIds = array_values(array_unique(array_map(
+                    static fn (array $h): ?int => $h['meli_account_id'],
+                    $hits
+                )));
+                $ambiguous[] = [
+                    'order_id' => $oid,
+                    'matches_count' => count($hits),
+                    'account_ids' => $accIds,
+                    'reason' => count($accIds) > 1
+                        ? 'La orden existe en múltiples cuentas; especifique --account-id para desambiguar.'
+                        : 'Existen múltiples registros locales con el mismo order_id; requiere revisión manual.',
+                ];
+                continue;
+            }
+
+            $resolvedIds[] = $oid;
+            $resolvedRows[] = $hits[0]['row'];
+        }
+
+        return [
+            'resolved_rows' => $resolvedRows,
+            'resolved_order_ids' => $resolvedIds,
+            'missing_order_ids' => $missingIds,
+            'ambiguous_order_ids' => $ambiguous,
+        ];
+    }
 }
 
 // =========================================================================
@@ -1622,12 +1787,15 @@ if (PHP_SAPI === 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? ''))
     $appRoot = '/var/www/vhosts/mrpoolhmo.com/httpdocs';
     $outputPath = null;
     $maxOrders = 6;
+    $maxOrdersExplicit = false;
     $maxHttp = 35;
+    $maxHttpExplicit = false;
     $maxSeconds = 60;
     $delayMs = 250;
     $daysBack = 120;
-    $filterAccountId = null;
-    $filterOrderIds = [];
+    $rawAccountArg = null;
+    $rawOrderIdArgs = [];
+    $explicitMode = false;
 
     foreach (array_slice($argv, 1) as $arg) {
         if (str_starts_with($arg, '--app-root=')) {
@@ -1635,26 +1803,52 @@ if (PHP_SAPI === 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? ''))
         } elseif (str_starts_with($arg, '--output=')) {
             $outputPath = trim(substr($arg, strlen('--output=')));
         } elseif (str_starts_with($arg, '--max-orders=')) {
-            $maxOrders = max(1, min(6, (int) substr($arg, strlen('--max-orders='))));
+            $maxOrders = max(1, min(12, (int) substr($arg, strlen('--max-orders='))));
+            $maxOrdersExplicit = true;
         } elseif (str_starts_with($arg, '--max-http=')) {
-            $maxHttp = max(5, min(35, (int) substr($arg, strlen('--max-http='))));
+            $maxHttp = max(5, min(60, (int) substr($arg, strlen('--max-http='))));
+            $maxHttpExplicit = true;
         } elseif (str_starts_with($arg, '--max-seconds=')) {
-            $maxSeconds = max(15, min(180, (int) substr($arg, strlen('--max-seconds='))));
+            $maxSeconds = max(15, min(60, (int) substr($arg, strlen('--max-seconds='))));
         } elseif (str_starts_with($arg, '--days=')) {
             $daysBack = max(7, min(365, (int) substr($arg, strlen('--days='))));
+        } elseif (str_starts_with($arg, '--account-id=')) {
+            $rawAccountArg = substr($arg, strlen('--account-id='));
         } elseif (str_starts_with($arg, '--account=')) {
-            $val = trim(substr($arg, strlen('--account=')));
-            if (ctype_digit($val) && (int) $val > 0) {
-                $filterAccountId = (int) $val;
-            }
+            $rawAccountArg = substr($arg, strlen('--account='));
+        } elseif (str_starts_with($arg, '--order-ids=')) {
+            $explicitMode = true;
+            $rawOrderIdArgs[] = substr($arg, strlen('--order-ids='));
         } elseif (str_starts_with($arg, '--order-id=')) {
-            foreach (explode(',', substr($arg, strlen('--order-id='))) as $p) {
-                $p = trim($p);
-                if ($p !== '') {
-                    $filterOrderIds[] = $p;
-                }
-            }
+            $explicitMode = true;
+            $rawOrderIdArgs[] = substr($arg, strlen('--order-id='));
         }
+    }
+
+    $accountValidation = MlFinancialDiagnosticRunner::parseAndValidateAccountId($rawAccountArg);
+    if (! $accountValidation['ok']) {
+        fwrite(STDERR, "ERROR: {$accountValidation['error']}\n");
+        exit(1);
+    }
+    $filterAccountId = $accountValidation['account_id'];
+
+    $filterOrderIds = [];
+    if ($explicitMode) {
+        $orderValidation = MlFinancialDiagnosticRunner::parseAndValidateExplicitOrderIds($rawOrderIdArgs, 12);
+        if (! $orderValidation['ok']) {
+            fwrite(STDERR, "ERROR: {$orderValidation['error']}\n");
+            exit(1);
+        }
+        $filterOrderIds = $orderValidation['order_ids'];
+        if (! $maxOrdersExplicit) {
+            $maxOrders = min(12, count($filterOrderIds));
+        }
+        if (! $maxHttpExplicit) {
+            $maxHttp = 60;
+        }
+    } else {
+        $maxOrders = min(6, $maxOrders);
+        $maxHttp = min(35, $maxHttp);
     }
 
     if (! is_file($appRoot.'/vendor/autoload.php') || ! is_file($appRoot.'/bootstrap/app.php')) {
@@ -1701,6 +1895,10 @@ if (PHP_SAPI === 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? ''))
             $accountsQuery->whereKey($filterAccountId);
         }
         $accounts = $accountsQuery->get();
+        if ($filterAccountId !== null && $accounts->isEmpty()) {
+            fwrite(STDERR, "ERROR: No existe la cuenta Mercado Libre con id={$filterAccountId}.\n");
+            exit(1);
+        }
         $usableTokens = [];
         $accountSummaries = [];
 
@@ -1753,21 +1951,53 @@ if (PHP_SAPI === 'cli' && realpath((string) ($_SERVER['SCRIPT_FILENAME'] ?? ''))
             'claims:id,meli_order_id,claim_id,type,stage,status,claimed_quantity,resolution_reason,date_created,last_updated',
         ];
 
-        $coverage = [
-            'days_back' => $daysBack,
-            'total_orders_in_period' => \App\Models\MeliOrder::query()->where('created_at', '>=', $since)->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))->count(),
-            'total_orders_with_claims_in_period' => \App\Models\MeliOrder::query()->where('created_at', '>=', $since)->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))->whereHas('claims')->count(),
-            'total_orders_with_returned_shipping_in_period' => \App\Models\MeliOrder::query()->where('created_at', '>=', $since)->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))->whereIn('shipping_status', ['returned', 'returning_to_sender'])->count(),
-        ];
-
         if ($filterOrderIds !== []) {
-            $candidates = \App\Models\MeliOrder::query()
+            $coverage = [
+                'selection_mode' => 'explicit_order_ids',
+                'requested_order_ids_count' => count($filterOrderIds),
+                'filter_account_id' => $filterAccountId,
+            ];
+
+            $rawMatches = \App\Models\MeliOrder::query()
                 ->with($baseWith)
                 ->whereIn('order_id', $filterOrderIds)
                 ->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))
-                ->limit($maxOrders)
                 ->get();
+
+            $explicitResolution = MlFinancialDiagnosticRunner::resolveExplicitSelection(
+                $filterOrderIds,
+                $rawMatches->map(static fn ($o): array => [
+                    'order_id' => (string) $o->order_id,
+                    'meli_account_id' => $o->meli_account_id !== null ? (int) $o->meli_account_id : null,
+                    'row' => $o,
+                ])->all(),
+                $filterAccountId,
+            );
+
+            $candidates = collect($explicitResolution['resolved_rows']);
+            $coverage['explicit_selection'] = [
+                'requested_order_ids' => $filterOrderIds,
+                'resolved_order_ids' => $explicitResolution['resolved_order_ids'],
+                'missing_order_ids' => $explicitResolution['missing_order_ids'],
+                'ambiguous_order_ids' => $explicitResolution['ambiguous_order_ids'],
+            ];
+
+            if ($explicitResolution['missing_order_ids'] !== []) {
+                $runner->addFinancialGap('Órdenes explícitas no encontradas en BD: '.implode(', ', $explicitResolution['missing_order_ids']));
+            }
+            if ($explicitResolution['ambiguous_order_ids'] !== []) {
+                $ambIds = array_map(static fn (array $a): string => $a['order_id'], $explicitResolution['ambiguous_order_ids']);
+                $runner->addFinancialGap('Órdenes explícitas ambiguas excluidas (especifique --account-id): '.implode(', ', $ambIds));
+            }
         } else {
+            $coverage = [
+                'selection_mode' => 'pilot_auto',
+                'days_back' => $daysBack,
+                'total_orders_in_period' => \App\Models\MeliOrder::query()->where('created_at', '>=', $since)->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))->count(),
+                'total_orders_with_claims_in_period' => \App\Models\MeliOrder::query()->where('created_at', '>=', $since)->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))->whereHas('claims')->count(),
+                'total_orders_with_returned_shipping_in_period' => \App\Models\MeliOrder::query()->where('created_at', '>=', $since)->when($filterAccountId, fn ($q) => $q->where('meli_account_id', $filterAccountId))->whereIn('shipping_status', ['returned', 'returning_to_sender'])->count(),
+            ];
+
             $candidates = \App\Models\MeliOrder::query()
                 ->with($baseWith)
                 ->where('created_at', '>=', $since)
