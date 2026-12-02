@@ -291,17 +291,20 @@ class SyscomProductPricingService
             return 0.0;
         }
 
-        if (! $rule) {
-            $p = $this->clampMercadoLibrePublicMx(round($costo, 2), $costo);
-
-            return $this->clampMercadoLibreMinimumNetProfitMx($p, $costo);
-        }
-
         $piezas = match ($scope) {
             'par' => 2,
             'juego4' => 4,
             default => 1,
         };
+
+        $fixMultiPieceFloor = (bool) config('syscom.meli_profit_protection.fix_multi_piece_cost_floor', false);
+        $costoParaPiso = $fixMultiPieceFloor ? round($costo * $piezas, 4) : $costo;
+
+        if (! $rule) {
+            $p = $this->clampMercadoLibrePublicMx(round($costoParaPiso, 2), $costoParaPiso);
+
+            return $this->clampMercadoLibreMinimumNetProfitMx($p, $costoParaPiso);
+        }
 
         try {
             $list = round($this->engine->evaluate($rule->formula, [
@@ -309,13 +312,13 @@ class SyscomProductPricingService
                 'piezas' => (float) $piezas,
             ]), 2);
 
-            $p = $this->clampMercadoLibrePublicMx($list, $costo);
+            $p = $this->clampMercadoLibrePublicMx($list, $costoParaPiso);
 
-            return $this->clampMercadoLibreMinimumNetProfitMx($p, $costo);
+            return $this->clampMercadoLibreMinimumNetProfitMx($p, $costoParaPiso);
         } catch (InvalidArgumentException) {
-            $p = $this->clampMercadoLibrePublicMx(round($costo, 2), $costo);
+            $p = $this->clampMercadoLibrePublicMx(round($costoParaPiso, 2), $costoParaPiso);
 
-            return $this->clampMercadoLibreMinimumNetProfitMx($p, $costo);
+            return $this->clampMercadoLibreMinimumNetProfitMx($p, $costoParaPiso);
         }
     }
 

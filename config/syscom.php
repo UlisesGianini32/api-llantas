@@ -553,4 +553,30 @@ return [
     /** Con --until-empty: máximo de lotes (500 × 25 = hasta 12500 detalles por sync). */
     'backfill_prices_until_empty_max_batches' => max(1, (int) env('SYSCOM_BACKFILL_UNTIL_EMPTY_MAX_BATCHES', 25)),
     'backfill_sleep_ms' => max(0, (int) env('SYSCOM_BACKFILL_SLEEP_MS', 300)),
+
+    /**
+     * Fase 1: Protección escalonada de rentabilidad SYSCOM (todos los flags desactivados por defecto).
+     *
+     * Con los 3 feature flags en false, el sistema conserva exactamente el comportamiento productivo previo.
+     * No hardcodea costos logísticos por costo del producto: los cargos provienen de cotizaciones verificadas.
+     */
+    'meli_profit_protection' => [
+        'tiered_profit_enabled' => filter_var(env('SYSCOM_MELI_TIERED_PROFIT_ENABLED', false), FILTER_VALIDATE_BOOL),
+        'fix_multi_piece_cost_floor' => filter_var(env('SYSCOM_MELI_FIX_MULTI_PIECE_COST_FLOOR', false), FILTER_VALIDATE_BOOL),
+        'allow_buyer_shipping_under_threshold' => filter_var(env('SYSCOM_MELI_ALLOW_BUYER_SHIPPING_UNDER_THRESHOLD', false), FILTER_VALIDATE_BOOL),
+        'free_shipping_threshold_mxn' => max(0.0, (float) env('SYSCOM_MELI_FREE_SHIPPING_THRESHOLD_MXN', 299)),
+        'quote_ttl_minutes' => max(5, (int) env('SYSCOM_MELI_TARIFF_QUOTE_TTL_MINUTES', 180)),
+        'rate_limit_sleep_ms' => max(0, (int) env('SYSCOM_MELI_TARIFF_RATE_LIMIT_MS', 500)),
+        'max_consecutive_http_errors' => max(1, (int) env('SYSCOM_MELI_TARIFF_MAX_ERRORS', 3)),
+        'transition_lock_seconds' => max(10, (int) env('SYSCOM_MELI_TRANSITION_LOCK_SECONDS', 60)),
+        'tiers_json' => trim((string) env('SYSCOM_MELI_PROFIT_TIERS_JSON', '')),
+        'tiers' => [
+            ['key' => 'hasta_50', 'max_cost_mxn' => 50.0, 'min_net_profit_mxn' => 25.0],
+            ['key' => '50_a_100', 'max_cost_mxn' => 100.0, 'min_net_profit_mxn' => 35.0],
+            ['key' => '100_a_250', 'max_cost_mxn' => 250.0, 'min_net_profit_mxn' => 50.0],
+            ['key' => '250_a_500', 'max_cost_mxn' => 500.0, 'min_net_profit_mxn' => 70.0],
+            ['key' => '500_a_1000', 'max_cost_mxn' => 1000.0, 'min_net_profit_mxn' => 85.0],
+            ['key' => 'mas_de_1000', 'max_cost_mxn' => null, 'min_net_profit_mxn' => 100.0],
+        ],
+    ],
 ];
