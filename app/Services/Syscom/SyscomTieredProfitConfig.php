@@ -33,6 +33,11 @@ class SyscomTieredProfitConfig
         return max(5, (int) config('syscom.meli_profit_protection.quote_ttl_minutes', 180));
     }
 
+    public function decisionTtlMinutes(): int
+    {
+        return max(5, (int) config('syscom.meli_profit_protection.decision_ttl_minutes', 360));
+    }
+
     public function rateLimitSleepMs(): int
     {
         return max(0, (int) config('syscom.meli_profit_protection.rate_limit_sleep_ms', 500));
@@ -43,9 +48,53 @@ class SyscomTieredProfitConfig
         return max(1, (int) config('syscom.meli_profit_protection.max_consecutive_http_errors', 3));
     }
 
+    public function maxRequestsPerRun(): int
+    {
+        return max(2, (int) config('syscom.meli_profit_protection.max_requests_per_run', 100));
+    }
+
     public function transitionLockSeconds(): int
     {
         return max(10, (int) config('syscom.meli_profit_protection.transition_lock_seconds', 60));
+    }
+
+    /**
+     * Lista blanca explícita de MLMs autorizados para piloto (vacía = ninguno autorizado).
+     *
+     * @return list<string>
+     */
+    public function allowedPilotMlms(): array
+    {
+        $raw = config('syscom.meli_profit_protection.pilot_allowed_mlms', []);
+        if (is_string($raw)) {
+            $raw = explode(',', $raw);
+        }
+        if (! is_array($raw)) {
+            return [];
+        }
+
+        return array_values(array_unique(array_filter(array_map(
+            static fn ($v): string => strtoupper(trim((string) $v)),
+            $raw
+        ), static fn (string $v): bool => $v !== '')));
+    }
+
+    public function isMlmAllowedForPilot(string $mlm): bool
+    {
+        $norm = strtoupper(trim($mlm));
+        if ($norm === '') {
+            return false;
+        }
+
+        return in_array($norm, $this->allowedPilotMlms(), true);
+    }
+
+    /**
+     * Clave única de exclusión mutua compartida entre transiciones y rutas operativas de sincronización.
+     */
+    public function operationLockKey(int $meliAccountId, string $mlm): string
+    {
+        return sprintf('syscom:price-op:%d:%s', $meliAccountId, strtoupper(trim($mlm)));
     }
 
     /**

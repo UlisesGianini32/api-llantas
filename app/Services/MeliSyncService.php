@@ -481,8 +481,12 @@ class MeliSyncService
                         ->values()
                         ->all();
 
+                    $pubCols = ['id', 'user_id', 'mlm', 'sku', 'status', 'raw'];
+                    if (\Illuminate\Support\Facades\Schema::hasColumn('meli_publications', 'meli_account_id')) {
+                        $pubCols[] = 'meli_account_id';
+                    }
                     $pubsByMlm = MeliPublication::query()
-                        ->select(['id', 'user_id', 'mlm', 'sku', 'status', 'raw'])
+                        ->select($pubCols)
                         ->where('user_id', $mlUser->id)
                         ->whereIn('mlm', $mlms)
                         ->get()
@@ -522,7 +526,43 @@ class MeliSyncService
                             }
 
                             $scope = (string) ($q->price_scope ?: 'llanta');
-                            $price = (float) $pricing->priceFor($p, $scope, $q);
+                            $mlm = (string) $q->mlm;
+                            $pub = $pubsByMlm->get($mlm);
+                            $meliAccountId = isset($pub->meli_account_id) ? (int) $pub->meli_account_id : null;
+                            $pubRaw = is_array($pub?->raw) ? $pub->raw : (is_string($pub?->raw) ? (json_decode($pub->raw, true) ?: []) : []);
+                            $currentMlPrice = isset($pubRaw['price']) && is_numeric($pubRaw['price']) ? (float) $pubRaw['price'] : null;
+
+                            // P0-03: coordinación con transiciones activas / bloqueadas cuando tiered_profit_enabled=true
+                            if ((bool) config('syscom.meli_profit_protection.tiered_profit_enabled', false) && ! $isManual) {
+                                $tCfg = app(\App\Services\Syscom\SyscomTieredProfitConfig::class);
+                                $dStore = app(\App\Services\Syscom\SyscomTieredDecisionStore::class);
+                                $accIdForLock = (int) ($meliAccountId ?? 0);
+
+                                if ($dStore->hasBlockingTransition($accIdForLock, $mlm)) {
+                                    Log::warning('MELI SYNC: [SYSCOM] omitido por transición bloqueada/desconocida', [
+                                        'user_id' => $mlUser->id,
+                                        'meli_account_id' => $accIdForLock,
+                                        'mlm' => $mlm,
+                                    ]);
+
+                                    continue;
+                                }
+
+                                if ($accIdForLock > 0) {
+                                    $opLock = \Illuminate\Support\Facades\Cache::lock($tCfg->operationLockKey($accIdForLock, $mlm), 5);
+                                    if (! $opLock->get()) {
+                                        Log::info('MELI SYNC: [SYSCOM] omitido por lock de transición en curso', [
+                                            'meli_account_id' => $accIdForLock,
+                                            'mlm' => $mlm,
+                                        ]);
+
+                                        continue;
+                                    }
+                                    $opLock->release();
+                                }
+                            }
+
+                            $price = (float) $pricing->priceFor($p, $scope, $q, $meliAccountId, $currentMlPrice);
                             $stock = (int) ($p->stock_hermosillo ?? 0);
 
                             if ($price <= 0) {
@@ -537,7 +577,6 @@ class MeliSyncService
                                 Log::debug("MELI SYNC: [SYSCOM] precio MANUAL \${$price} -> {$q->mlm}");
                             }
 
-                            $mlm = (string) $q->mlm;
                             $row = [
                                 'sku' => $sku,
                                 'mlm' => $mlm,
@@ -545,7 +584,6 @@ class MeliSyncService
                                 'price' => $price,
                             ];
 
-                            $pub = $pubsByMlm->get($mlm);
                             $mlStatus = mb_strtolower((string) ($pub->status ?? ''));
 
                             if ($pauseAtOrBelow >= 0 && $stock <= $pauseAtOrBelow) {

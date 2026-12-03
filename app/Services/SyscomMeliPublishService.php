@@ -57,7 +57,8 @@ class SyscomMeliPublishService
         ?string $categoryId = null,
         string $officialStoreMode = 'marketmax',
         string $priceScope = 'llanta',
-        ?string $manualUniversalCode = null
+        ?string $manualUniversalCode = null,
+        ?SyscomMeliQueue $queue = null
     ): array {
         if ($hermosilloBranchCode === '') {
             throw new \RuntimeException('Código de sucursal Hermosillo no resuelto. Ejecuta la sincronización SYSCOM.');
@@ -122,7 +123,14 @@ class SyscomMeliPublishService
         ]);
 
         $stock = (int) ($product->stock_hermosillo ?? 0);
-        $price = $this->pricing->priceFor($product, $priceScope);
+        // P0-03: respetar precios manuales también en la publicación inicial
+        if ($queue === null) {
+            $queue = SyscomMeliQueue::query()
+                ->where('user_id', $user->id)
+                ->where('syscom_product_id', $product->id)
+                ->first();
+        }
+        $price = $this->pricing->priceFor($product, $priceScope, $queue);
 
         if ($price <= 0) {
             throw new \RuntimeException('El precio calculado es 0. Revisa costos en SYSCOM o las fórmulas (conjunto Syscom).');

@@ -271,8 +271,13 @@ class SyscomProductPricingService
      * Si no existe regla (o el usuario nunca entró a /price-rules), se autogeneran los defaults
      * para que la fórmula se aplique siempre.
      */
-    public function priceFor(SyscomProduct $p, string $scope = 'llanta', ?SyscomMeliQueue $queue = null): float
-    {
+    public function priceFor(
+        SyscomProduct $p,
+        string $scope = 'llanta',
+        ?SyscomMeliQueue $queue = null,
+        ?int $meliAccountId = null,
+        ?float $currentMlPriceMxn = null
+    ): float {
         if ($queue !== null && strtolower((string) ($queue->price_mode ?? 'auto')) === 'manual') {
             $manual = (float) ($queue->desired_price ?? 0);
             if ($manual > 0) {
@@ -312,9 +317,48 @@ class SyscomProductPricingService
                 'piezas' => (float) $piezas,
             ]), 2);
 
-            $p = $this->clampMercadoLibrePublicMx($list, $costoParaPiso);
+            $pFloor = $this->clampMercadoLibrePublicMx($list, $costoParaPiso);
+            $legacyPrice = $this->clampMercadoLibreMinimumNetProfitMx($pFloor, $costoParaPiso);
 
-            return $this->clampMercadoLibreMinimumNetProfitMx($p, $costoParaPiso);
+            // P0-03: consumir decisión escalonada persistente (sin llamadas HTTP desde rutas operativas)
+            if (
+                (bool) config('syscom.meli_profit_protection.tiered_profit_enabled', false)
+                && $queue !== null
+                && trim((string) ($queue->mlm ?? '')) !== ''
+            ) {
+                $store = app(\App\Services\Syscom\SyscomTieredDecisionStore::class);
+                $mlm = strtoupper(trim((string) $queue->mlm));
+                $accId = (int) ($meliAccountId ?? 0);
+                $userId = (int) ($queue->user_id ?? 0);
+
+                if (! $store->hasBlockingTransition($accId, $mlm)) {
+                    $decision = $store->findLatestApproved($accId, $userId, $mlm);
+                    if ($decision !== null) {
+                        $currentFp = $store->buildCostFingerprint($costo, $piezas, $scope, (string) $rule->formula);
+                        $costoTotal = round($costo * $piezas, 4);
+
+                        if (
+                            $decision->isCurrentlyValid()
+                            && hash_equals((string) $decision->costo_fingerprint, $currentFp)
+                            && (float) $decision->approved_price_mxn >= $list
+                        ) {
+                            return round((float) $decision->approved_price_mxn, 2);
+                        }
+
+                        // Decisión caducada pero costo NO subió: congelar precio actual ML sin aplicar nuevas reducciones
+                        if (
+                            ! $decision->isCurrentlyValid()
+                            && $costoTotal <= ((float) $decision->costo_total_mxn + 0.005)
+                            && $currentMlPriceMxn !== null
+                            && $currentMlPriceMxn >= max($list, (float) $decision->approved_price_mxn)
+                        ) {
+                            return round($currentMlPriceMxn, 2);
+                        }
+                    }
+                }
+            }
+
+            return $legacyPrice;
         } catch (InvalidArgumentException) {
             $p = $this->clampMercadoLibrePublicMx(round($costoParaPiso, 2), $costoParaPiso);
 

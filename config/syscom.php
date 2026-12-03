@@ -566,9 +566,15 @@ return [
         'allow_buyer_shipping_under_threshold' => filter_var(env('SYSCOM_MELI_ALLOW_BUYER_SHIPPING_UNDER_THRESHOLD', false), FILTER_VALIDATE_BOOL),
         'free_shipping_threshold_mxn' => max(0.0, (float) env('SYSCOM_MELI_FREE_SHIPPING_THRESHOLD_MXN', 299)),
         'quote_ttl_minutes' => max(5, (int) env('SYSCOM_MELI_TARIFF_QUOTE_TTL_MINUTES', 180)),
+        'decision_ttl_minutes' => max(5, (int) env('SYSCOM_MELI_DECISION_TTL_MINUTES', 360)),
         'rate_limit_sleep_ms' => max(0, (int) env('SYSCOM_MELI_TARIFF_RATE_LIMIT_MS', 500)),
         'max_consecutive_http_errors' => max(1, (int) env('SYSCOM_MELI_TARIFF_MAX_ERRORS', 3)),
+        'max_requests_per_run' => max(2, (int) env('SYSCOM_MELI_TARIFF_MAX_REQUESTS_PER_RUN', 100)),
         'transition_lock_seconds' => max(10, (int) env('SYSCOM_MELI_TRANSITION_LOCK_SECONDS', 60)),
+        'pilot_allowed_mlms' => array_values(array_filter(array_map(
+            static fn (string $v): string => strtoupper(trim($v)),
+            explode(',', (string) env('SYSCOM_MELI_PILOT_ALLOWED_MLMS', ''))
+        ), static fn (string $v): bool => $v !== '')),
         'tiers_json' => trim((string) env('SYSCOM_MELI_PROFIT_TIERS_JSON', '')),
         'tiers' => [
             ['key' => 'hasta_50', 'max_cost_mxn' => 50.0, 'min_net_profit_mxn' => 25.0],

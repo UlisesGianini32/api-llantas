@@ -248,7 +248,8 @@ class SyscomSimulateTieredPricingCommand extends Command
                         $reqFs,
                         $categoryId,
                         $listingType,
-                        (string) ($logisticType ?? '')
+                        (string) ($logisticType ?? ''),
+                        (string) ($shippingMode ?? '')
                     );
                     if ($cached !== null) {
                         return $cached;
@@ -347,8 +348,10 @@ class SyscomSimulateTieredPricingCommand extends Command
                 fputcsv($fh, array_map(static fn (string $k) => $r[$k] ?? '', $cols));
             }
             fclose($fh);
+            @chmod($tmp, 0600);
             rename($tmp, $csvPath);
-            $this->info("CSV exportado: {$csvPath}");
+            @chmod($csvPath, 0600);
+            $this->info("CSV exportado (0600): {$csvPath}");
         }
 
         if ($results !== []) {

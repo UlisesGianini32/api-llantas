@@ -110,8 +110,14 @@ class SyscomTieredPriceResolver
             || ! is_numeric($taxRule['vat_included_rate'] ?? null)
             || ! is_numeric($taxRule['vat_withholding_rate'] ?? null)
             || ! is_numeric($taxRule['income_tax_withholding_rate'] ?? null)
+            || (float) $taxRule['vat_included_rate'] < 0.0
+            || (float) $taxRule['vat_included_rate'] > 50.0
+            || (float) $taxRule['vat_withholding_rate'] < 0.0
+            || (float) $taxRule['vat_withholding_rate'] > 50.0
+            || (float) $taxRule['income_tax_withholding_rate'] < 0.0
+            || (float) $taxRule['income_tax_withholding_rate'] > 50.0
         ) {
-            $exclusions[] = 'missing_account_tax_profile';
+            $exclusions[] = 'missing_or_invalid_account_tax_profile';
         }
 
         $tier = $costoTotal > 0.0 ? $this->config->resolveTierForTotalCost($costoTotal) : ['key' => 'invalid', 'min_net_profit_mxn' => 0.0];

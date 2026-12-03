@@ -154,9 +154,11 @@ class SyscomReadOnlyStateReader
             if (
                 ($hist['available'] ?? false) === true
                 && ($hist['confidence'] ?? null) === 'high'
-                && is_numeric($hist['vat_included_rate'] ?? null)
-                && is_numeric($hist['vat_withholding_rate'] ?? null)
-                && is_numeric($hist['income_tax_withholding_rate'] ?? null)
+                && $this->areTaxRatesValid(
+                    $hist['vat_included_rate'] ?? null,
+                    $hist['vat_withholding_rate'] ?? null,
+                    $hist['income_tax_withholding_rate'] ?? null
+                )
             ) {
                 return [
                     'available' => true,
@@ -177,11 +179,11 @@ class SyscomReadOnlyStateReader
                 $effectiveFrom = $profile->effective_from ? strtotime((string) $profile->effective_from) : null;
                 $now = $nowTimestamp ?? time();
                 if ($effectiveFrom === null || $effectiveFrom <= $now) {
-                    if (
-                        is_numeric($profile->vat_included_rate)
-                        && is_numeric($profile->vat_withholding_rate)
-                        && is_numeric($profile->income_tax_withholding_rate)
-                    ) {
+                    if ($this->areTaxRatesValid(
+                        $profile->vat_included_rate,
+                        $profile->vat_withholding_rate,
+                        $profile->income_tax_withholding_rate
+                    )) {
                         return [
                             'available' => true,
                             'source' => 'account_tax_profile',
@@ -195,6 +197,26 @@ class SyscomReadOnlyStateReader
         }
 
         return $this->missingTaxRule();
+    }
+
+    public function areTaxRatesValid(mixed $vatIncluded, mixed $vatWithholding, mixed $isrWithholding): bool
+    {
+        if (! is_numeric($vatIncluded) || ! is_numeric($vatWithholding) || ! is_numeric($isrWithholding)) {
+            return false;
+        }
+        $vi = (float) $vatIncluded;
+        $vw = (float) $vatWithholding;
+        $iw = (float) $isrWithholding;
+
+        if (! is_finite($vi) || ! is_finite($vw) || ! is_finite($iw)) {
+            return false;
+        }
+        if ($vi < 0.0 || $vi > 50.0 || $vw < 0.0 || $vw > 50.0 || $iw < 0.0 || $iw > 50.0) {
+            return false;
+        }
+        $effective = (($vw + $iw) / 100.0) / (1.0 + ($vi / 100.0));
+
+        return $effective >= 0.0 && $effective < 1.0;
     }
 
     /**

@@ -7,13 +7,15 @@ namespace App\Services\Syscom;
 use Illuminate\Support\Facades\Http;
 
 /**
- * Cotizador GET-only de tarifas Mercado Libre México para publicaciones SYSCOM.
+ * Cotizador GET-only endurecido de tarifas Mercado Libre México para publicaciones SYSCOM (P1-01).
  *
  * - Nunca renueva tokens OAuth ni envía PUT/POST/DELETE.
  * - Siempre utiliza quantity=1 en listing_prices (1 unidad vendida de la publicación).
- * - No interpreta datos faltantes como cero y no duplica cargos incluidos dentro de sale_fee_amount.
- * - HTTP 200 por sí solo NO basta: exige moneda MXN, listing_type exacto, billable_weight > 0 y
- *   correspondencia verificada con el escenario de envío antes de marcar VERIFIED.
+ * - Exige currency_id='MXN' explícito y listing_type_id exacto (no acepta campos faltantes como válidos).
+ * - Exige shipping_mode y logistic_type presentes y billable_weight > 0.
+ * - No permite que ningún booleano arbitrario autorice escenarios buyer-paid (<$299) sin evidencia.
+ * - Incluye shipping_mode y dimensiones en la clave de caché para invalidación automática.
+ * - Mantiene circuit breaker y tope global de solicitudes durante toda la simulación.
  */
 class SyscomMeliTariffQuoteService
 {
@@ -21,19 +23,37 @@ class SyscomMeliTariffQuoteService
 
     private int $consecutiveHttpErrors = 0;
 
+    private int $requestsCount = 0;
+
     public function __construct(
         private readonly SyscomTieredProfitConfig $config,
         private readonly SyscomReadOnlyStateReader $readOnlyReader,
     ) {}
 
-    public function resetCircuitBreaker(): void
+    public function resetRunState(): void
     {
         $this->consecutiveHttpErrors = 0;
+        $this->requestsCount = 0;
+    }
+
+    public function resetCircuitBreaker(): void
+    {
+        $this->resetRunState();
     }
 
     public function isCircuitOpen(): bool
     {
         return $this->consecutiveHttpErrors >= $this->config->maxConsecutiveHttpErrors();
+    }
+
+    public function isRequestBudgetExhausted(): bool
+    {
+        return $this->requestsCount >= $this->config->maxRequestsPerRun();
+    }
+
+    public function requestsUsed(): int
+    {
+        return $this->requestsCount;
     }
 
     public function cacheKeyFor(
@@ -43,25 +63,30 @@ class SyscomMeliTariffQuoteService
         bool $freeShipping,
         string $categoryId,
         string $listingTypeId,
-        string $logisticType
+        string $logisticType,
+        string $shippingMode = '',
+        ?string $dimensions = null
     ): string {
         $priceCents = (int) round($candidatePrice * 100);
         $fs = $freeShipping ? '1' : '0';
+        $dimHash = substr(hash('sha256', trim((string) ($dimensions ?? ''))), 0, 12);
 
         return sprintf(
-            'syscom:tariff-quote:%d:%s:%d:%s:%s:%s:%s',
+            'syscom:tariff-quote:%d:%s:%d:%s:%s:%s:%s:%s:%s',
             $meliAccountId,
-            trim($mlm),
+            strtoupper(trim($mlm)),
             $priceCents,
             $fs,
             trim($categoryId),
             trim($listingTypeId),
-            trim($logisticType)
+            trim($logisticType),
+            trim($shippingMode),
+            $dimHash
         );
     }
 
     /**
-     * Recupera una cotización previamente validada desde caché en modo SOLO LECTURA (para uso operativo sin HTTP).
+     * Recupera una cotización previamente validada desde caché en modo SOLO LECTURA.
      *
      * @return ?array<string, mixed>
      */
@@ -73,6 +98,8 @@ class SyscomMeliTariffQuoteService
         string $categoryId,
         string $listingTypeId,
         string $logisticType,
+        string $shippingMode = '',
+        ?string $dimensions = null,
         ?int $nowTimestamp = null
     ): ?array {
         $key = $this->cacheKeyFor(
@@ -82,7 +109,9 @@ class SyscomMeliTariffQuoteService
             $freeShipping,
             $categoryId,
             $listingTypeId,
-            $logisticType
+            $logisticType,
+            $shippingMode,
+            $dimensions
         );
 
         $res = $this->readOnlyReader->readCacheEntry($key, $nowTimestamp);
@@ -90,7 +119,17 @@ class SyscomMeliTariffQuoteService
             return null;
         }
 
-        if (($res['value']['verification_status'] ?? null) !== 'VERIFIED') {
+        if (($res['value']['verification_status'] ?? null) !== 'VERIFIED' || ($res['value']['verified'] ?? false) !== true) {
+            return null;
+        }
+
+        // Revalidar correspondencia exacta de cuenta, MLM, precio y envio
+        if (
+            (int) ($res['value']['meli_account_id'] ?? 0) !== $meliAccountId
+            || strtoupper(trim((string) ($res['value']['mlm'] ?? ''))) !== strtoupper(trim($mlm))
+            || abs((float) ($res['value']['candidate_price'] ?? 0) - round($candidatePrice, 2)) > 0.005
+            || (bool) ($res['value']['free_shipping'] ?? ! $freeShipping) !== $freeShipping
+        ) {
             return null;
         }
 
@@ -113,56 +152,50 @@ class SyscomMeliTariffQuoteService
      *   condition?: ?string,
      *   dimensions?: ?string
      * }  $pub
-     * @return array{
-     *   verified: bool,
-     *   verification_status: string,
-     *   reasons: list<string>,
-     *   candidate_price: float,
-     *   free_shipping: bool,
-     *   sale_fee_amount: ?float,
-     *   percentage_fee: ?float,
-     *   fixed_fee_info: ?float,
-     *   financing_addon_info: ?float,
-     *   shipping_cost: ?float,
-     *   billable_weight: ?float,
-     *   ship_http_status: ?int,
-     *   lp_http_status: ?int
-     * }
+     * @return array<string, mixed>
      */
     public function quoteLiveReadOnly(
         array $pub,
         float $candidatePrice,
-        bool $freeShipping,
-        bool $buyerPaidConfirmedByScenario = false
+        bool $freeShipping
     ): array {
         $price = round($candidatePrice, 2);
+        $accountId = (int) ($pub['meli_account_id'] ?? 0);
+        $mlm = strtoupper(trim((string) ($pub['mlm'] ?? '')));
         $reasons = [];
 
         if ($price <= 0.0 || ! is_finite($price)) {
-            return $this->unverifiedResult($price, $freeShipping, ['invalid_candidate_price']);
+            return $this->unverifiedResult($accountId, $mlm, $price, $freeShipping, ['invalid_candidate_price']);
         }
 
         if ($this->isCircuitOpen()) {
-            return $this->unverifiedResult($price, $freeShipping, ['circuit_breaker_open']);
+            return $this->unverifiedResult($accountId, $mlm, $price, $freeShipping, ['circuit_breaker_open']);
+        }
+
+        if ($this->isRequestBudgetExhausted()) {
+            return $this->unverifiedResult($accountId, $mlm, $price, $freeShipping, ['request_budget_exhausted']);
         }
 
         $token = trim((string) ($pub['access_token'] ?? ''));
         $sellerId = trim((string) ($pub['meli_user_id'] ?? ''));
-        $mlm = trim((string) ($pub['mlm'] ?? ''));
         $categoryId = trim((string) ($pub['category_id'] ?? ''));
         $listingTypeId = trim((string) ($pub['listing_type_id'] ?? ''));
         $currencyId = strtoupper(trim((string) ($pub['currency_id'] ?? '')));
         $shippingMode = $this->nullableString($pub['shipping_mode'] ?? null);
         $logisticType = $this->nullableString($pub['logistic_type'] ?? null);
+        $dimensions = $this->nullableString($pub['dimensions'] ?? null);
 
-        if ($token === '' || $sellerId === '' || $mlm === '') {
-            return $this->unverifiedResult($price, $freeShipping, ['missing_account_or_item_identity']);
+        if ($accountId <= 0 || $token === '' || $sellerId === '' || $mlm === '') {
+            return $this->unverifiedResult($accountId, $mlm, $price, $freeShipping, ['missing_account_or_item_identity']);
         }
         if ($categoryId === '' || $listingTypeId === '') {
-            return $this->unverifiedResult($price, $freeShipping, ['missing_category_or_listing_type']);
+            return $this->unverifiedResult($accountId, $mlm, $price, $freeShipping, ['missing_category_or_listing_type']);
         }
         if ($currencyId !== 'MXN') {
-            return $this->unverifiedResult($price, $freeShipping, ['currency_not_mxn']);
+            return $this->unverifiedResult($accountId, $mlm, $price, $freeShipping, ['currency_not_mxn']);
+        }
+        if ($shippingMode === null || $logisticType === null) {
+            return $this->unverifiedResult($accountId, $mlm, $price, $freeShipping, ['missing_shipping_mode_or_logistic_type']);
         }
 
         // 1) Cotizar envio + peso facturable
@@ -174,22 +207,19 @@ class SyscomMeliTariffQuoteService
             'condition' => $this->nullableString($pub['condition'] ?? 'new') ?? 'new',
             'logistic_type' => $logisticType,
             'free_shipping' => $freeShipping ? 'true' : 'false',
-            'dimensions' => $this->nullableString($pub['dimensions'] ?? null),
+            'dimensions' => $dimensions,
             'verbose' => 'true',
         ], static fn (mixed $v): bool => $v !== null && $v !== '');
 
         $shipRes = $this->safeGet($token, '/users/' . rawurlencode($sellerId) . '/shipping_options/free', $shipParams);
 
-        if (in_array($shipRes['status'], [401, 403, 429], true)) {
-            return $this->unverifiedResult(
-                $price,
-                $freeShipping,
-                ['ship_http_' . $shipRes['status']],
-                shipHttpStatus: $shipRes['status']
-            );
+        if (in_array($shipRes['status'], [401, 403, 429], true) || $shipRes['status'] === -2) {
+            $code = $shipRes['status'] === -2 ? 'request_budget_exhausted' : ('ship_http_' . $shipRes['status']);
+
+            return $this->unverifiedResult($accountId, $mlm, $price, $freeShipping, [$code], shipHttpStatus: $shipRes['status']);
         }
 
-        $shipCur = strtoupper((string) data_get($shipRes['json'], 'coverage.all_country.currency_id', ''));
+        $shipCur = strtoupper(trim((string) data_get($shipRes['json'], 'coverage.all_country.currency_id', '')));
         $shipCostRaw = data_get($shipRes['json'], 'coverage.all_country.list_cost');
         $bwRaw = data_get($shipRes['json'], 'coverage.all_country.billable_weight');
 
@@ -200,7 +230,7 @@ class SyscomMeliTariffQuoteService
             $reasons[] = 'ship_http_' . $shipRes['status'];
         }
         if ($shipCur !== 'MXN') {
-            $reasons[] = 'ship_currency_mismatch';
+            $reasons[] = 'ship_currency_missing_or_mismatch';
         }
         if ($shipCost === null || $shipCost < 0.0) {
             $reasons[] = 'ship_cost_missing';
@@ -223,11 +253,15 @@ class SyscomMeliTariffQuoteService
 
         $lpRes = $this->safeGet($token, '/sites/MLM/listing_prices', $lpParams);
 
-        if (in_array($lpRes['status'], [401, 403, 429], true)) {
+        if (in_array($lpRes['status'], [401, 403, 429], true) || $lpRes['status'] === -2) {
+            $code = $lpRes['status'] === -2 ? 'request_budget_exhausted' : ('lp_http_' . $lpRes['status']);
+
             return $this->unverifiedResult(
+                $accountId,
+                $mlm,
                 $price,
                 $freeShipping,
-                array_values(array_unique(array_merge($reasons, ['lp_http_' . $lpRes['status']]))),
+                array_values(array_unique(array_merge($reasons, [$code]))),
                 shippingCost: $shipCost,
                 billableWeight: $bw,
                 shipHttpStatus: $shipRes['status'],
@@ -250,14 +284,15 @@ class SyscomMeliTariffQuoteService
         if ($saleFee === null || $saleFee < 0.0) {
             $reasons[] = 'sale_fee_missing';
         }
-        if ($lpLt !== '' && $lpLt !== $listingTypeId) {
-            $reasons[] = 'listing_type_mismatch';
+        // P1-01: exigir listing_type_id exacto y currency_id='MXN' explícitos (no aceptar faltantes)
+        if ($lpLt === '' || $lpLt !== $listingTypeId) {
+            $reasons[] = 'listing_type_missing_or_mismatch';
         }
-        if ($lpCur !== '' && $lpCur !== 'MXN') {
-            $reasons[] = 'lp_currency_mismatch';
+        if ($lpCur !== 'MXN') {
+            $reasons[] = 'lp_currency_missing_or_mismatch';
         }
-        if (! $freeShipping && ! $buyerPaidConfirmedByScenario) {
-            // /shipping_options/free cotiza envio gratis; sin confirmacion explicita de escenario buyer-paid -> UNVERIFIED
+        // P1-01: /shipping_options/free no acredita escenario buyer-paid (<$299); nunca autorizar con booleano arbitrario
+        if (! $freeShipping) {
             $reasons[] = 'buyer_paid_shipping_unverified';
         }
 
@@ -267,8 +302,13 @@ class SyscomMeliTariffQuoteService
             'verified' => $verified,
             'verification_status' => $verified ? 'VERIFIED' : 'UNVERIFIED',
             'reasons' => $reasons,
+            'meli_account_id' => $accountId,
+            'mlm' => $mlm,
             'candidate_price' => $price,
             'free_shipping' => $freeShipping,
+            'shipping_mode' => $shippingMode,
+            'logistic_type' => $logisticType,
+            'dimensions' => $dimensions,
             'sale_fee_amount' => $saleFee,
             'percentage_fee' => is_numeric($pctFeeRaw) ? (float) $pctFeeRaw : null,
             'fixed_fee_info' => is_numeric($fixedFeeRaw) ? round((float) $fixedFeeRaw, 2) : null,
@@ -290,9 +330,14 @@ class SyscomMeliTariffQuoteService
         $sleepMs = $this->config->rateLimitSleepMs();
 
         for ($attempt = 1; $attempt <= 2; $attempt++) {
+            if ($this->isRequestBudgetExhausted()) {
+                return ['ok' => false, 'status' => -2, 'json' => null];
+            }
             if ($sleepMs > 0) {
                 usleep($sleepMs * 1000);
             }
+
+            $this->requestsCount++;
 
             try {
                 $resp = Http::withToken($token)
@@ -303,7 +348,7 @@ class SyscomMeliTariffQuoteService
 
                 if ($status === 429) {
                     $this->consecutiveHttpErrors++;
-                    if ($attempt < 2 && ! $this->isCircuitOpen()) {
+                    if ($attempt < 2 && ! $this->isCircuitOpen() && ! $this->isRequestBudgetExhausted()) {
                         $retryAfter = (int) ($resp->header('Retry-After') ?: 2);
                         if ($sleepMs > 0) {
                             sleep(min(10, max(1, $retryAfter)));
@@ -325,7 +370,7 @@ class SyscomMeliTariffQuoteService
                 return ['ok' => false, 'status' => $status, 'json' => null];
             } catch (\Throwable) {
                 $this->consecutiveHttpErrors++;
-                if ($attempt < 2 && ! $this->isCircuitOpen()) {
+                if ($attempt < 2 && ! $this->isCircuitOpen() && ! $this->isRequestBudgetExhausted()) {
                     continue;
                 }
 
@@ -371,6 +416,8 @@ class SyscomMeliTariffQuoteService
      * @return array<string, mixed>
      */
     private function unverifiedResult(
+        int $accountId,
+        string $mlm,
         float $price,
         bool $freeShipping,
         array $reasons,
@@ -383,8 +430,13 @@ class SyscomMeliTariffQuoteService
             'verified' => false,
             'verification_status' => 'UNVERIFIED',
             'reasons' => $reasons,
+            'meli_account_id' => $accountId,
+            'mlm' => $mlm,
             'candidate_price' => $price,
             'free_shipping' => $freeShipping,
+            'shipping_mode' => null,
+            'logistic_type' => null,
+            'dimensions' => null,
             'sale_fee_amount' => null,
             'percentage_fee' => null,
             'fixed_fee_info' => null,

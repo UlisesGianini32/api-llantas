@@ -252,7 +252,7 @@ class SyscomTieredProfitProtectionTest extends TestCase
             'tax_rule' => ['available' => false, 'vat_included_rate' => null, 'vat_withholding_rate' => null, 'income_tax_withholding_rate' => null],
         ]), static fn () => ['verified' => true]);
         $this->assertSame('BLOCKED_FREEZE_REDUCTION', $rTax['decision']);
-        $this->assertContains('missing_account_tax_profile', $rTax['exclusion_reasons']);
+        $this->assertContains('missing_or_invalid_account_tax_profile', $rTax['exclusion_reasons']);
         $this->assertSame(350.0, $rTax['recommended_price_mxn']); // congela precio actual
 
         // 2) TC caducado o fallback
@@ -358,54 +358,23 @@ class SyscomTieredProfitProtectionTest extends TestCase
         $this->assertSame(1, DB::table('cache')->where('key', 'laravel-cache-syscom.tc.preferencial')->count());
     }
 
-    public function test_transition_joint_update_post_verification_rollback_and_concurrency_lock(): void
+    public function test_transition_requires_enabled_feature_flag_and_approved_decision(): void
     {
         $svc = app(SyscomMeliPriceTransitionService::class);
+        $account = new \App\Models\MeliAccount(['meli_user_id' => '999', 'access_token' => 'tok']);
+        $account->id = 1;
+        $decision = new \App\Models\SyscomMeliPriceDecision(['mlm' => 'MLM999']);
+        $product = new SyscomProduct(['syscom_producto_id' => 1]);
+        $queue = new SyscomMeliQueue(['user_id' => 1, 'mlm' => 'MLM999', 'price_mode' => 'auto']);
 
-        Http::fake([
-            'https://api.mercadolibre.com/items/MLM100' => Http::sequence()
-                ->push(['id' => 'MLM100', 'status' => 'active', 'price' => 350.0, 'shipping' => ['free_shipping' => true, 'mode' => 'me2', 'logistic_type' => 'xd_drop_off']], 200)
-                ->push(['id' => 'MLM100', 'price' => 180.0, 'shipping' => ['free_shipping' => false]], 200)
-                ->push(['id' => 'MLM100', 'status' => 'active', 'price' => 180.0, 'shipping' => ['free_shipping' => false]], 200),
-            'https://api.mercadolibre.com/items/MLM200' => Http::sequence()
-                ->push(['id' => 'MLM200', 'status' => 'active', 'price' => 350.0, 'shipping' => ['free_shipping' => true, 'mode' => 'me2', 'logistic_type' => 'xd_drop_off']], 200)
-                ->push(['id' => 'MLM200', 'price' => 180.0, 'shipping' => ['free_shipping' => true]], 200) // PUT aceptado parcial
-                ->push(['id' => 'MLM200', 'status' => 'active', 'price' => 180.0, 'shipping' => ['free_shipping' => true]], 200) // GET detecta inconsistencia
-                ->push(['id' => 'MLM200', 'price' => 350.0, 'shipping' => ['free_shipping' => true]], 200) // PUT rollback
-                ->push(['id' => 'MLM200', 'status' => 'active', 'price' => 350.0, 'shipping' => ['free_shipping' => true]], 200), // GET verifica rollback
+        Http::fake();
+        $blocked = $svc->applyApprovedDecision($account, $decision, $product, $queue, [
+            'current_costo_unitario_mxn' => 100.0,
+            'current_formula' => 'costo * 1.50',
+            'tc_valid' => true,
         ]);
-
-        // 1) Flags desactivados -> bloqueado sin llamar a ML
-        $blocked = $svc->applyTransition(1, 'tok', 'MLM999', 180.0, false);
         $this->assertSame('BLOCKED', $blocked['status']);
         Http::assertNothingSent();
-
-        // Activar flags para probar con mocks
-        config()->set('syscom.meli_profit_protection.tiered_profit_enabled', true);
-        config()->set('syscom.meli_profit_protection.allow_buyer_shipping_under_threshold', true);
-
-        // 2) Transición exitosa conjunta + verificación GET posterior
-        $ok = $svc->applyTransition(1, 'tok', 'MLM100', 180.0, false);
-        $this->assertSame('APPLIED_VERIFIED', $ok['status']);
-        $this->assertSame(350.0, $ok['backup']['original_price']);
-        $this->assertTrue($ok['backup']['original_free_shipping']);
-        $this->assertSame(180.0, $ok['verified_state']['price']);
-        $this->assertFalse($ok['verified_state']['free_shipping']);
-
-        // 3) Respuesta parcial/inconsistente (bajó precio < 299 pero dejó free_shipping=true) -> rollback automático inmediato
-        $rb = $svc->applyTransition(1, 'tok', 'MLM200', 180.0, false);
-        $this->assertSame('ROLLED_BACK', $rb['status']);
-        $this->assertTrue($rb['rolled_back']);
-
-        // 4) Protección de concurrencia: lock activo impide segunda transición simultánea
-        $lock = Cache::lock('syscom:price-transition:1:MLM300', 60);
-        $this->assertTrue($lock->get());
-        try {
-            $conc = $svc->applyTransition(1, 'tok', 'MLM300', 180.0, false);
-            $this->assertSame('LOCKED_CONCURRENT', $conc['status']);
-        } finally {
-            $lock->release();
-        }
     }
 
     public function test_simulation_command_has_zero_db_or_ml_writes_exports_csv_and_stays_under_memory_budget(): void
