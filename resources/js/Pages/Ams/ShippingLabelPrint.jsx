@@ -27,7 +27,17 @@ export default function ShippingLabelPrint({ shippingId = '', pdfUrl = '', proce
                     headers: { Accept: 'application/pdf' },
                 })
                 if (!res.ok) {
-                    throw new Error(`ML respondió ${res.status}`)
+                    const errText = (await res.text().catch(() => '')).trim()
+                    throw new Error(errText || `Error HTTP ${res.status} al descargar la etiqueta`)
+                }
+                const contentType = (res.headers.get('content-type') || '').toLowerCase()
+                if (!contentType.includes('pdf')) {
+                    const errText = (await res.text().catch(() => '')).trim()
+                    throw new Error(
+                        errText && !errText.startsWith('<')
+                            ? errText
+                            : 'El servidor no devolvió un archivo PDF válido.'
+                    )
                 }
                 const blob = await res.blob()
                 if (!blob || blob.size === 0) {

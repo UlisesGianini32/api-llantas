@@ -6,12 +6,17 @@ use App\Models\MeliAccount;
 use App\Models\MeliOrder;
 use App\Models\User;
 use App\Services\MeliOrderSyncService;
+use App\Services\MercadoLibre\MeliAccountApiClient;
 use App\Services\MercadoLibre\Orders\MeliOrderCancellationPolicy;
 use Carbon\Carbon;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\Response as HttpClientResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use Inertia\Inertia;
 use Inertia\Response;
 
@@ -406,11 +411,27 @@ class AmsSecondaryOrdersController extends AmsPedidosController
             $ids = array_slice($ids, 0, $max);
         }
 
-        if ($ids !== []) {
-            $meliSync->refreshShipmentsByShippingIds(
-                $this->selectedApiUser,
-                $ids
-            );
+        if ($ids !== [] && $this->selectedAccountId !== null) {
+            $token = trim((string) ($this->selectedApiUser->access_token ?? ''));
+
+            if ($token === '') {
+                return;
+            }
+
+            try {
+                $meliSync->refreshShipmentsByShippingIds(
+                    $this->selectedApiUser,
+                    $ids,
+                    $this->selectedAccountId
+                );
+            } catch (\Throwable $exception) {
+                Log::warning('AMS secondary shipments refresh failed on procesar', [
+                    'meli_account_id' => $this->selectedAccountId,
+                    'meli_user_id' => (string) ($this->selectedApiUser->meli_id ?? ''),
+                    'shipping_count' => count($ids),
+                    'error' => app(MeliAccountApiClient::class)->sanitizeMessage($exception->getMessage()),
+                ]);
+            }
         }
     }
 
@@ -424,17 +445,34 @@ class AmsSecondaryOrdersController extends AmsPedidosController
             abort(422, 'shipping_id inválido');
         }
 
-        $order = $this->findSecondaryOrderByShippingId(
-            $request,
-            $shippingId
-        );
+        $resolution = $this->resolveSecondaryLabelOrder($request, $shippingId, 'pdf_page');
 
-        if (! $order?->meliAccount?->access_token) {
+        if ($resolution['error_status'] !== null) {
+            abort($resolution['error_status'], $resolution['error_message']);
+        }
+
+        /** @var MeliOrder $order */
+        $order = $resolution['order'];
+        $account = $order->meliAccount;
+
+        if (! $account || (! filled($account->access_token) && ! filled($account->refresh_token))) {
+            $this->logSecondaryLabelFailure(
+                $shippingId,
+                $order,
+                $account,
+                422,
+                'pdf_page',
+                'missing_credentials',
+                '',
+            );
+
             return redirect()
-                ->route('ams.secondary.procesar')
+                ->route('ams.secondary.procesar', [
+                    'account_id' => $order->meli_account_id,
+                ])
                 ->with(
                     'error',
-                    'No hay token de la cuenta secundaria para imprimir.'
+                    'No hay credenciales vigentes de la cuenta secundaria para imprimir. Reautoriza la cuenta.'
                 );
         }
 
@@ -442,7 +480,10 @@ class AmsSecondaryOrdersController extends AmsPedidosController
             'shippingId' => $shippingId,
             'pdfUrl' => route(
                 'ams.secondary.shipping_label',
-                ['shippingId' => $shippingId]
+                [
+                    'shippingId' => $shippingId,
+                    'account_id' => $order->meli_account_id,
+                ]
             ),
             'procesarUrl' => route('ams.secondary.procesar', [
                 'account_id' => $order->meli_account_id,
@@ -462,51 +503,63 @@ class AmsSecondaryOrdersController extends AmsPedidosController
             abort(422, 'shipping_id inválido');
         }
 
-        $order = $this->findSecondaryOrderByShippingId(
-            $request,
-            $shippingId
-        );
+        $resolution = $this->resolveSecondaryLabelOrder($request, $shippingId, 'pdf');
 
-        $token = trim(
-            (string) ($order?->meliAccount?->access_token ?? '')
-        );
-
-        if ($token === '') {
-            return back()->with(
-                'error',
-                'No hay token de la cuenta secundaria.'
+        if ($resolution['error_status'] !== null) {
+            return $this->secondaryLabelErrorResponse(
+                $request,
+                $resolution['error_message'],
+                $resolution['error_status'],
+                allowRedirect: false,
             );
         }
 
-        $response = Http::withToken($token)
-            ->withHeaders([
-                'Accept' => 'application/pdf',
-            ])
-            ->timeout(25)
-            ->get(
-                'https://api.mercadolibre.com/shipment_labels',
-                [
-                    'shipment_ids' => $shippingId,
-                    'response_type' => 'pdf',
-                ]
-            );
+        /** @var MeliOrder $order */
+        $order = $resolution['order'];
+        $account = $order->meliAccount;
 
-        $contentType = (string) $response->header(
-            'Content-Type',
-            ''
+        $result = $this->requestSecondaryShippingLabel(
+            $order,
+            $shippingId,
+            'pdf',
+            'application/pdf',
+            'pdf',
         );
 
-        if (
-            ! $response->successful()
-            || stripos($contentType, 'pdf') === false
-        ) {
-            return back()->with(
-                'error',
-                'Mercado Libre no devolvió la etiqueta secundaria.'
+        if (! $result['ok']) {
+            return $this->secondaryLabelErrorResponse(
+                $request,
+                $result['message'],
+                $result['http_status'],
+                allowRedirect: $this->prefersHtmlResponse($request),
             );
         }
 
-        return response($response->body(), 200, [
+        /** @var HttpClientResponse $response */
+        $response = $result['response'];
+        $contentType = (string) $response->header('Content-Type', '');
+        $body = $response->body();
+
+        if ($body === '' || stripos($contentType, 'pdf') === false) {
+            $this->logSecondaryLabelFailure(
+                $shippingId,
+                $order,
+                $account,
+                502,
+                'pdf',
+                $body === '' ? 'empty_pdf_body' : 'unexpected_content_type',
+                $contentType,
+            );
+
+            return $this->secondaryLabelErrorResponse(
+                $request,
+                'Mercado Libre no devolvió un archivo PDF válido para la etiqueta secundaria.',
+                502,
+                allowRedirect: $this->prefersHtmlResponse($request),
+            );
+        }
+
+        return response($body, 200, [
             'Content-Type' => 'application/pdf',
             'Content-Disposition' =>
                 'inline; filename="etiqueta_'.$shippingId.'.pdf"',
@@ -514,7 +567,6 @@ class AmsSecondaryOrdersController extends AmsPedidosController
                 'no-store, no-cache, must-revalidate',
         ]);
     }
-
 
     /**
      * Descarga la respuesta térmica original de Mercado Libre.
@@ -531,56 +583,75 @@ class AmsSecondaryOrdersController extends AmsPedidosController
             abort(422, 'shipping_id inválido');
         }
 
-        $order = $this->findSecondaryOrderByShippingId(
-            $request,
-            $shippingId
-        );
+        $resolution = $this->resolveSecondaryLabelOrder($request, $shippingId, 'zpl_download');
 
-        $token = trim(
-            (string) ($order?->meliAccount?->access_token ?? '')
-        );
-
-        if ($token === '') {
-            return back()->with(
-                'error',
-                'No hay token de la cuenta secundaria.'
+        if ($resolution['error_status'] !== null) {
+            return $this->secondaryLabelErrorResponse(
+                $request,
+                $resolution['error_message'],
+                $resolution['error_status'],
+                allowRedirect: false,
             );
         }
 
-        $response = Http::withToken($token)
-            ->withHeaders([
-                'Accept' => 'application/zip, application/octet-stream, text/plain',
-            ])
-            ->timeout(25)
-            ->get(
-                'https://api.mercadolibre.com/shipment_labels',
-                [
-                    'shipment_ids' => $shippingId,
-                    'response_type' => 'zpl2',
-                ]
-            );
+        /** @var MeliOrder $order */
+        $order = $resolution['order'];
+        $account = $order->meliAccount;
 
-        if (! $response->successful() || $response->body() === '') {
-            return back()->with(
-                'error',
-                'Mercado Libre no devolvió la etiqueta térmica.'
+        $result = $this->requestSecondaryShippingLabel(
+            $order,
+            $shippingId,
+            'zpl2',
+            'application/zip, application/octet-stream, text/plain',
+            'zpl_download',
+        );
+
+        if (! $result['ok']) {
+            return $this->secondaryLabelErrorResponse(
+                $request,
+                $result['message'],
+                $result['http_status'],
+                allowRedirect: $this->prefersHtmlResponse($request),
             );
         }
 
+        /** @var HttpClientResponse $response */
+        $response = $result['response'];
+        $body = $response->body();
         $contentType = strtolower(
             trim((string) $response->header('Content-Type', ''))
         );
 
         $isZip = str_contains($contentType, 'zip')
             || str_contains($contentType, 'octet-stream')
-            || str_starts_with($response->body(), "PK");
+            || str_starts_with($body, 'PK');
+        $isZpl = str_contains($body, '^XA') && str_contains($body, '^XZ');
+
+        if ($body === '' || (! $isZip && ! $isZpl)) {
+            $this->logSecondaryLabelFailure(
+                $shippingId,
+                $order,
+                $account,
+                502,
+                'zpl_download',
+                $body === '' ? 'empty_zpl_body' : 'unexpected_content_type',
+                $contentType,
+            );
+
+            return $this->secondaryLabelErrorResponse(
+                $request,
+                'Mercado Libre devolvió una respuesta inválida para la etiqueta térmica.',
+                502,
+                allowRedirect: $this->prefersHtmlResponse($request),
+            );
+        }
 
         $extension = $isZip ? 'zip' : 'zpl';
         $downloadType = $isZip
             ? 'application/zip'
             : 'text/plain; charset=UTF-8';
 
-        return response($response->body(), 200, [
+        return response($body, 200, [
             'Content-Type' => $downloadType,
             'Content-Disposition' =>
                 'attachment; filename="etiqueta_termica_'.$shippingId.'.'.$extension.'"',
@@ -603,45 +674,58 @@ class AmsSecondaryOrdersController extends AmsPedidosController
             abort(422, 'shipping_id inválido');
         }
 
-        $order = $this->findSecondaryOrderByShippingId(
-            $request,
-            $shippingId
-        );
+        $resolution = $this->resolveSecondaryLabelOrder($request, $shippingId, 'zpl_raw');
 
-        $token = trim(
-            (string) ($order?->meliAccount?->access_token ?? '')
-        );
-
-        if ($token === '') {
+        if ($resolution['error_status'] !== null) {
             return response(
-                'No hay token de la cuenta secundaria.',
-                422,
+                $resolution['error_message'],
+                $resolution['error_status'],
                 ['Content-Type' => 'text/plain; charset=UTF-8']
             );
         }
 
-        $meliResponse = Http::withToken($token)
-            ->withHeaders([
-                'Accept' => 'application/zip, application/octet-stream, text/plain',
-            ])
-            ->timeout(25)
-            ->get(
-                'https://api.mercadolibre.com/shipment_labels',
-                [
-                    'shipment_ids' => $shippingId,
-                    'response_type' => 'zpl2',
-                ]
+        /** @var MeliOrder $order */
+        $order = $resolution['order'];
+        $account = $order->meliAccount;
+
+        $result = $this->requestSecondaryShippingLabel(
+            $order,
+            $shippingId,
+            'zpl2',
+            'application/zip, application/octet-stream, text/plain',
+            'zpl_raw',
+        );
+
+        if (! $result['ok']) {
+            return response(
+                $result['message'],
+                $result['http_status'],
+                ['Content-Type' => 'text/plain; charset=UTF-8']
+            );
+        }
+
+        /** @var HttpClientResponse $meliResponse */
+        $meliResponse = $result['response'];
+        $body = $meliResponse->body();
+        $contentType = (string) $meliResponse->header('Content-Type', '');
+
+        if ($body === '') {
+            $this->logSecondaryLabelFailure(
+                $shippingId,
+                $order,
+                $account,
+                502,
+                'zpl_raw',
+                'empty_zpl_body',
+                $contentType,
             );
 
-        if (! $meliResponse->successful() || $meliResponse->body() === '') {
             return response(
-                'Mercado Libre no devolvió la etiqueta térmica.',
+                'Mercado Libre devolvió una etiqueta térmica vacía.',
                 502,
                 ['Content-Type' => 'text/plain; charset=UTF-8']
             );
         }
-
-        $body = $meliResponse->body();
 
         /*
          * Algunas respuestas llegan como ZPL directo.
@@ -660,6 +744,16 @@ class AmsSecondaryOrdersController extends AmsPedidosController
         }
 
         if (! class_exists(\ZipArchive::class)) {
+            $this->logSecondaryLabelFailure(
+                $shippingId,
+                $order,
+                $account,
+                500,
+                'zpl_raw',
+                'zip_extension_missing',
+                $contentType,
+            );
+
             return response(
                 'La extensión ZIP de PHP no está habilitada en el servidor.',
                 500,
@@ -670,6 +764,16 @@ class AmsSecondaryOrdersController extends AmsPedidosController
         $temporaryFile = tempnam(sys_get_temp_dir(), 'meli_zpl_');
 
         if ($temporaryFile === false) {
+            $this->logSecondaryLabelFailure(
+                $shippingId,
+                $order,
+                $account,
+                500,
+                'zpl_raw',
+                'temp_file_failed',
+                $contentType,
+            );
+
             return response(
                 'No se pudo crear el archivo temporal para la etiqueta.',
                 500,
@@ -679,6 +783,16 @@ class AmsSecondaryOrdersController extends AmsPedidosController
 
         try {
             if (file_put_contents($temporaryFile, $body) === false) {
+                $this->logSecondaryLabelFailure(
+                    $shippingId,
+                    $order,
+                    $account,
+                    500,
+                    'zpl_raw',
+                    'temp_write_failed',
+                    $contentType,
+                );
+
                 return response(
                     'No se pudo guardar temporalmente la etiqueta.',
                     500,
@@ -689,6 +803,16 @@ class AmsSecondaryOrdersController extends AmsPedidosController
             $zip = new \ZipArchive();
 
             if ($zip->open($temporaryFile) !== true) {
+                $this->logSecondaryLabelFailure(
+                    $shippingId,
+                    $order,
+                    $account,
+                    502,
+                    'zpl_raw',
+                    'invalid_zip_archive',
+                    $contentType,
+                );
+
                 return response(
                     'Mercado Libre devolvió una etiqueta térmica inválida.',
                     502,
@@ -729,6 +853,16 @@ class AmsSecondaryOrdersController extends AmsPedidosController
                 || ! str_contains($zpl, '^XA')
                 || ! str_contains($zpl, '^XZ')
             ) {
+                $this->logSecondaryLabelFailure(
+                    $shippingId,
+                    $order,
+                    $account,
+                    502,
+                    'zpl_raw',
+                    'zpl_not_found_in_zip',
+                    $contentType,
+                );
+
                 return response(
                     'No se encontró código ZPL dentro del ZIP de Mercado Libre.',
                     502,
@@ -751,6 +885,94 @@ class AmsSecondaryOrdersController extends AmsPedidosController
                 @unlink($temporaryFile);
             }
         }
+    }
+
+    public function kamoShippingLabelPng(
+        Request $request,
+        string $shippingId
+    ) {
+        $shippingId = trim($shippingId);
+
+        if ($shippingId === '' || ! ctype_digit($shippingId)) {
+            abort(422, 'shipping_id inválido');
+        }
+
+        $resolution = $this->resolveSecondaryLabelOrder($request, $shippingId, 'kamo_png');
+
+        if ($resolution['error_status'] !== null) {
+            return response(
+                $resolution['error_message'],
+                $resolution['error_status'],
+                ['Content-Type' => 'text/plain; charset=UTF-8']
+            );
+        }
+
+        /** @var MeliOrder $order */
+        $order = $resolution['order'];
+        $response = parent::kamoShippingLabelPng($request, $shippingId);
+        $status = method_exists($response, 'getStatusCode') ? (int) $response->getStatusCode() : 500;
+
+        if ($status !== 200) {
+            $contentType = method_exists($response, 'headers')
+                ? (string) $response->headers->get('Content-Type', '')
+                : '';
+
+            $this->logSecondaryLabelFailure(
+                $shippingId,
+                $order,
+                $order->meliAccount,
+                $status,
+                'kamo_png',
+                'kamo_png_render_failed',
+                $contentType,
+            );
+        }
+
+        return $response;
+    }
+
+    public function kamoShippingLabelTspl(
+        Request $request,
+        string $shippingId
+    ) {
+        $shippingId = trim($shippingId);
+
+        if ($shippingId === '' || ! ctype_digit($shippingId)) {
+            abort(422, 'shipping_id inválido');
+        }
+
+        $resolution = $this->resolveSecondaryLabelOrder($request, $shippingId, 'kamo_tspl');
+
+        if ($resolution['error_status'] !== null) {
+            return response(
+                $resolution['error_message'],
+                $resolution['error_status'],
+                ['Content-Type' => 'text/plain; charset=UTF-8']
+            );
+        }
+
+        /** @var MeliOrder $order */
+        $order = $resolution['order'];
+        $response = parent::kamoShippingLabelTspl($request, $shippingId);
+        $status = method_exists($response, 'getStatusCode') ? (int) $response->getStatusCode() : 500;
+
+        if ($status !== 200) {
+            $contentType = method_exists($response, 'headers')
+                ? (string) $response->headers->get('Content-Type', '')
+                : '';
+
+            $this->logSecondaryLabelFailure(
+                $shippingId,
+                $order,
+                $order->meliAccount,
+                $status,
+                'kamo_tspl',
+                ! function_exists('imagecreatefromstring') ? 'gd_extension_missing' : 'kamo_tspl_render_failed',
+                $contentType,
+            );
+        }
+
+        return $response;
     }
 
     /**
@@ -1155,7 +1377,9 @@ class AmsSecondaryOrdersController extends AmsPedidosController
         Request $request,
         string $shippingId
     ): ?MeliOrder {
-        return MeliOrder::query()
+        $requestedAccountId = $request->integer('account_id') ?: null;
+
+        $orders = MeliOrder::query()
             ->with([
                 'meliAccount',
                 'items' => function ($query) {
@@ -1163,12 +1387,427 @@ class AmsSecondaryOrdersController extends AmsPedidosController
                 },
             ])
             ->where('shipping_id', $shippingId)
-            ->whereHas('meliAccount', function ($query) use ($request) {
+            ->whereHas('meliAccount', function ($query) use ($request, $requestedAccountId) {
                 $query
                     ->where('user_id', $request->user()->id)
                     ->where('is_default', false);
+
+                if ($requestedAccountId !== null) {
+                    $query->whereKey($requestedAccountId);
+                }
             })
-            ->first();
+            ->orderBy('id')
+            ->get();
+
+        if ($orders->isEmpty()) {
+            return null;
+        }
+
+        /** @var MeliOrder $first */
+        $first = $orders->first();
+
+        if ($orders->count() > 1) {
+            $first->setRelation(
+                'items',
+                $this->mergeMainShippingLabelItems($orders)
+            );
+        }
+
+        return $first;
+    }
+
+    /**
+     * Resuelve de forma inequívoca el pedido secundario y valida la autorización
+     * de cuenta y propiedad del envío.
+     *
+     * @return array{order: ?MeliOrder, error_status: ?int, error_message: ?string}
+     */
+    protected function resolveSecondaryLabelOrder(
+        Request $request,
+        string $shippingId,
+        string $labelType
+    ): array {
+        /** @var User|null $user */
+        $user = $request->user();
+
+        if (! $user) {
+            return [
+                'order' => null,
+                'error_status' => 403,
+                'error_message' => 'Usuario no autenticado.',
+            ];
+        }
+
+        $requestedAccountId = $request->integer('account_id') ?: null;
+
+        if ($requestedAccountId !== null) {
+            $authorizedAccount = $user->meliAccounts()
+                ->where('is_default', false)
+                ->whereKey($requestedAccountId)
+                ->first();
+
+            if (! $authorizedAccount) {
+                $this->logSecondaryLabelFailure(
+                    $shippingId,
+                    null,
+                    null,
+                    403,
+                    $labelType,
+                    'unauthorized_account',
+                    '',
+                    $requestedAccountId,
+                );
+
+                return [
+                    'order' => null,
+                    'error_status' => 403,
+                    'error_message' => 'No tienes autorización para imprimir etiquetas de esta cuenta.',
+                ];
+            }
+        }
+
+        $order = $this->findSecondaryOrderByShippingId($request, $shippingId);
+
+        if ($order) {
+            return [
+                'order' => $order,
+                'error_status' => null,
+                'error_message' => null,
+            ];
+        }
+
+        $existsElsewhere = MeliOrder::query()
+            ->where('shipping_id', $shippingId)
+            ->exists();
+
+        if ($existsElsewhere) {
+            $this->logSecondaryLabelFailure(
+                $shippingId,
+                null,
+                null,
+                403,
+                $labelType,
+                'unauthorized_shipment_account',
+                '',
+                $requestedAccountId,
+            );
+
+            return [
+                'order' => null,
+                'error_status' => 403,
+                'error_message' => 'Este envío no pertenece a la cuenta secundaria autorizada.',
+            ];
+        }
+
+        $this->logSecondaryLabelFailure(
+            $shippingId,
+            null,
+            null,
+            404,
+            $labelType,
+            'secondary_order_not_found',
+            '',
+            $requestedAccountId,
+        );
+
+        return [
+            'order' => null,
+            'error_status' => 404,
+            'error_message' => 'No se encontró un pedido secundario para este shipping_id.',
+        ];
+    }
+
+    /**
+     * Consulta /shipment_labels usando exclusivamente las credenciales de la
+     * cuenta propietaria. Renueva una sola vez ante HTTP 401 si hay refresh_token
+     * y jamás hace fallback a otra cuenta ante HTTP 403.
+     *
+     * @return array{ok: bool, response: ?HttpClientResponse, http_status: int, message: string}
+     */
+    protected function requestSecondaryShippingLabel(
+        MeliOrder $order,
+        string $shippingId,
+        string $responseType,
+        string $acceptHeader,
+        string $labelType
+    ): array {
+        $account = $order->meliAccount;
+
+        if (! $account) {
+            $this->logSecondaryLabelFailure(
+                $shippingId,
+                $order,
+                null,
+                422,
+                $labelType,
+                'missing_meli_account',
+                '',
+            );
+
+            return [
+                'ok' => false,
+                'response' => null,
+                'http_status' => 422,
+                'message' => 'El pedido no tiene una cuenta secundaria vinculada.',
+            ];
+        }
+
+        $apiClient = app(MeliAccountApiClient::class);
+        $hasAccessToken = filled($account->access_token);
+        $hasRefreshToken = filled($account->refresh_token);
+
+        if (! $hasAccessToken && ! $hasRefreshToken) {
+            $this->logSecondaryLabelFailure(
+                $shippingId,
+                $order,
+                $account,
+                422,
+                $labelType,
+                'missing_credentials',
+                '',
+            );
+
+            return [
+                'ok' => false,
+                'response' => null,
+                'http_status' => 422,
+                'message' => 'La cuenta secundaria no tiene token vigente. Reautorízala.',
+            ];
+        }
+
+        $needsProactiveRefresh = ! $hasAccessToken
+            || ($account->expires_at !== null && $account->expires_at->lessThanOrEqualTo(now()->addMinutes(5)));
+
+        if ($needsProactiveRefresh && $hasRefreshToken) {
+            try {
+                $apiClient->ensureFreshAccessToken($account);
+            } catch (\Throwable $exception) {
+                $this->logSecondaryLabelFailure(
+                    $shippingId,
+                    $order,
+                    $account,
+                    401,
+                    $labelType,
+                    'proactive_token_refresh_failed',
+                    '',
+                );
+
+                if (! filled($account->access_token)) {
+                    return [
+                        'ok' => false,
+                        'response' => null,
+                        'http_status' => 401,
+                        'message' => 'No se pudo renovar el token de la cuenta secundaria. Reautorízala.',
+                    ];
+                }
+            }
+        }
+
+        $token = trim((string) ($account->access_token ?? ''));
+
+        if ($token === '') {
+            $this->logSecondaryLabelFailure(
+                $shippingId,
+                $order,
+                $account,
+                422,
+                $labelType,
+                'empty_access_token',
+                '',
+            );
+
+            return [
+                'ok' => false,
+                'response' => null,
+                'http_status' => 422,
+                'message' => 'No hay token de la cuenta secundaria.',
+            ];
+        }
+
+        $sendRequest = static function (string $bearerToken) use ($shippingId, $responseType, $acceptHeader): HttpClientResponse {
+            return Http::withToken($bearerToken)
+                ->withHeaders([
+                    'Accept' => $acceptHeader,
+                ])
+                ->timeout(25)
+                ->get(
+                    'https://api.mercadolibre.com/shipment_labels',
+                    [
+                        'shipment_ids' => $shippingId,
+                        'response_type' => $responseType,
+                    ]
+                );
+        };
+
+        try {
+            $response = $sendRequest($token);
+        } catch (ConnectionException) {
+            $this->logSecondaryLabelFailure(
+                $shippingId,
+                $order,
+                $account,
+                502,
+                $labelType,
+                'connection_exception',
+                '',
+            );
+
+            return [
+                'ok' => false,
+                'response' => null,
+                'http_status' => 502,
+                'message' => 'No se pudo conectar con Mercado Libre para descargar la etiqueta.',
+            ];
+        }
+
+        if ($response->status() === 401 && filled($account->refresh_token)) {
+            try {
+                $apiClient->ensureFreshAccessToken($account, true);
+                $refreshedToken = trim((string) ($account->access_token ?? ''));
+
+                if ($refreshedToken !== '') {
+                    $response = $sendRequest($refreshedToken);
+                }
+            } catch (\Throwable) {
+                $this->logSecondaryLabelFailure(
+                    $shippingId,
+                    $order,
+                    $account,
+                    401,
+                    $labelType,
+                    'retry_token_refresh_failed',
+                    (string) $response->header('Content-Type', ''),
+                );
+
+                return [
+                    'ok' => false,
+                    'response' => null,
+                    'http_status' => 401,
+                    'message' => 'El token de la cuenta secundaria expiró y no se pudo renovar. Reautoriza la cuenta.',
+                ];
+            }
+        }
+
+        if ($response->successful()) {
+            return [
+                'ok' => true,
+                'response' => $response,
+                'http_status' => 200,
+                'message' => '',
+            ];
+        }
+
+        $status = $response->status();
+        $contentType = (string) $response->header('Content-Type', '');
+        $errorCode = $this->extractSanitizedMeliErrorCode($response);
+
+        $this->logSecondaryLabelFailure(
+            $shippingId,
+            $order,
+            $account,
+            $status,
+            $labelType,
+            $errorCode,
+            $contentType,
+        );
+
+        $mappedStatus = match ($status) {
+            401 => 401,
+            403 => 403,
+            404 => 404,
+            429 => 429,
+            default => 502,
+        };
+
+        $message = match ($status) {
+            401 => 'Token de la cuenta secundaria expirado o inválido (HTTP 401). Reautoriza la cuenta.',
+            403 => 'Mercado Libre rechazó el acceso a la etiqueta de la cuenta secundaria (HTTP 403). Verifica permisos de la cuenta.',
+            404 => 'Mercado Libre no encontró una etiqueta disponible para este envío (HTTP 404).',
+            429 => 'Mercado Libre limitó temporalmente las descargas de etiquetas (HTTP 429). Intenta de nuevo en unos segundos.',
+            default => "Mercado Libre no devolvió la etiqueta secundaria (HTTP {$status}).",
+        };
+
+        return [
+            'ok' => false,
+            'response' => $response,
+            'http_status' => $mappedStatus,
+            'message' => $message,
+        ];
+    }
+
+    protected function extractSanitizedMeliErrorCode(HttpClientResponse $response): string
+    {
+        $json = $response->json();
+        $raw = '';
+
+        if (is_array($json)) {
+            $raw = (string) ($json['error'] ?? $json['code'] ?? $json['cause'][0]['code'] ?? $json['message'] ?? '');
+        }
+
+        if (trim($raw) === '') {
+            return 'http_'.$response->status();
+        }
+
+        $sanitized = app(MeliAccountApiClient::class)->sanitizeMessage($raw);
+        $sanitized = preg_replace('/\s+/', ' ', $sanitized) ?? $sanitized;
+
+        return Str::limit(trim($sanitized), 120, '...');
+    }
+
+    protected function logSecondaryLabelFailure(
+        string $shippingId,
+        ?MeliOrder $order,
+        ?MeliAccount $account,
+        int $httpStatus,
+        string $labelType,
+        string $meliErrorCode,
+        string $contentType,
+        ?int $fallbackAccountId = null
+    ): void {
+        $sanitizedCode = Str::limit(
+            trim(app(MeliAccountApiClient::class)->sanitizeMessage($meliErrorCode)),
+            120,
+            '...'
+        );
+
+        Log::warning('AMS secondary shipping label failed', [
+            'shipping_id' => $shippingId,
+            'order_id' => $order?->order_id,
+            'meli_account_id' => $account?->id ?? $order?->meli_account_id ?? $fallbackAccountId,
+            'meli_user_id' => $account ? (string) $account->meli_user_id : null,
+            'http_status' => $httpStatus,
+            'label_type' => $labelType,
+            'meli_error_code' => $sanitizedCode !== '' ? $sanitizedCode : 'unknown',
+            'content_type' => Str::limit(trim($contentType), 120, ''),
+        ]);
+    }
+
+    protected function prefersHtmlResponse(Request $request): bool
+    {
+        if ($request->expectsJson() || $request->ajax()) {
+            return false;
+        }
+
+        $accept = strtolower((string) $request->header('Accept', ''));
+
+        return str_contains($accept, 'text/html');
+    }
+
+    protected function secondaryLabelErrorResponse(
+        Request $request,
+        string $message,
+        int $status,
+        bool $allowRedirect
+    ) {
+        if ($allowRedirect) {
+            return back()->with('error', $message);
+        }
+
+        return response(
+            $message,
+            $status,
+            ['Content-Type' => 'text/plain; charset=UTF-8']
+        );
     }
 
     protected function makeApiUser(
@@ -1187,6 +1826,7 @@ class AmsSecondaryOrdersController extends AmsPedidosController
         ]);
 
         $apiUser->setAttribute('id', $owner->id);
+        $apiUser->setAttribute('meli_account_id', (int) $account->id);
 
         return $apiUser;
     }
