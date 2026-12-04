@@ -6,12 +6,14 @@ use App\Models\MeliAccount;
 use App\Models\MeliOrder;
 use App\Models\MeliOrderItem;
 use App\Models\User;
+use App\Services\MercadoLibre\MeliAccountApiClient;
 use App\Services\MercadoLibre\Orders\MeliOrderDeliveryClassifier;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 use JsonException;
 
 class MeliOrderSyncService
@@ -26,9 +28,41 @@ class MeliOrderSyncService
         protected InventoryMeliOrderReservationDispatcher $reservationDispatcher,
         protected ?InventoryMeliOrderReconciliationFingerprint $reconciliationFingerprint = null,
         protected ?MeliOrderRemoteFreshnessGuard $freshnessGuard = null,
+        protected ?MeliAccountApiClient $meliAccountApiClient = null,
     ) {
         $this->reconciliationFingerprint ??= app(InventoryMeliOrderReconciliationFingerprint::class);
         $this->freshnessGuard ??= app(MeliOrderRemoteFreshnessGuard::class);
+        $this->meliAccountApiClient ??= app(MeliAccountApiClient::class);
+    }
+
+    /**
+     * Construye un usuario API clonado y aislado para una cuenta MeliAccount específica.
+     */
+    public function makeApiUserForAccount(MeliAccount $account): ?User
+    {
+        $owner = $account->relationLoaded('user')
+            ? $account->user
+            : User::query()->find($account->user_id);
+
+        if (! $owner) {
+            return null;
+        }
+
+        /** @var User $apiUser */
+        $apiUser = clone $owner;
+
+        $apiUser->forceFill([
+            'meli_id' => $account->meli_user_id,
+            'access_token' => $account->access_token,
+            'refresh_token' => $account->refresh_token,
+            'expires_at' => $account->expires_at,
+            'official_store_id' => $account->official_store_id,
+        ]);
+
+        $apiUser->setAttribute('id', $owner->id);
+        $apiUser->setAttribute('meli_account_id', (int) $account->id);
+
+        return $apiUser;
     }
 
     /**
@@ -902,14 +936,31 @@ class MeliOrderSyncService
     ): ?int {
         $ownerUserId = (int) ($user->id ?? 0);
 
+        if ($ownerUserId <= 0) {
+            return null;
+        }
+
         $meliUserId = trim(
             (string) ($user->meli_id ?? '')
         );
 
-        if (
-            $ownerUserId <= 0
-            || $meliUserId === ''
-        ) {
+        $explicitAccountId = (int) ($user->getAttribute('meli_account_id') ?? 0);
+
+        if ($explicitAccountId > 0) {
+            $query = MeliAccount::query()
+                ->whereKey($explicitAccountId)
+                ->where('user_id', $ownerUserId);
+
+            if ($meliUserId !== '') {
+                $query->where('meli_user_id', $meliUserId);
+            }
+
+            $matchedId = $query->value('id');
+
+            return $matchedId ? (int) $matchedId : null;
+        }
+
+        if ($meliUserId === '') {
             return null;
         }
 
@@ -926,17 +977,40 @@ class MeliOrderSyncService
         }
 
         /*
-         * Fallback para instalaciones donde la cuenta principal aún no fue
-         * migrada completamente a meli_accounts.
+         * Nunca hacer fallback a la cuenta default cuando el usuario trae un
+         * meli_id que pertenece a otra cuenta o no coincide con la cuenta default.
+         * Solo se permite el fallback legacy si la cuenta default no tiene
+         * meli_user_id registrado todavía.
          */
-        $fallback = MeliAccount::query()
+        $legacyDefault = MeliAccount::query()
             ->where('user_id', $ownerUserId)
             ->where('is_default', true)
+            ->where(function ($query) {
+                $query->whereNull('meli_user_id')
+                    ->orWhere('meli_user_id', '');
+            })
             ->value('id');
 
-        return $fallback
-            ? (int) $fallback
+        return $legacyDefault
+            ? (int) $legacyDefault
             : null;
+    }
+
+    /**
+     * Resuelve el modelo MeliAccount exacto correspondiente al User/API User.
+     */
+    protected function resolveMeliAccount(User $user): ?MeliAccount
+    {
+        $accountId = $this->resolveMeliAccountId($user);
+
+        if (! $accountId) {
+            return null;
+        }
+
+        return MeliAccount::query()
+            ->whereKey($accountId)
+            ->where('user_id', (int) $user->id)
+            ->first();
     }
 
     /**
@@ -1105,7 +1179,8 @@ class MeliOrderSyncService
      */
     public function refreshShipmentsByShippingIds(
         User $user,
-        array $shippingIds
+        array $shippingIds,
+        ?int $expectedMeliAccountId = null
     ): int {
         $ids = [];
 
@@ -1119,20 +1194,64 @@ class MeliOrderSyncService
 
         $ids = array_keys($ids);
 
+        if ($ids === []) {
+            return 0;
+        }
+
         $meliAccountId = $this->resolveMeliAccountId(
             $user
         );
 
-        if (!$meliAccountId) {
+        if (
+            ! $meliAccountId
+            || ($expectedMeliAccountId !== null && $meliAccountId !== $expectedMeliAccountId)
+        ) {
             Log::warning(
-                'ML refresh shipments skipped: account not resolved',
+                'ML refresh shipments skipped: account not resolved or mismatched',
                 [
                     'user_id' => $user->id,
                     'meli_user_id' => $user->meli_id,
-                    'shipping_ids' => $ids,
+                    'resolved_meli_account_id' => $meliAccountId,
+                    'expected_meli_account_id' => $expectedMeliAccountId,
+                    'shipping_ids_count' => count($ids),
                 ]
             );
 
+            return 0;
+        }
+
+        $token = trim((string) ($user->access_token ?? ''));
+
+        if ($token === '') {
+            Log::warning(
+                'ML refresh shipments skipped: missing access token',
+                [
+                    'user_id' => $user->id,
+                    'meli_user_id' => $user->meli_id,
+                    'meli_account_id' => $meliAccountId,
+                    'shipping_ids_count' => count($ids),
+                ]
+            );
+
+            return 0;
+        }
+
+        /*
+         * Garantizar aislamiento antes de consultar la API de Mercado Libre:
+         * solo se consultan shipping_ids que pertenecen realmente a esta cuenta.
+         */
+        $ownedIds = MeliOrder::query()
+            ->where('meli_account_id', $meliAccountId)
+            ->whereIn('shipping_id', $ids)
+            ->distinct()
+            ->pluck('shipping_id')
+            ->map(static fn ($id): string => trim((string) $id))
+            ->filter(static fn (string $id): bool => $id !== '')
+            ->unique()
+            ->values()
+            ->all();
+
+        if ($ownedIds === []) {
             return 0;
         }
 
@@ -1146,10 +1265,11 @@ class MeliOrderSyncService
 
         $touched = 0;
 
-        foreach ($ids as $shippingId) {
+        foreach ($ownedIds as $shippingId) {
             $shipment = $this->fetchShipment(
                 $user,
-                $shippingId
+                $shippingId,
+                $meliAccountId
             );
 
             if (!is_array($shipment)) {
@@ -1229,6 +1349,7 @@ class MeliOrderSyncService
                         Log::warning('ML refreshShipments descartó actualización de envío obsoleta o ambigua', [
                             'meli_order_id' => $existing->id,
                             'order_id' => $existing->order_id,
+                            'meli_account_id' => $meliAccountId,
                             'shipping_id' => $shippingId,
                             'reason' => $freshness['reason'],
                             'stored_timestamp_utc' => $freshness['stored_timestamp_utc'],
@@ -1250,12 +1371,15 @@ class MeliOrderSyncService
                 }
 
                 $updatedCount = MeliOrder::query()
+                    ->where('meli_account_id', $meliAccountId)
+                    ->where('shipping_id', $shippingId)
                     ->whereIn('id', $acceptedOrderIds)
                     ->update($row);
 
                 if ($previousSnapshots !== []) {
                     $updatedOrders = MeliOrder::query()
                         ->with('items')
+                        ->where('meli_account_id', $meliAccountId)
                         ->whereIn('id', array_keys($previousSnapshots))
                         ->orderBy('id')
                         ->get();
@@ -1420,25 +1544,57 @@ class MeliOrderSyncService
      */
     protected function fetchShipment(
         User $user,
-        string $shippingId
+        string $shippingId,
+        ?int $meliAccountId = null
     ): ?array {
-        $response = Http::withToken($user->access_token)
+        $resolvedAccountId = $meliAccountId ?? $this->resolveMeliAccountId($user);
+        $token = trim((string) ($user->access_token ?? ''));
+
+        if ($token === '') {
+            Log::warning('ML shipment lookup skipped: missing access token', [
+                'shipping_id' => $shippingId,
+                'user_id' => $user->id,
+                'meli_user_id' => $user->meli_id,
+                'meli_account_id' => $resolvedAccountId,
+            ]);
+
+            return null;
+        }
+
+        $response = Http::withToken($token)
             ->timeout(30)
             ->acceptJson()
             ->get(
                 "https://api.mercadolibre.com/shipments/{$shippingId}"
             );
 
+        if ($response->status() === 401 && $resolvedAccountId !== null) {
+            $refreshedToken = $this->refreshAccountTokenOnce($user, $resolvedAccountId);
+
+            if ($refreshedToken !== null) {
+                $response = Http::withToken($refreshedToken)
+                    ->timeout(30)
+                    ->acceptJson()
+                    ->get(
+                        "https://api.mercadolibre.com/shipments/{$shippingId}"
+                    );
+            }
+        }
+
         if (!$response->successful()) {
+            $json = $response->json();
+            $errorCode = is_array($json)
+                ? (string) ($json['error'] ?? $json['code'] ?? $json['message'] ?? '')
+                : '';
+
             Log::warning('ML shipment lookup failed', [
                 'shipping_id' => $shippingId,
                 'status' => $response->status(),
-                'body' => $response->body(),
+                'meli_error_code' => $this->sanitizeMeliErrorCode($errorCode),
+                'content_type' => Str::limit(trim((string) $response->header('Content-Type', '')), 120, ''),
                 'user_id' => $user->id,
                 'meli_user_id' => $user->meli_id,
-                'meli_account_id' => $this->resolveMeliAccountId(
-                    $user
-                ),
+                'meli_account_id' => $resolvedAccountId,
             ]);
 
             return null;
@@ -1449,6 +1605,70 @@ class MeliOrderSyncService
         return is_array($json)
             ? $json
             : null;
+    }
+
+    /**
+     * Renueva únicamente el token de la cuenta propietaria resuelta ante HTTP 401.
+     * Nunca persiste sobre una cuenta distinta ni hace fallback a la cuenta principal.
+     */
+    protected function refreshAccountTokenOnce(User $user, int $meliAccountId): ?string
+    {
+        $ownerUserId = (int) ($user->id ?? 0);
+
+        if ($ownerUserId <= 0) {
+            return null;
+        }
+
+        $account = MeliAccount::query()
+            ->whereKey($meliAccountId)
+            ->where('user_id', $ownerUserId)
+            ->first();
+
+        if (! $account || ! filled($account->refresh_token)) {
+            return null;
+        }
+
+        $userMeliId = trim((string) ($user->meli_id ?? ''));
+        $accountMeliId = trim((string) ($account->meli_user_id ?? ''));
+
+        if ($userMeliId !== '' && $accountMeliId !== '' && $userMeliId !== $accountMeliId) {
+            return null;
+        }
+
+        try {
+            $this->meliAccountApiClient->ensureFreshAccessToken($account, true);
+        } catch (\Throwable $exception) {
+            Log::warning('ML shipment token refresh failed', [
+                'user_id' => $ownerUserId,
+                'meli_account_id' => $account->id,
+                'meli_user_id' => $account->meli_user_id,
+                'error' => $this->sanitizeMeliErrorCode($exception->getMessage()),
+            ]);
+
+            return null;
+        }
+
+        $newToken = trim((string) ($account->access_token ?? ''));
+
+        if ($newToken === '') {
+            return null;
+        }
+
+        $user->forceFill([
+            'access_token' => $account->access_token,
+            'refresh_token' => $account->refresh_token,
+            'expires_at' => $account->expires_at,
+        ]);
+
+        return $newToken;
+    }
+
+    protected function sanitizeMeliErrorCode(string $raw): string
+    {
+        $sanitized = $this->meliAccountApiClient->sanitizeMessage(trim($raw));
+        $sanitized = preg_replace('/\s+/', ' ', $sanitized) ?? $sanitized;
+
+        return Str::limit(trim($sanitized), 160, '...');
     }
 
     /**

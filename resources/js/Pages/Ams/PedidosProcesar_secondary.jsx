@@ -172,24 +172,36 @@ function etiquetaUrl(pedido, labelBaseUrl, alcance, fechaSeleccionada, selectedM
     return `${base}/${encodeURIComponent(shippingId)}/print?${params.toString()}`
 }
 
-function etiquetaTermicaUrl(pedido, labelBaseUrl) {
+function etiquetaTermicaUrl(pedido, labelBaseUrl, selectedMeliAccountId) {
     const shippingId = String(pedido?.shipping_id || '').trim()
     if (!shippingId) {
         return null
     }
 
     const base = String(labelBaseUrl || '/ams/pedidos/shipping-label').replace(/\/+$/, '')
-    return `${base}/${encodeURIComponent(shippingId)}/zpl`
+    const params = new URLSearchParams()
+    if (selectedMeliAccountId) {
+        params.set('account_id', String(selectedMeliAccountId))
+    }
+    const query = params.toString()
+
+    return `${base}/${encodeURIComponent(shippingId)}/zpl${query ? `?${query}` : ''}`
 }
 
-function etiquetaTermicaRawUrl(pedido, labelBaseUrl) {
+function etiquetaTermicaRawUrl(pedido, labelBaseUrl, selectedMeliAccountId) {
     const shippingId = String(pedido?.shipping_id || '').trim()
     if (!shippingId) {
         return null
     }
 
     const base = String(labelBaseUrl || '/ams/pedidos/shipping-label').replace(/\/+$/, '')
-    return `${base}/${encodeURIComponent(shippingId)}/zpl-raw`
+    const params = new URLSearchParams()
+    if (selectedMeliAccountId) {
+        params.set('account_id', String(selectedMeliAccountId))
+    }
+    const query = params.toString()
+
+    return `${base}/${encodeURIComponent(shippingId)}/zpl-raw${query ? `?${query}` : ''}`
 }
 
 
@@ -432,7 +444,8 @@ export default function PedidosProcesar({
 
         const rawUrl = etiquetaTermicaRawUrl(
             pedido,
-            labelBaseUrl
+            labelBaseUrl,
+            selectedMeliAccountId
         )
 
         if (!shippingId || !rawUrl) {
@@ -1102,7 +1115,7 @@ export default function PedidosProcesar({
                                                         ) : null}
 
                                                         <a
-                                                            href={etiquetaTermicaUrl(pedido, labelBaseUrl)}
+                                                            href={etiquetaTermicaUrl(pedido, labelBaseUrl, selectedMeliAccountId)}
                                                             onClick={(event) => { if (cancellingOrderId !== null) event.preventDefault() }}
                                                             aria-disabled={cancellingOrderId !== null}
                                                             className={`rounded-md border border-slate-500 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:bg-slate-700 ${cancellingOrderId !== null ? 'pointer-events-none opacity-50' : ''}`}
