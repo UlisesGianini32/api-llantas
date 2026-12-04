@@ -3,6 +3,7 @@
 namespace App\Services\Profitability;
 
 use App\Contracts\Profitability\MercadoPagoReportImporterContract;
+use App\Exceptions\ProfitabilityFeatureDisabledException;
 use App\Models\FinancialReconciliationLink;
 use App\Models\FinancialSourceEvent;
 use App\Models\MeliAccount;
@@ -91,6 +92,8 @@ class MercadoPagoReportImporterService implements MercadoPagoReportImporterContr
      */
     public function importConfirmedMovements(array $normalizedRows, MeliAccount $account): array
     {
+        $this->assertMpImportEnabled('La importación de movimientos de Mercado Pago');
+
         $created = 0;
         $skipped = 0;
         $touchedOrders = [];
@@ -126,6 +129,8 @@ class MercadoPagoReportImporterService implements MercadoPagoReportImporterContr
         ?int $maxFileBytes = null,
         ?int $maxRows = null,
     ): MpReportImport {
+        $this->assertMpImportEnabled('La carga y previsualización de reportes de Mercado Pago');
+
         $parsed = $this->streamParseFile(
             $filePath,
             $account,
@@ -213,6 +218,8 @@ class MercadoPagoReportImporterService implements MercadoPagoReportImporterContr
      */
     public function confirmImport(MpReportImport $import, User $actor, bool $accountOwnershipConfirmed = false): MpReportImport
     {
+        $this->assertMpImportEnabled('La confirmación de importaciones de Mercado Pago');
+
         $lock = Cache::lock("mp-report-import:confirm:{$import->id}", 120);
         if (! $lock->get()) {
             throw new RuntimeException('La confirmación de esta importación ya está en proceso.');
@@ -1246,5 +1253,15 @@ class MercadoPagoReportImporterService implements MercadoPagoReportImporterContr
             'candidate_order_ids' => null,
             'payload' => null,
         ];
+    }
+
+    private function assertMpImportEnabled(string $actionLabel): void
+    {
+        if (! (bool) config('profitability.mp_import_enabled', false)) {
+            throw new ProfitabilityFeatureDisabledException(
+                "{$actionLabel} está deshabilitada en modo de consulta y auditoría (PROFITABILITY_MP_IMPORT_ENABLED=false).",
+                'mp_import_enabled',
+            );
+        }
     }
 }

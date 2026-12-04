@@ -108,10 +108,13 @@ class OrderConsolidatedEconomicsService
             ? ($originalSaleCents - $buyerRefundConfirmedCents)
             : null;
 
-        // 2. Costo histórico de adquisición
+        // 2. Costo histórico de adquisición (Corrección B: preserva costo original incluso si Syscom fue cancelado)
         $productCostFloat = $baseOrderData['product_cost'] ?? null;
         $historicalCostCents = is_numeric($productCostFloat) ? (int) round(((float) $productCostFloat) * 100) : null;
         $hasHistoricalCostEvidence = (bool) ($baseOrderData['cost_has_historical_evidence'] ?? false);
+        $isSyscomCancelled = (bool) ($baseOrderData['syscom_order_cancelled'] ?? ($order->syscom_order_cancelled_at !== null));
+        $originalCostFloat = $baseOrderData['syscom_original_cost'] ?? $productCostFloat;
+        $originalAcquisitionCostCents = is_numeric($originalCostFloat) ? (int) round(((float) $originalCostFloat) * 100) : $historicalCostCents;
 
         // 3. Cargos de Mercado Libre a nivel ORDEN (contabilizados UNA SOLA VEZ aunque existan múltiples expedientes)
         $mlCommissionNetCents = $reconciliation?->commission_net_cents;
@@ -246,6 +249,11 @@ class OrderConsolidatedEconomicsService
         if ($anyCasePendingProvider) {
             $pendingReasons[] = self::QUALITY_PENDIENTE_PROVEEDOR;
         }
+        // Corrección B (PASO 5.3): si el pedido Syscom fue cancelado, no asumir reembolso automático ni costo $0.
+        // Mantener bloqueada la utilidad conciliada hasta tener evidencia explícita en expediente de devolución/proveedor.
+        if ($isSyscomCancelled && (! $hasReturnCases || $anyCasePendingProvider)) {
+            $pendingReasons[] = self::QUALITY_PENDIENTE_PROVEEDOR;
+        }
         if ($historicalCostCents === null || ! $hasHistoricalCostEvidence || $anyCaseUnknownCost) {
             $pendingReasons[] = self::QUALITY_PENDIENTE_EVIDENCIA_COSTO;
         }
@@ -333,6 +341,19 @@ class OrderConsolidatedEconomicsService
             $finalCommittedCapitalCents = 0;
         }
 
+        $syscomCostDisposition = 'incurred';
+        if ($isSyscomCancelled) {
+            if ($historicalCostCents !== null && $providerCashReceivedCents >= $historicalCostCents && $historicalCostCents > 0) {
+                $syscomCostDisposition = 'refunded_cash';
+            } elseif ($historicalCostCents !== null && $providerAppliedCents >= $historicalCostCents && $historicalCostCents > 0) {
+                $syscomCostDisposition = 'credit_note_applied';
+            } elseif ($providerAppliedCents > 0) {
+                $syscomCostDisposition = 'partial_recovery';
+            } else {
+                $syscomCostDisposition = 'cancelled_pending_provider_evidence';
+            }
+        }
+
         return [
             'order_id' => (string) $order->order_id,
             'meli_order_id' => $order->id,
@@ -347,11 +368,14 @@ class OrderConsolidatedEconomicsService
                 $pendingReasons
             ),
             'return_cases_count' => $orderReturnCases->count(),
+            'syscom_order_cancelled' => $isSyscomCancelled,
+            'syscom_cost_disposition' => $syscomCostDisposition,
 
             // Desglose económico en centavos enteros
             'original_sale_cents' => $originalSaleCents,
             'buyer_refund_confirmed_cents' => $buyerRefundConfirmedCents,
             'net_sale_revenue_cents' => $netSaleRevenueCents,
+            'original_acquisition_cost_cents' => $originalAcquisitionCostCents,
             'historical_acquisition_cost_cents' => $historicalCostCents,
             'ml_commission_net_cents' => $mlCommissionNetCents,
             'ml_logistic_net_cents' => $mlLogisticNetCents,
@@ -374,6 +398,7 @@ class OrderConsolidatedEconomicsService
             'original_sale' => $this->centsToMxn($originalSaleCents),
             'buyer_refund_confirmed' => $this->centsToMxn($buyerRefundConfirmedCents),
             'net_sale_revenue' => $this->centsToMxn($netSaleRevenueCents),
+            'original_acquisition_cost' => $this->centsToMxn($originalAcquisitionCostCents),
             'historical_acquisition_cost' => $this->centsToMxn($historicalCostCents),
             'ml_commission_net' => $this->centsToMxn($mlCommissionNetCents),
             'ml_logistic_net' => $this->centsToMxn($mlLogisticNetCents),

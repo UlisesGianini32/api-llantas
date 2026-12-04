@@ -27,6 +27,7 @@ class MonthlyCloseController extends Controller
     {
         $user = $request->user();
         abort_unless($user && $user->isAdmin(), 403);
+        abort_unless((bool) config('profitability.official_settlements_enabled', false), 423, 'Creación de reglas contractuales deshabilitada en modo de consulta y auditoría.');
 
         $validated = $request->validate([
             'beneficiary_user_id' => ['required', 'integer', 'exists:users,id'],
@@ -58,6 +59,7 @@ class MonthlyCloseController extends Controller
     {
         $user = $request->user();
         abort_unless($user && $user->isAdmin(), 403);
+        abort_unless((bool) config('profitability.official_settlements_enabled', false), 423, 'Autorización de reglas contractuales deshabilitada en modo de consulta y auditoría.');
 
         try {
             $this->ruleService->authorizeRule($commissionRule, $user);
@@ -72,6 +74,7 @@ class MonthlyCloseController extends Controller
     {
         $user = $request->user();
         abort_unless($user && $user->isAdmin(), 403);
+        abort_unless((bool) config('profitability.official_settlements_enabled', false), 423, 'Generación de cierres oficiales deshabilitada en modo de consulta y auditoría.');
 
         $validated = $request->validate([
             'period_ym' => ['required', 'string', 'regex:/^\d{4}-\d{2}$/'],
@@ -104,6 +107,7 @@ class MonthlyCloseController extends Controller
     {
         $user = $request->user();
         abort_unless($user && $user->isAdmin(), 403);
+        abort_unless((bool) config('profitability.official_settlements_enabled', false), 423, 'Aprobación de cierres oficiales deshabilitada en modo de consulta y auditoría.');
         if ($monthlyClose->meli_account_id !== null) {
             abort_unless($this->policy->createForAccount($user, (int) $monthlyClose->meli_account_id), 403);
         }
@@ -121,6 +125,7 @@ class MonthlyCloseController extends Controller
     {
         $user = $request->user();
         abort_unless($user && $user->isAdmin(), 403);
+        abort_unless((bool) config('profitability.official_settlements_enabled', false), 423, 'Autorización de liquidaciones oficiales deshabilitada en modo de consulta y auditoría.');
         if ($monthlyClose->meli_account_id !== null) {
             abort_unless($this->policy->createForAccount($user, (int) $monthlyClose->meli_account_id), 403);
         }
@@ -138,6 +143,7 @@ class MonthlyCloseController extends Controller
     {
         $user = $request->user();
         abort_unless($user && $user->isAdmin(), 403);
+        abort_unless((bool) config('profitability.official_settlements_enabled', false), 423, 'Registro oficial de pagos deshabilitado en modo de consulta y auditoría.');
         if ($settlement->meli_account_id !== null) {
             abort_unless($this->policy->createForAccount($user, (int) $settlement->meli_account_id), 403);
         }

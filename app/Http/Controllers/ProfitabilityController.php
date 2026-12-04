@@ -142,6 +142,14 @@ class ProfitabilityController extends Controller
                 'activeImport' => $activeMpImport,
             ],
             'monthlyClosesSection' => $monthlyClosesSection,
+            'deploymentMode' => [
+                'official_settlements_enabled' => (bool) config('profitability.official_settlements_enabled', false),
+                'mp_import_enabled' => (bool) config('profitability.mp_import_enabled', false),
+                'return_restock_enabled' => (bool) config('profitability.return_restock_enabled', false),
+                'limited_audit_mode' => ! (bool) config('profitability.official_settlements_enabled', false)
+                    || ! (bool) config('profitability.mp_import_enabled', false)
+                    || ! (bool) config('profitability.return_restock_enabled', false),
+            ],
             'error' => $summary['error'] ?? null,
         ]);
     }
@@ -238,6 +246,7 @@ class ProfitabilityController extends Controller
             fputcsv($handle, ['Retenciones reales / estimadas perfil / desconocidas:', ($dq['taxes_real_count'] ?? 0).' / '.($dq['taxes_estimated_count'] ?? 0).' / '.($dq['taxes_unknown_count'] ?? 0)]);
             fputcsv($handle, ['Ordenes pendientes de conciliacion:', $dq['pending_reconciliation_count'] ?? 0]);
             fputcsv($handle, ['Ordenes sin snapshot historico de costo:', $dq['missing_historical_cost_snapshot_count'] ?? 0]);
+            fputcsv($handle, ['Ordenes con comision ML por hipotesis (sin evidencia ML):', $dq['hypothesis_fee_orders_count'] ?? 0]);
             fputcsv($handle, []);
             fputcsv($handle, ['SIMULACION REFERENCIAL DE COMISION (NO HABILITA CIERRE NI PAGO):']);
             fputcsv($handle, ['Base de calculo:', $metrics['commission']['base_label']]);
@@ -263,6 +272,7 @@ class ProfitabilityController extends Controller
                 'Motivo Cancelacion',
                 'Venta Bruta (MXN)',
                 'Comision ML (MXN)',
+                'Fuente Comision ML',
                 'Envio Vendedor ML (MXN)',
                 'Estado Costo Envio',
                 'Envio Compartido (Ordenes)',
@@ -324,6 +334,7 @@ class ProfitabilityController extends Controller
                     $order['cancellation_reason'] ?? '',
                     number_format((float) $order['gross_sale'], 2, '.', ''),
                     number_format((float) $order['meli_fee'], 2, '.', ''),
+                    $safeText($order['meli_fee_label'] ?? ($order['meli_fee_source'] ?? 'unknown')),
                     $fmtNullable($order['shipping_fee'], $pendingLabel),
                     $order['shipping_cost_status'] ?? 'unknown',
                     $order['shipping_shared_orders_count'] ?? 1,

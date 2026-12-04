@@ -155,7 +155,8 @@ class ProfitabilitySyscomCostTest extends TestCase
         $this->assertSame('unknown', $rowUsdNoFx['cost_status']);
         $this->assertFalse($rowUsdNoFx['cost_has_historical_evidence']);
 
-        // 4) Pedido Syscom cancelado -> costo null (syscom_order_cancelled), nunca asumir como costo activo
+        // 4) Pedido Syscom cancelado -> Corrección B (PASO 5.3): preserva costo histórico original (580.00),
+        // marca cancelled_with_original_cost y bloquea utilidad conciliada hasta tener evidencia del proveedor.
         $ordCancelled = MeliOrder::query()->create([
             'meli_account_id' => $account->id,
             'order_id' => '9710000004',
@@ -180,9 +181,14 @@ class ProfitabilitySyscomCostTest extends TestCase
             'unit_price' => 900.00,
         ]);
         $rowCan = $prof->calculateOrderProfitability($ordCancelled->fresh(['items', 'claims']));
-        $this->assertNull($rowCan['product_cost']);
-        $this->assertSame('syscom_order_cancelled', $rowCan['cost_source']);
-        $this->assertFalse($rowCan['cost_has_historical_evidence']);
+        $this->assertSame(580.00, $rowCan['product_cost']);
+        $this->assertSame(580.00, $rowCan['syscom_original_cost']);
+        $this->assertTrue($rowCan['syscom_order_cancelled']);
+        $this->assertSame('cancelled_with_original_cost', $rowCan['cost_status']);
+        $this->assertSame('syscom_order_raw_totales_mxn_cancelled', $rowCan['cost_source']);
+        $this->assertTrue($rowCan['cost_has_historical_evidence']);
+        $this->assertNull($rowCan['consolidated']['operating_profit_reconciled_cents']);
+        $this->assertContains('pendiente_proveedor', $rowCan['consolidated']['pending_reasons']);
 
         // 5) Compatibilidad con formato histórico anterior (`resumen.total`)
         $ordLegacy = MeliOrder::query()->create([

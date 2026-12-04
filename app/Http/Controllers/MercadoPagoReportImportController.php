@@ -25,14 +25,17 @@ class MercadoPagoReportImportController extends Controller
      */
     public function preview(Request $request): RedirectResponse
     {
+        $user = $request->user();
+        abort_unless($user && $user->isAdmin(), 403);
+        abort_unless((bool) config('profitability.mp_import_enabled', false), 423, 'La importación de reportes de Mercado Pago está deshabilitada en modo de consulta y auditoría (PROFITABILITY_MP_IMPORT_ENABLED=false).');
+
         $validated = $request->validate([
             'meli_account_id' => ['required', 'integer', 'exists:meli_accounts,id'],
             'report_file' => ['required', 'file', 'mimes:csv,txt', 'max:10240'],
         ]);
 
-        $user = $request->user();
         $accountId = (int) $validated['meli_account_id'];
-        abort_unless($user && $this->policy->createForAccount($user, $accountId), 403);
+        abort_unless($this->policy->createForAccount($user, $accountId), 403);
 
         $account = MeliAccount::query()->findOrFail($accountId);
         $file = $request->file('report_file');
@@ -74,6 +77,7 @@ class MercadoPagoReportImportController extends Controller
     {
         $user = $request->user();
         abort_unless($user && $this->policy->createForAccount($user, (int) $mpReportImport->meli_account_id), 403);
+        abort_unless((bool) config('profitability.mp_import_enabled', false), 423, 'La confirmación de importaciones de Mercado Pago está deshabilitada en modo de consulta y auditoría (PROFITABILITY_MP_IMPORT_ENABLED=false).');
 
         $accountOwnershipConfirmed = $request->boolean('account_ownership_confirmed', false);
 

@@ -31,6 +31,14 @@ class MercadoPagoReportImportTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // Esta suite valida el flujo de importación MP cuando la bandera administrativa está habilitada explícitamente.
+        config()->set('profitability.mp_import_enabled', true);
+    }
+
     private function createUser(string $role = User::ROLE_ADMIN): User
     {
         $user = User::factory()->create();

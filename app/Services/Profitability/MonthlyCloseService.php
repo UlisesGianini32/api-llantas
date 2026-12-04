@@ -2,6 +2,7 @@
 
 namespace App\Services\Profitability;
 
+use App\Exceptions\ProfitabilityFeatureDisabledException;
 use App\Models\CommissionPayment;
 use App\Models\CommissionRule;
 use App\Models\CommissionSettlement;
@@ -61,6 +62,8 @@ class MonthlyCloseService
         User $actor,
         array $options = [],
     ): MonthlyClose {
+        $this->assertOfficialSettlementsEnabled('La generación de cierres mensuales oficiales');
+
         if (! preg_match('/^\d{4}-\d{2}$/', $periodYm)) {
             throw new InvalidArgumentException("Formato de periodo inválido: '{$periodYm}'. Use YYYY-MM.");
         }
@@ -169,6 +172,8 @@ class MonthlyCloseService
      */
     public function approveClose(MonthlyClose $close, User $actor): MonthlyClose
     {
+        $this->assertOfficialSettlementsEnabled('La aprobación de cierres mensuales oficiales');
+
         $lock = Cache::lock("monthly-close:approve:{$close->id}", 60);
         if (! $lock->get()) {
             throw new RuntimeException('La aprobación de este cierre ya está en proceso.');
@@ -356,6 +361,8 @@ class MonthlyCloseService
      */
     public function authorizeSettlement(MonthlyClose $close, User $actor, ?string $notes = null): CommissionSettlement
     {
+        $this->assertOfficialSettlementsEnabled('La autorización de liquidaciones oficiales');
+
         return DB::transaction(function () use ($close, $actor, $notes): CommissionSettlement {
             /** @var MonthlyClose $locked */
             $locked = MonthlyClose::query()->whereKey($close->id)->with('commissionRule')->lockForUpdate()->firstOrFail();
@@ -405,6 +412,8 @@ class MonthlyCloseService
      */
     public function recordPayment(CommissionSettlement $settlement, array $data, User $actor): CommissionPayment
     {
+        $this->assertOfficialSettlementsEnabled('El registro oficial de pagos de comisiones');
+
         $amountCents = isset($data['amount_cents'])
             ? (int) $data['amount_cents']
             : (int) round(((float) ($data['amount'] ?? 0)) * 100);
@@ -1037,6 +1046,16 @@ class MonthlyCloseService
     {
         if ($beneficiaryId !== null && (int) $actor->id === (int) $beneficiaryId && ! (bool) ($policy['allow_self_approval'] ?? false)) {
             throw new InvalidArgumentException("Segregación de funciones: el beneficiario no puede {$actionLabel} sin política explícita allow_self_approval.");
+        }
+    }
+
+    private function assertOfficialSettlementsEnabled(string $actionLabel): void
+    {
+        if (! (bool) config('profitability.official_settlements_enabled', false)) {
+            throw new ProfitabilityFeatureDisabledException(
+                "{$actionLabel} está deshabilitada en modo de consulta y auditoría (PROFITABILITY_OFFICIAL_SETTLEMENTS_ENABLED=false).",
+                'official_settlements_enabled',
+            );
         }
     }
 }

@@ -2,6 +2,7 @@
 
 namespace App\Services\Profitability;
 
+use App\Exceptions\ProfitabilityFeatureDisabledException;
 use App\Models\CommissionRule;
 use App\Models\User;
 use Carbon\Carbon;
@@ -17,6 +18,13 @@ class CommissionRuleService
      */
     public function createRule(array $data, User $actor, bool $authorizeImmediately = false): CommissionRule
     {
+        if (! (bool) config('profitability.official_settlements_enabled', false)) {
+            throw new ProfitabilityFeatureDisabledException(
+                'La creación de reglas contractuales de comisión está deshabilitada (PROFITABILITY_OFFICIAL_SETTLEMENTS_ENABLED=false).',
+                'official_settlements_enabled',
+            );
+        }
+
         $channel = strtolower(trim((string) ($data['channel'] ?? '')));
         if (! in_array($channel, ['syscom', 'llantas'], true)) {
             throw new InvalidArgumentException("Canal de negocio inválido para regla de comisión: '{$channel}'.");
@@ -80,6 +88,13 @@ class CommissionRuleService
 
     public function authorizeRule(CommissionRule $rule, User $actor): CommissionRule
     {
+        if (! (bool) config('profitability.official_settlements_enabled', false)) {
+            throw new ProfitabilityFeatureDisabledException(
+                'La autorización de reglas contractuales de comisión está deshabilitada (PROFITABILITY_OFFICIAL_SETTLEMENTS_ENABLED=false).',
+                'official_settlements_enabled',
+            );
+        }
+
         return DB::transaction(function () use ($rule, $actor): CommissionRule {
             /** @var CommissionRule $locked */
             $locked = CommissionRule::query()->whereKey($rule->id)->lockForUpdate()->firstOrFail();

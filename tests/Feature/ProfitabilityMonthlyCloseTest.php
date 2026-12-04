@@ -36,6 +36,15 @@ class ProfitabilityMonthlyCloseTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // Esta suite valida el flujo completo cuando las banderas administrativas están habilitadas explícitamente.
+        config()->set('profitability.official_settlements_enabled', true);
+        config()->set('profitability.mp_import_enabled', true);
+    }
+
     private function createUser(string $role = User::ROLE_ADMIN, string $name = 'Admin'): User
     {
         $user = User::factory()->create(['name' => $name]);

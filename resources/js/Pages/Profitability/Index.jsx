@@ -56,7 +56,7 @@ function StatCard({ title, value, subtitle, badge, badgeColor = 'bg-slate-100 te
     )
 }
 
-export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders = { data: [] }, accounts = [], filters = {}, returnsSection = { cases: [], kpis: {}, status_labels: {} }, mercadoPagoSection = { history: [], activeImport: null }, monthlyClosesSection = { rules: [], closes: [], adjustments: [] }, error = null }) {
+export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders = { data: [] }, accounts = [], filters = {}, returnsSection = { cases: [], kpis: {}, status_labels: {} }, mercadoPagoSection = { history: [], activeImport: null }, monthlyClosesSection = { rules: [], closes: [], adjustments: [] }, deploymentMode = { official_settlements_enabled: false, mp_import_enabled: false, return_restock_enabled: false, limited_audit_mode: true }, error = null }) {
     const [period, setPeriod] = useState(filters.period || 'este_mes')
     const [from, setFrom] = useState(filters.from || '')
     const [to, setTo] = useState(filters.to || '')
@@ -217,6 +217,9 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
     }
 
     const renderCostBadge = (order) => {
+        if (order.cost_status === 'cancelled_with_original_cost') {
+            return <StatusPill label="Costo orig. (canc. prov.)" tone="amber" />
+        }
         if (order.cost_status === 'confirmed') {
             return order.cost_has_historical_evidence
                 ? <StatusPill label="Costo real" tone="emerald" />
@@ -226,6 +229,22 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
             return <StatusPill label="Costo estimado" tone="amber" />
         }
         return <StatusPill label="Sin costo" tone="rose" />
+    }
+
+    const renderFeeSourceBadge = (order) => {
+        if (order.meli_fee_source === 'ml_billing') {
+            return <StatusPill label="Com. Billing ML" tone="emerald" />
+        }
+        if (order.meli_fee_source === 'order_sale_fee') {
+            return <StatusPill label="Com. sale_fee" tone="sky" />
+        }
+        if (order.meli_fee_source === 'documented_rule') {
+            return <StatusPill label="Com. regla doc." tone="sky" />
+        }
+        if (order.meli_fee_is_hypothesis || order.meli_fee_source === 'hypothesis_15pct') {
+            return <StatusPill label="Hipótesis 15% (simulación)" tone="amber" />
+        }
+        return <StatusPill label="Comisión desc." tone="rose" />
     }
 
     const renderTaxBadge = (order) => {
@@ -249,6 +268,22 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                             <span className="font-bold text-sm">Aviso de diagnóstico del servidor:</span>
                         </div>
                         <p className="mt-1 text-xs text-amber-700 dark:text-amber-300 font-mono">{error}</p>
+                    </div>
+                )}
+
+                {deploymentMode?.limited_audit_mode && (
+                    <div className="rounded-2xl border border-sky-300/90 bg-sky-50/90 p-4 shadow-2xs dark:border-sky-800/80 dark:bg-sky-950/30">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-md bg-sky-700 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-white">
+                                Despliegue Inicial Limitado · Modo Consulta y Auditoría
+                            </span>
+                            <span className="text-xs font-semibold text-sky-900 dark:text-sky-200">
+                                Protección activa en backend: las operaciones de cierre oficial, importación de reportes MP y reingreso automático a inventario están bloqueadas por defecto.
+                            </span>
+                        </div>
+                        <p className="mt-1.5 text-xs text-sky-800/90 dark:text-sky-300/90">
+                            Disponibles: consulta de rentabilidad, auditoría de calidad de datos, simulador referencial de comisiones, exportación CSV y gestión controlada de expedientes de devolución (sin afectar inventario ni pagos oficiales).
+                        </p>
                     </div>
                 )}
 
@@ -836,6 +871,9 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                                             {' · '}Conc: {order.shipping_return_reconciled !== null ? formatMoney(order.shipping_return_reconciled) : 'No conc.'}
                                                         </p>
                                                     )}
+                                                    <div>
+                                                        {renderFeeSourceBadge(order)}
+                                                    </div>
                                                     <div>{renderShippingBadge(order)}</div>
                                                 </div>
                                             </td>
@@ -860,7 +898,7 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                             </td>
 
                                             <td className="py-3 px-3 text-right font-medium text-slate-700 dark:text-neutral-300">
-                                                {isCancelled ? 'Pendiente' : (
+                                                {isCancelled && order.cost_status !== 'cancelled_with_original_cost' ? 'Pendiente' : (
                                                     <div className="space-y-0.5">
                                                         <p>{order.product_cost !== null ? `-${formatMoney(order.product_cost)}` : 'No identificado'}</p>
                                                         <div>{renderCostBadge(order)}</div>
