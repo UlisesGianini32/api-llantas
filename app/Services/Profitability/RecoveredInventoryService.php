@@ -2,6 +2,7 @@
 
 namespace App\Services\Profitability;
 
+use App\Exceptions\ProfitabilityFeatureDisabledException;
 use App\Models\InventoryLocation;
 use App\Models\InventoryMovement;
 use App\Models\InventoryProduct;
@@ -173,9 +174,7 @@ class RecoveredInventoryService
      */
     public function confirmRestock(ReturnCase $case, ReturnCaseItem $item, array $data, User $actor): RecoveredMerchandiseLot
     {
-        if (! (bool) config('profitability.return_restock_enabled', false)) {
-            throw new RuntimeException('El reingreso físico a inventario está deshabilitado por configuración (PROFITABILITY_RETURN_RESTOCK_ENABLED=false).');
-        }
+        $this->assertReturnRestockEnabled('El reingreso físico a inventario');
 
         $reason = trim((string) ($data['reason'] ?? ''));
         if ($reason === '') {
@@ -330,6 +329,8 @@ class RecoveredInventoryService
      */
     public function reverseRestock(RecoveredMerchandiseLot $lot, User $actor, string $reason): RecoveredMerchandiseLot
     {
+        $this->assertReturnRestockEnabled('La reversión de reingresos de mercancía recuperada');
+
         $cleanReason = trim($reason);
         if ($cleanReason === '') {
             throw new InvalidArgumentException('Debe indicar un motivo para revertir el reingreso.');
@@ -412,6 +413,8 @@ class RecoveredInventoryService
         ?string $idempotencyKey = null,
         ?string $reason = null,
     ): RecoveredLotConsumption {
+        $this->assertReturnRestockEnabled('El consumo de lotes recuperados para reventa');
+
         if ($quantity <= 0) {
             throw new InvalidArgumentException('La cantidad a consumir del lote recuperado debe ser mayor a cero.');
         }
@@ -471,6 +474,16 @@ class RecoveredInventoryService
 
             return $consumption;
         });
+    }
+
+    private function assertReturnRestockEnabled(string $operationLabel): void
+    {
+        if (! (bool) config('profitability.return_restock_enabled', false)) {
+            throw new ProfitabilityFeatureDisabledException(
+                "{$operationLabel} está deshabilitado por configuración (PROFITABILITY_RETURN_RESTOCK_ENABLED=false).",
+                423,
+            );
+        }
     }
 
     /**

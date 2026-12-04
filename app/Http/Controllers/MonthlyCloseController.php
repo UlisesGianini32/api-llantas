@@ -180,6 +180,7 @@ class MonthlyCloseController extends Controller
     {
         $user = $request->user();
         abort_unless($user && $user->isAdmin(), 403);
+        abort_unless((bool) config('profitability.official_settlements_enabled', false), 423, 'La anulación de cierres mensuales oficiales está deshabilitada en modo de consulta y auditoría (PROFITABILITY_OFFICIAL_SETTLEMENTS_ENABLED=false).');
         if ($monthlyClose->meli_account_id !== null) {
             abort_unless($this->policy->createForAccount($user, (int) $monthlyClose->meli_account_id), 403);
         }

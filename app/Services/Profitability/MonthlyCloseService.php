@@ -305,6 +305,8 @@ class MonthlyCloseService
      */
     public function createCrossPeriodAdjustment(array $data, User $actor): MonthlyCloseAdjustment
     {
+        $this->assertOfficialSettlementsEnabled('La creación de ajustes oficiales entre periodos');
+
         $reason = trim((string) ($data['reason'] ?? ''));
         if ($reason === '') {
             throw new InvalidArgumentException('Debe indicar el motivo del ajuste entre periodos.');
@@ -496,6 +498,8 @@ class MonthlyCloseService
      */
     public function voidClose(MonthlyClose $close, User $actor, string $reason): MonthlyClose
     {
+        $this->assertOfficialSettlementsEnabled('La anulación de cierres mensuales oficiales');
+
         $cleanReason = trim($reason);
         if ($cleanReason === '') {
             throw new InvalidArgumentException('Debe especificar el motivo de anulación del cierre.');

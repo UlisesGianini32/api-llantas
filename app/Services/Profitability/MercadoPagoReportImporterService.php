@@ -1114,14 +1114,16 @@ class MercadoPagoReportImporterService implements MercadoPagoReportImporterContr
                 }
             }
 
-            // 2. Actualizar proyección de conciliación con evidencia de efectivo liberado
-            if (in_array($category, ['cash_release', 'buyer_refund', 'chargeback'], true)) {
+            // 2. Registrar trazabilidad de importación MP sin afirmar liquidación completa de efectivo
+            // (Hallazgo H3: la cobertura monetaria completa se evalúa en OrderConsolidatedEconomicsService).
+            if (in_array($category, ['cash_release', 'buyer_refund', 'chargeback', 'funds_retained', 'funds_unblocked'], true)) {
                 $rec = MeliOrderFinancialReconciliation::query()->where('meli_order_id', $meliOrderId)->first();
                 if ($rec !== null) {
                     $meta = is_array($rec->summary_meta) ? $rec->summary_meta : [];
-                    if ($category === 'cash_release') {
-                        $meta['cash_settlement_confirmed'] = true;
-                        $meta['cash_settlement_source'] = $source;
+                    $meta['mp_cash_events_imported'] = true;
+                    $meta['cash_settlement_source'] = $source;
+                    if (in_array($category, ['funds_retained', 'chargeback'], true)) {
+                        $meta['cash_settlement_confirmed'] = false;
                     }
                     $rec->forceFill(['summary_meta' => $meta])->save();
                 }

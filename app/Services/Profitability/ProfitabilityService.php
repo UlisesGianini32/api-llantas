@@ -60,44 +60,124 @@ class ProfitabilityService
      */
     public function getSummary(array $filters = []): array
     {
-        $data = $this->getProcessedOrders($filters);
-        $processedOrders = $data['orders'];
-        $startDate = $data['startDate'];
-        $endDate = $data['endDate'];
-        $periodLabel = $data['periodLabel'];
-        $commissionPct = $data['commissionPct'];
-        $commissionBase = $data['commissionBase'];
-        $channelFilter = $data['channelFilter'];
-        $statusFilter = $data['statusFilter'];
-        $accountFilter = $data['accountFilter'];
-        $search = $data['search'];
-        $fallbackFeePct = $data['fallbackFeePct'];
+        $page = max(1, (int) ($filters['page'] ?? 1));
+        $perPage = max(10, min(100, (int) ($filters['per_page'] ?? 30)));
+        $offset = ($page - 1) * $perPage;
+
+        $pageRows = [];
+        $filteredCount = 0;
+        $compactFiltered = [];
+        $compactSyscom = [];
+        $compactLlantas = [];
+
+        $compactRow = static function (array $row): array {
+            $cons = is_array($row['consolidated'] ?? null) ? $row['consolidated'] : null;
+
+            return [
+                'order_id' => $row['order_id'],
+                'date_raw' => $row['date_raw'],
+                'channel' => $row['channel'],
+                'is_cancelled_or_returned' => $row['is_cancelled_or_returned'],
+                'gross_sale' => $row['gross_sale'],
+                'product_cost' => $row['product_cost'],
+                'cost_status' => $row['cost_status'],
+                'cost_has_historical_evidence' => $row['cost_has_historical_evidence'],
+                'meli_fee' => $row['meli_fee'],
+                'meli_fee_is_hypothesis' => $row['meli_fee_is_hypothesis'] ?? false,
+                'shipping_fee' => $row['shipping_fee'],
+                'shipping_cost_status' => $row['shipping_cost_status'],
+                'isr_fee' => $row['isr_fee'],
+                'iva_fee' => $row['iva_fee'],
+                'taxes_fee' => $row['taxes_fee'],
+                'tax_status' => $row['tax_status'],
+                'meli_net_received' => $row['meli_net_received'],
+                'operating_profit_estimated' => $row['operating_profit_estimated'],
+                'net_profit' => $row['net_profit'],
+                'is_pending_reconciliation' => $row['is_pending_reconciliation'],
+                'commission_original' => $row['commission_original'],
+                'commission_bonus' => $row['commission_bonus'],
+                'commission_net' => $row['commission_net'],
+                'shipping_outbound' => $row['shipping_outbound'],
+                'shipping_bonus' => $row['shipping_bonus'],
+                'shipping_return_informed' => $row['shipping_return_informed'],
+                'shipping_return_reconciled' => $row['shipping_return_reconciled'],
+                'tax_iva_original' => $row['tax_iva_original'],
+                'tax_iva_refunded' => $row['tax_iva_refunded'],
+                'tax_isr_original' => $row['tax_isr_original'],
+                'tax_isr_refunded' => $row['tax_isr_refunded'],
+                'reconciliation_status' => $row['reconciliation_status'],
+                'has_cross_month_adjustments' => $row['has_cross_month_adjustments'],
+                'unclassified_events_count' => $row['unclassified_events_count'],
+                'consolidated' => $cons ? [
+                    'order_id' => $cons['order_id'],
+                    'quality_state' => $cons['quality_state'],
+                    'original_sale_cents' => $cons['original_sale_cents'],
+                    'buyer_refund_confirmed_cents' => $cons['buyer_refund_confirmed_cents'],
+                    'operating_profit_reconciled_cents' => $cons['operating_profit_reconciled_cents'],
+                    'definitive_loss_cents' => $cons['definitive_loss_cents'],
+                    'committed_capital_cents' => $cons['committed_capital_cents'],
+                    'recoverable_merchandise_asset_cents' => $cons['recoverable_merchandise_asset_cents'],
+                    'provider_pending_recoveries_cents' => $cons['provider_pending_recoveries_cents'],
+                    'provider_monetary_recoveries_cents' => $cons['provider_monetary_recoveries_cents'],
+                    'reconciled_cashflow_cents' => $cons['reconciled_cashflow_cents'],
+                ] : null,
+            ];
+        };
+
+        $meta = $this->forEachProcessedOrderChunk($filters, function (
+            Collection $chunkAll,
+            Collection $chunkFiltered,
+        ) use (&$pageRows, &$filteredCount, &$compactFiltered, &$compactSyscom, &$compactLlantas, $offset, $perPage, $compactRow): void {
+            foreach ($chunkAll as $row) {
+                if ($row['channel'] === 'syscom') {
+                    $compactSyscom[] = $compactRow($row);
+                } elseif ($row['channel'] === 'llantas') {
+                    $compactLlantas[] = $compactRow($row);
+                }
+            }
+
+            foreach ($chunkFiltered as $row) {
+                if ($filteredCount >= $offset && count($pageRows) < $perPage) {
+                    $pageRows[] = $row;
+                }
+                $filteredCount++;
+                $compactFiltered[] = $compactRow($row);
+            }
+        });
+
+        $processedOrders = collect($compactFiltered);
+        $periodSyscomOrders = collect($compactSyscom);
+        $periodLlantasOrders = collect($compactLlantas);
+        $startDate = $meta['startDate'];
+        $endDate = $meta['endDate'];
+        $periodLabel = $meta['periodLabel'];
+        $commissionPct = $meta['commissionPct'];
+        $commissionBase = $meta['commissionBase'];
+        $channelFilter = $meta['channelFilter'];
+        $statusFilter = $meta['statusFilter'];
+        $accountFilter = $meta['accountFilter'];
+        $search = $meta['search'];
+        $fallbackFeePct = $meta['fallbackFeePct'];
 
         // Calcular KPIs agregados para las órdenes visibles
         $metrics = $this->aggregateMetrics($processedOrders, $commissionPct, $commissionBase);
 
         // Sub-métricas por canal (SYSCOM vs Llantas) en el periodo
-        $metrics['syscom'] = $this->aggregateChannelMetrics($data['periodSyscomOrders'] ?? collect());
-        $metrics['llantas'] = $this->aggregateChannelMetrics($data['periodLlantasOrders'] ?? collect());
+        $metrics['syscom'] = $this->aggregateChannelMetrics($periodSyscomOrders);
+        $metrics['llantas'] = $this->aggregateChannelMetrics($periodLlantasOrders);
 
         // Proyección económica consolidada (única fuente de cálculo PASO 3.3, sin duplicar fórmulas)
         $econService = $this->consolidatedEconomics ?? app(OrderConsolidatedEconomicsService::class);
         $metrics['consolidated'] = [
             'all' => $econService->aggregateConsolidated($processedOrders->pluck('consolidated')->filter()->values()),
-            'syscom' => $econService->aggregateConsolidated(($data['periodSyscomOrders'] ?? collect())->pluck('consolidated')->filter()->values()),
-            'llantas' => $econService->aggregateConsolidated(($data['periodLlantasOrders'] ?? collect())->pluck('consolidated')->filter()->values()),
+            'syscom' => $econService->aggregateConsolidated($periodSyscomOrders->pluck('consolidated')->filter()->values()),
+            'llantas' => $econService->aggregateConsolidated($periodLlantasOrders->pluck('consolidated')->filter()->values()),
         ];
 
         $periodService = $this->accountingPeriodSummary ?? app(AccountingPeriodSummaryService::class);
         $accountIdForPeriod = ($accountFilter !== 'all' && ctype_digit($accountFilter)) ? (int) $accountFilter : null;
         $metrics['period_accounting'] = $periodService->summarizePeriod($startDate->format('Y-m'), $accountIdForPeriod);
-        $metrics['channel_counts'] = $data['channelCounts'] ?? [
-            'all' => $processedOrders->count(),
-            'syscom' => 0,
-            'llantas' => 0,
-            'otro' => 0,
-            'todo' => $processedOrders->count(),
-        ];
+        $metrics['channel_counts'] = $meta['channelCounts'];
 
         // Escenarios referenciales de propuesta de comisión (solo estimación)
         $metrics['scenarios'] = $this->calculateCommissionScenarios(
@@ -108,12 +188,10 @@ class ProfitabilityService
         // Línea temporal (Timeline para gráficas diarias)
         $timeline = $this->buildTimeline($processedOrders, $startDate, $endDate);
 
-        // Paginación manual de la colección filtrada
-        $page = max(1, (int) ($filters['page'] ?? 1));
-        $perPage = max(10, min(100, (int) ($filters['per_page'] ?? 30)));
+        // Paginación acotada: únicamente se conservaron en memoria las filas completas de la página solicitada
         $paginatedOrders = new LengthAwarePaginator(
-            $processedOrders->forPage($page, $perPage)->values(),
-            $processedOrders->count(),
+            collect($pageRows),
+            $filteredCount,
             $perPage,
             $page,
             ['path' => request()->url(), 'query' => request()->query()]
@@ -141,13 +219,14 @@ class ProfitabilityService
     }
 
     /**
-     * Consulta y procesa todas las órdenes que coinciden con los filtros (sin paginar).
-     * Estrictamente de solo lectura: NO ejecuta HTTP externo ni escrituras en BD.
+     * Consulta y procesa órdenes en lotes acotados (Hallazgo H5) para evitar cargar miles de modelos
+     * Eloquent con payloads JSON simultáneamente en memoria. Estrictamente READ-ONLY.
      *
      * @param  array<string, mixed>  $filters
+     * @param  callable(Collection<int, array<string, mixed>>, Collection<int, array<string, mixed>>): void  $callback
      * @return array<string, mixed>
      */
-    public function getProcessedOrders(array $filters = []): array
+    public function forEachProcessedOrderChunk(array $filters, callable $callback, int $chunkSize = 250): array
     {
         $this->resetRuntimeCaches();
 
@@ -230,52 +309,73 @@ class ProfitabilityService
             });
         }
 
-        $allOrders = $query->orderByDesc('created_at')->get();
-
-        // Precarga en bloque (catálogos, cuentas, perfiles fiscales, envíos compartidos y evidencia financiera consolidada)
-        $this->preloadRelationsForOrders($allOrders);
         if ($this->consolidatedEconomics === null) {
             $this->consolidatedEconomics = app(OrderConsolidatedEconomicsService::class);
         }
-        $this->consolidatedEconomics->preloadForOrders($allOrders->pluck('id')->map(fn ($id) => (int) $id)->values()->all());
 
-        $allProcessed = $allOrders->map(function (MeliOrder $order) use ($fallbackFeePct) {
-            try {
-                return $this->calculateOrderProfitability($order, $fallbackFeePct);
-            } catch (\Throwable $e) {
-                Log::warning("Error calculando rentabilidad para orden #{$order->order_id}: ".$e->getMessage());
+        $channelCounts = [
+            'all' => 0,
+            'syscom' => 0,
+            'llantas' => 0,
+            'otro' => 0,
+            'todo' => 0,
+        ];
 
-                return $this->fallbackOrderProfitability($order, $fallbackFeePct);
+        $query->orderByDesc('created_at')->orderByDesc('id')->chunk(max(50, $chunkSize), function (Collection $chunk) use (
+            $fallbackFeePct,
+            $channelFilter,
+            $statusFilter,
+            &$channelCounts,
+            $callback,
+        ): void {
+            $this->preloadRelationsForOrders($chunk);
+            $this->consolidatedEconomics->preloadForOrders(
+                $chunk->pluck('id')->map(fn ($id) => (int) $id)->values()->all()
+            );
+
+            $chunkProcessed = $chunk->map(function (MeliOrder $order) use ($fallbackFeePct): array {
+                try {
+                    return $this->calculateOrderProfitability($order, $fallbackFeePct);
+                } catch (\Throwable $e) {
+                    Log::warning("Error calculando rentabilidad para orden #{$order->order_id}: ".$e->getMessage());
+
+                    return $this->fallbackOrderProfitability($order, $fallbackFeePct);
+                }
+            });
+
+            $syscomChunk = $chunkProcessed->filter(fn (array $o) => $o['channel'] === 'syscom');
+            $llantasChunk = $chunkProcessed->filter(fn (array $o) => $o['channel'] === 'llantas');
+            $bothChunk = $chunkProcessed->filter(fn (array $o) => in_array($o['channel'], ['syscom', 'llantas'], true));
+            $otrosChunk = $chunkProcessed->filter(fn (array $o) => $o['channel'] === 'otro');
+
+            $channelCounts['syscom'] += $syscomChunk->count();
+            $channelCounts['llantas'] += $llantasChunk->count();
+            $channelCounts['all'] += $bothChunk->count();
+            $channelCounts['otro'] += $otrosChunk->count();
+            $channelCounts['todo'] += $chunkProcessed->count();
+
+            $filtered = match ($channelFilter) {
+                'syscom' => $syscomChunk,
+                'llantas' => $llantasChunk,
+                'otro' => $otrosChunk,
+                'todo' => $chunkProcessed,
+                default => $bothChunk,
+            };
+
+            if ($statusFilter === 'ok') {
+                $filtered = $filtered->filter(fn (array $o) => ! $o['is_cancelled_or_returned']);
+            } elseif ($statusFilter === 'cancelled_returned') {
+                $filtered = $filtered->filter(fn (array $o) => $o['is_cancelled_or_returned']);
             }
+
+            $callback($chunkProcessed->values(), $filtered->values());
+
+            // Liberar cachés del lote actual antes del siguiente chunk para acotar memoria pico
+            $this->preloadedData = [];
+            $this->orderChannelCache = [];
         });
 
-        $syscomOrdersAll = $allProcessed->filter(fn (array $o) => $o['channel'] === 'syscom');
-        $llantasOrdersAll = $allProcessed->filter(fn (array $o) => $o['channel'] === 'llantas');
-        $bothOrdersAll = $allProcessed->filter(fn (array $o) => in_array($o['channel'], ['syscom', 'llantas'], true));
-        $otrosOrdersAll = $allProcessed->filter(fn (array $o) => $o['channel'] === 'otro');
-
-        if ($channelFilter === 'all') {
-            $processedOrders = $bothOrdersAll;
-        } elseif ($channelFilter === 'syscom') {
-            $processedOrders = $syscomOrdersAll;
-        } elseif ($channelFilter === 'llantas') {
-            $processedOrders = $llantasOrdersAll;
-        } elseif ($channelFilter === 'otro') {
-            $processedOrders = $otrosOrdersAll;
-        } elseif ($channelFilter === 'todo') {
-            $processedOrders = $allProcessed;
-        } else {
-            $processedOrders = $bothOrdersAll;
-        }
-
-        if ($statusFilter === 'ok') {
-            $processedOrders = $processedOrders->filter(fn (array $o) => ! $o['is_cancelled_or_returned']);
-        } elseif ($statusFilter === 'cancelled_returned') {
-            $processedOrders = $processedOrders->filter(fn (array $o) => $o['is_cancelled_or_returned']);
-        }
-
         return [
-            'orders' => $processedOrders->values(),
             'startDate' => $startDate,
             'endDate' => $endDate,
             'periodLabel' => $periodLabel,
@@ -286,16 +386,45 @@ class ProfitabilityService
             'commissionPct' => $commissionPct,
             'commissionBase' => $commissionBase,
             'fallbackFeePct' => $fallbackFeePct,
-            'channelCounts' => [
-                'all' => $bothOrdersAll->count(),
-                'syscom' => $syscomOrdersAll->count(),
-                'llantas' => $llantasOrdersAll->count(),
-                'otro' => $otrosOrdersAll->count(),
-                'todo' => $allProcessed->count(),
-            ],
-            'periodSyscomOrders' => $syscomOrdersAll,
-            'periodLlantasOrders' => $llantasOrdersAll,
+            'channelCounts' => $channelCounts,
         ];
+    }
+
+    /**
+     * Consulta y procesa todas las órdenes que coinciden con los filtros (sin paginar),
+     * ejecutando la lectura por lotes para mantener memoria acotada.
+     * Estrictamente de solo lectura: NO ejecuta HTTP externo ni escrituras en BD.
+     *
+     * @param  array<string, mixed>  $filters
+     * @return array<string, mixed>
+     */
+    public function getProcessedOrders(array $filters = []): array
+    {
+        $filteredAll = [];
+        $syscomAll = [];
+        $llantasAll = [];
+
+        $meta = $this->forEachProcessedOrderChunk($filters, function (
+            Collection $chunkAll,
+            Collection $chunkFiltered,
+        ) use (&$filteredAll, &$syscomAll, &$llantasAll): void {
+            foreach ($chunkAll as $row) {
+                if ($row['channel'] === 'syscom') {
+                    $syscomAll[] = $row;
+                } elseif ($row['channel'] === 'llantas') {
+                    $llantasAll[] = $row;
+                }
+            }
+            foreach ($chunkFiltered as $row) {
+                $filteredAll[] = $row;
+            }
+        });
+
+        return array_merge($meta, [
+            'orders' => collect($filteredAll),
+            'periodSyscomOrders' => collect($syscomAll),
+            'periodLlantasOrders' => collect($llantasAll),
+        ]);
     }
 
     /**
