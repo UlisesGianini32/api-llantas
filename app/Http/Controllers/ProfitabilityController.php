@@ -173,11 +173,10 @@ class ProfitabilityController extends Controller
             'fallback_fee_pct',
         ]);
 
-        $data = $this->profitabilityService->getProcessedOrders($filters);
         $summary = $this->profitabilityService->getSummary($filters);
         $metrics = $summary['metrics'];
         $dq = $metrics['data_quality'] ?? [];
-        $orders = $data['orders'];
+        $summaryFilters = $summary['filters'] ?? [];
 
         $filename = 'rentabilidad_estimada_comisiones_'.now()->format('Ymd_His').'.csv';
 
@@ -189,7 +188,7 @@ class ProfitabilityController extends Controller
             'Expires' => '0',
         ];
 
-        return response()->stream(function () use ($orders, $metrics, $dq, $data) {
+        return response()->stream(function () use ($filters, $metrics, $dq, $summaryFilters) {
             $handle = fopen('php://output', 'w');
 
             // UTF-8 BOM para apertura correcta con acentos en Excel
@@ -211,10 +210,10 @@ class ProfitabilityController extends Controller
 
             fputcsv($handle, ['REPORTE DE RENTABILIDAD ESTIMADA (SIN CONCILIACION FINANCIERA COMPLETA)']);
             fputcsv($handle, ['Aviso:', 'Cifras estimadas de referencia. Las devoluciones/cancelaciones estan pendientes de calculo definitivo y NO equivalen a perdida $0.']);
-            fputcsv($handle, ['Periodo:', $data['periodLabel']]);
+            fputcsv($handle, ['Periodo:', $summaryFilters['period_label'] ?? '']);
             fputcsv($handle, ['Fecha de emision:', now()->format('d/m/Y H:i:s')]);
-            fputcsv($handle, ['Canal seleccionado:', strtoupper($data['channelFilter'])]);
-            fputcsv($handle, ['Cuenta ML seleccionada:', $data['accountFilter'] === 'all' ? 'TODAS' : ('ID '.$data['accountFilter'])]);
+            fputcsv($handle, ['Canal seleccionado:', strtoupper((string) ($summaryFilters['channel'] ?? 'all'))]);
+            fputcsv($handle, ['Cuenta ML seleccionada:', ($summaryFilters['account_id'] ?? 'all') === 'all' ? 'TODAS' : ('ID '.$summaryFilters['account_id'])]);
             fputcsv($handle, ['Total Ordenes:', $metrics['total_orders_count']]);
             fputcsv($handle, ['Ordenes Activas/Entregadas:', $metrics['delivered_orders_count']]);
             fputcsv($handle, ['Ordenes Canceladas/Devueltas (Pendientes calculo definitivo):', $metrics['cancelled_returned_count']]);
@@ -311,12 +310,13 @@ class ProfitabilityController extends Controller
                 'Flujo Efectivo Conciliado (MXN)',
             ]);
 
-            foreach ($orders as $order) {
-                $isReturned = (bool) $order['is_cancelled_or_returned'];
-                $pendingLabel = $isReturned ? 'PENDIENTE_CALCULO_DEVOLUCION' : 'DESCONOCIDO';
-                $cons = $order['consolidated'] ?? [];
+            $this->profitabilityService->forEachProcessedOrderChunk($filters, function ($chunkAll, $chunkFiltered) use ($handle, $fmtNullable, $safeText): void {
+                foreach ($chunkFiltered as $order) {
+                    $isReturned = (bool) $order['is_cancelled_or_returned'];
+                    $pendingLabel = $isReturned ? 'PENDIENTE_CALCULO_DEVOLUCION' : 'DESCONOCIDO';
+                    $cons = $order['consolidated'] ?? [];
 
-                fputcsv($handle, [
+                    fputcsv($handle, [
                     $order['order_id'],
                     $safeText($order['account_nickname'] ?? 'Sin cuenta'),
                     $safeText($order['pack_id'] ?? $order['display_id'] ?? $order['order_id']),
@@ -370,9 +370,10 @@ class ProfitabilityController extends Controller
                     $fmtNullable($cons['operating_profit_reconciled'] ?? null, 'PENDIENTE'),
                     $fmtNullable($cons['definitive_loss'] ?? null, 'PENDIENTE'),
                     $fmtNullable($cons['recoverable_merchandise_asset'] ?? null, 'PENDIENTE'),
-                    $fmtNullable($cons['reconciled_cashflow'] ?? null, 'PENDIENTE_EFECTIVO'),
-                ]);
-            }
+                        $fmtNullable($cons['reconciled_cashflow'] ?? null, 'PENDIENTE_EFECTIVO'),
+                    ]);
+                }
+            });
 
             fclose($handle);
         }, 200, $headers);

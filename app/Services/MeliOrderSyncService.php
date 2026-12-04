@@ -518,21 +518,6 @@ class MeliOrderSyncService
                     $shipping
                 );
 
-                $shippingRawToStore = $shipping['shipping_raw'] ?? null;
-                if (
-                    is_array($existingOrder?->shipping_raw)
-                    && array_key_exists('seller_shipping_cost', $existingOrder->shipping_raw)
-                    && is_numeric($existingOrder->shipping_raw['seller_shipping_cost'])
-                ) {
-                    if (is_array($shippingRawToStore)) {
-                        if (! array_key_exists('seller_shipping_cost', $shippingRawToStore)) {
-                            $shippingRawToStore['seller_shipping_cost'] = round((float) $existingOrder->shipping_raw['seller_shipping_cost'], 2);
-                        }
-                    } else {
-                        $shippingRawToStore = $existingOrder->shipping_raw;
-                    }
-                }
-
                 /*
                  * Serializa actualizaciones concurrentes del mismo pedido bajo bloqueo de fila
                  * (orden global: meli_orders -> inventory_meli_order_reconciliations -> jobs)
@@ -635,7 +620,10 @@ class MeliOrderSyncService
                         'shipping_substatus' => $shipping['shipping_substatus'],
                         'shipping_logistic_type' => $shipping['shipping_logistic_type'] ?? $lockedExistingOrder->shipping_logistic_type,
                         'shipping_process_date' => $shipping['shipping_process_date'] ?? $lockedExistingOrder->shipping_process_date,
-                        'shipping_raw' => $shipping['shipping_raw'] ?? $lockedExistingOrder->shipping_raw,
+                        'shipping_raw' => $this->preserveLegacySellerShippingCost(
+                            $shipping['shipping_raw'] ?? $lockedExistingOrder->shipping_raw,
+                            $lockedExistingOrder->shipping_raw,
+                        ),
                     ])->save();
                     $lockedExistingOrder->load('items');
 
@@ -662,6 +650,11 @@ class MeliOrderSyncService
                         $orderData,
                     )
                     : $orderData;
+
+                $shippingRawToStore = $this->preserveLegacySellerShippingCost(
+                    $shipping['shipping_raw'] ?? null,
+                    $lockedExistingOrder?->shipping_raw,
+                );
 
                 /*
                  * order_id es único en Mercado Libre.
@@ -2105,5 +2098,30 @@ class MeliOrderSyncService
         return $value !== ''
             ? $value
             : null;
+    }
+
+    /**
+     * Preserva el costo legado `shipping_raw.seller_shipping_cost` bajo el estado bloqueado
+     * cuando una actualización entrante no aporta un costo nuevo.
+     */
+    protected function preserveLegacySellerShippingCost(mixed $incomingRaw, mixed $lockedExistingRaw): mixed
+    {
+        if (
+            is_array($lockedExistingRaw)
+            && array_key_exists('seller_shipping_cost', $lockedExistingRaw)
+            && is_numeric($lockedExistingRaw['seller_shipping_cost'])
+        ) {
+            if (is_array($incomingRaw)) {
+                if (! array_key_exists('seller_shipping_cost', $incomingRaw)) {
+                    $incomingRaw['seller_shipping_cost'] = round((float) $lockedExistingRaw['seller_shipping_cost'], 2);
+                }
+
+                return $incomingRaw;
+            }
+
+            return $lockedExistingRaw;
+        }
+
+        return $incomingRaw;
     }
 }

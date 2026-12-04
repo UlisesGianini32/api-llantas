@@ -392,6 +392,7 @@ class ReturnCaseController extends Controller
     {
         $user = $request->user();
         abort_unless($user && $this->policy->update($user, $returnCase), 403);
+        abort_unless((bool) config('profitability.return_restock_enabled', false), 423, 'La reversión de reingresos de mercancía recuperada está deshabilitada en modo de consulta y auditoría (PROFITABILITY_RETURN_RESTOCK_ENABLED=false).');
         abort_unless((int) $lot->return_case_id === (int) $returnCase->id, 404);
 
         $validated = $request->validate([

@@ -42,8 +42,8 @@ class OrderConsolidatedEconomicsService
         self::QUALITY_REABIERTA_AJUSTES => 'Reabierta por ajustes posteriores',
     ];
 
-    /** @var ?array<int, bool> */
-    private ?array $preloadedCashSettlementOrders = null;
+    /** @var ?array<int, Collection<int, FinancialSourceEvent>> */
+    private ?array $preloadedMpCashEventsByOrder = null;
 
     public function __construct(
         private readonly ReturnCaseEconomicsService $returnCaseEconomics,
@@ -57,23 +57,22 @@ class OrderConsolidatedEconomicsService
     public function preloadForOrders(array $orderIds): void
     {
         $this->returnCaseEconomics->preloadBuyerRefundEvents($orderIds);
-        $this->preloadedCashSettlementOrders = [];
+        $this->preloadedMpCashEventsByOrder = [];
 
         if ($orderIds === [] || ! Schema::hasTable('financial_source_events')) {
             return;
         }
 
-        $matched = FinancialSourceEvent::query()
+        $grouped = FinancialSourceEvent::query()
             ->whereIn('meli_order_id', $orderIds)
             ->whereIn('source', ['mp_release_report', 'mp_settlement_report'])
-            ->whereIn('event_category', ['cash_release', 'buyer_refund', 'cash_settlement'])
-            ->distinct()
-            ->pluck('meli_order_id')
-            ->all();
+            ->whereIn('event_category', ['cash_release', 'cash_settlement', 'buyer_refund', 'funds_retained', 'funds_unblocked', 'chargeback'])
+            ->get(['id', 'meli_order_id', 'source', 'event_category', 'amount_cents'])
+            ->groupBy('meli_order_id');
 
-        $matchedMap = array_flip(array_map('intval', $matched));
         foreach ($orderIds as $oid) {
-            $this->preloadedCashSettlementOrders[(int) $oid] = isset($matchedMap[(int) $oid]);
+            $oidInt = (int) $oid;
+            $this->preloadedMpCashEventsByOrder[$oidInt] = $grouped->get($oidInt, collect());
         }
     }
 
@@ -97,10 +96,11 @@ class OrderConsolidatedEconomicsService
         $isCancelledOrReturned = (bool) ($baseOrderData['is_cancelled_or_returned'] ?? false);
         $hasReturnCases = $orderReturnCases->isNotEmpty();
 
-        // 1. Reembolso confirmado al comprador (NUNCA inferido desde gross_sale sin evidencia monetaria)
+        // 1. Reembolso confirmado al comprador (NUNCA inferido desde gross_sale sin evidencia monetaria;
+        // Hallazgo H3: jamás sobrescribir con 0 un reembolso parcial confirmado aunque la orden esté pagada sin expediente local).
         $refundInfo = $this->returnCaseEconomics->resolveConfirmedBuyerRefund($order, $reconciliation);
         $buyerRefundConfirmedCents = $refundInfo['amount_cents'];
-        if (! $isCancelledOrReturned && ! $hasReturnCases && ($reconciliation?->money_status !== 'refunded')) {
+        if ($buyerRefundConfirmedCents === null && ! $isCancelledOrReturned && ! $hasReturnCases && ($reconciliation?->money_status !== 'refunded')) {
             $buyerRefundConfirmedCents = 0;
         }
 
@@ -258,9 +258,24 @@ class OrderConsolidatedEconomicsService
             $pendingReasons[] = self::QUALITY_PENDIENTE_EVIDENCIA_COSTO;
         }
 
-        // Conciliación de efectivo: exigir evidencia explícita de liquidación (ej. reporte oficial MP)
-        // Nunca asumir flujo conciliado solo porque se conoce venta y costo de adquisición.
-        $hasCashSettlementEvidence = $this->hasCashSettlementEvidence($order, $reconciliation);
+        // Conciliación de efectivo (Hallazgo H3): exigir cobertura monetaria completa respaldada
+        // sin fondos retenidos ni contracargos abiertos. Un reembolso aislado o liberación parcial NO confirman conciliación.
+        $expectedMlNetCashCents = (
+            $netSaleRevenueCents !== null
+            && $mlCommissionNetCents !== null
+            && $mlLogisticNetCents !== null
+            && $taxWithholdingsNetCents !== null
+        )
+            ? ($netSaleRevenueCents - $mlCommissionNetCents - $mlLogisticNetCents - $taxWithholdingsNetCents)
+            : null;
+
+        $hasCashSettlementEvidence = $this->hasCashSettlementEvidence(
+            order: $order,
+            reconciliation: $reconciliation,
+            expectedMlNetCashCents: $expectedMlNetCashCents,
+            buyerRefundConfirmedCents: $buyerRefundConfirmedCents,
+            originalSaleCents: $originalSaleCents,
+        );
         $hasUnconfirmedBuyerRefund = ($isCancelledOrReturned || $hasReturnCases || $reconciliation?->money_status === 'refunded')
             && $buyerRefundConfirmedCents === null;
         $hasUnsettledProviderCredit = $providerAppliedCents > $providerCashReceivedCents;
@@ -418,26 +433,112 @@ class OrderConsolidatedEconomicsService
         ];
     }
 
-    private function hasCashSettlementEvidence(MeliOrder $order, ?MeliOrderFinancialReconciliation $reconciliation): bool
-    {
-        $meta = is_array($reconciliation?->summary_meta) ? $reconciliation->summary_meta : [];
-        if ((bool) ($meta['cash_settlement_confirmed'] ?? false)) {
-            return true;
-        }
+    private function hasCashSettlementEvidence(
+        MeliOrder $order,
+        ?MeliOrderFinancialReconciliation $reconciliation,
+        ?int $expectedMlNetCashCents,
+        ?int $buyerRefundConfirmedCents,
+        int $originalSaleCents,
+    ): bool {
+        $events = $this->resolveMpCashEventsForOrder($order);
 
-        if ($this->preloadedCashSettlementOrders !== null && array_key_exists((int) $order->id, $this->preloadedCashSettlementOrders)) {
-            return $this->preloadedCashSettlementOrders[(int) $order->id];
+        return $this->evaluateCashSettlementEvidence(
+            events: $events,
+            reconciliation: $reconciliation,
+            expectedMlNetCashCents: $expectedMlNetCashCents,
+            buyerRefundConfirmedCents: $buyerRefundConfirmedCents,
+            originalSaleCents: $originalSaleCents,
+        );
+    }
+
+    /**
+     * @return Collection<int, FinancialSourceEvent>
+     */
+    private function resolveMpCashEventsForOrder(MeliOrder $order): Collection
+    {
+        if ($this->preloadedMpCashEventsByOrder !== null && array_key_exists((int) $order->id, $this->preloadedMpCashEventsByOrder)) {
+            return $this->preloadedMpCashEventsByOrder[(int) $order->id];
         }
 
         if (! Schema::hasTable('financial_source_events')) {
-            return false;
+            return collect();
         }
 
         return FinancialSourceEvent::query()
             ->where('meli_order_id', $order->id)
             ->whereIn('source', ['mp_release_report', 'mp_settlement_report'])
-            ->whereIn('event_category', ['cash_release', 'buyer_refund', 'cash_settlement'])
-            ->exists();
+            ->whereIn('event_category', ['cash_release', 'cash_settlement', 'buyer_refund', 'funds_retained', 'funds_unblocked', 'chargeback'])
+            ->get(['id', 'meli_order_id', 'source', 'event_category', 'amount_cents']);
+    }
+
+    /**
+     * Criterio conservador de cobertura monetaria (Hallazgo H3 — idéntico en precarga y consulta individual):
+     * - Fondos retenidos sin desbloquear o contracargos -> false.
+     * - Reembolso aislado sin liquidación de la venta -> false.
+     * - Liberación parcial inferior al neto esperado de ML -> false.
+     * - Cobertura completa respaldada por eventos MP (o confirmación explícita sin conflictos) -> true.
+     *
+     * @param  Collection<int, FinancialSourceEvent>  $events
+     */
+    private function evaluateCashSettlementEvidence(
+        Collection $events,
+        ?MeliOrderFinancialReconciliation $reconciliation,
+        ?int $expectedMlNetCashCents,
+        ?int $buyerRefundConfirmedCents,
+        int $originalSaleCents,
+    ): bool {
+        // 1. Fondos retenidos o contracargo bloquean siempre la conciliación de efectivo
+        $retainedCents = 0;
+        $unblockedCents = 0;
+        $releasedCents = 0;
+        $refundCashCents = 0;
+
+        foreach ($events as $ev) {
+            $cat = (string) $ev->event_category;
+            $amt = (int) $ev->amount_cents;
+
+            if ($cat === 'chargeback') {
+                return false;
+            }
+            if ($cat === 'funds_retained') {
+                $retainedCents += abs($amt);
+            } elseif ($cat === 'funds_unblocked') {
+                $unblockedCents += abs($amt);
+            } elseif (in_array($cat, ['cash_release', 'cash_settlement'], true)) {
+                $releasedCents += $amt;
+            } elseif ($cat === 'buyer_refund') {
+                $refundCashCents += abs($amt);
+            }
+        }
+
+        if ($retainedCents > $unblockedCents) {
+            return false;
+        }
+
+        // 2. Si existen eventos de MP, verificar cobertura monetaria completa (no basta la mera existencia de 1 evento)
+        if ($events->isNotEmpty()) {
+            if ($expectedMlNetCashCents === null) {
+                return false;
+            }
+
+            if ($expectedMlNetCashCents > 0) {
+                // Venta con entrada neta esperada en ML: exige liberación total (>= neto esperado).
+                // Un reembolso aislado (releasedCents <= 0) o liberación parcial (< expectedMlNetCashCents) NO concilia.
+                return $releasedCents >= $expectedMlNetCashCents;
+            }
+
+            // Orden con reembolso total / neto esperado <= 0: exige evidencia explícita de reembolso o liquidación completa
+            if ($buyerRefundConfirmedCents !== null && $buyerRefundConfirmedCents >= $originalSaleCents && $originalSaleCents > 0) {
+                return $refundCashCents >= $buyerRefundConfirmedCents;
+            }
+
+            return false;
+        }
+
+        // 3. Sin eventos MP: solo aceptar si existe confirmación explícita verificada en summary_meta
+        $meta = is_array($reconciliation?->summary_meta) ? $reconciliation->summary_meta : [];
+
+        return (bool) ($meta['cash_settlement_confirmed'] ?? false);
     }
 
     /**

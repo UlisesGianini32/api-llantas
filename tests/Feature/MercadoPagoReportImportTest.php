@@ -159,7 +159,7 @@ class MercadoPagoReportImportTest extends TestCase
         $csv = "\xEF\xBB\xBFDATE;SOURCE_ID;EXTERNAL_REFERENCE;RECORD_TYPE;DESCRIPTION;NET_CREDIT_AMOUNT;NET_DEBIT_AMOUNT;GROSS_AMOUNT;MP_FEE_AMOUNT;SHIPPING_FEE_AMOUNT;TAXES_AMOUNT;CURRENCY_ID;USER_ID\n"
             ."2026-11-01T00:00:00Z;; ;initial_available_balance;initial_available_balance;5000.00;0.00;0.00;0;0;0;MXN;777000111\n"
             ."2026-11-05T10:00:00Z;PAY-9401;;release;payment;1390.00;0.00;2000.00;-300.00;-150.00;-160.00;MXN;777000111\n"
-            ."2026-11-06T12:00:00Z;BLK-9401;9400000001;block;reserve_for_dispute;0.00;500.00;500.00;0;0;0;MXN;777000111\n"
+            ."2026-11-06T12:00:00Z;BLK-9401;;block;reserve_for_dispute;0.00;500.00;500.00;0;0;0;MXN;777000111\n"
             ."2026-11-07T14:00:00Z;WDR-9401;;available_balance;withdrawal;0.00;1000.00;1000.00;0;0;0;MXN;777000111\n"
             ."2026-11-08T15:00:00Z;TRF-9401;;release;transfer;200.00;0.00;200.00;0;0;0;MXN;777000111\n";
 
