@@ -2,6 +2,8 @@
 
 namespace Tests\Feature;
 
+use App\Models\MeliAccount;
+use App\Models\MeliAccountTaxProfile;
 use App\Models\MeliOrder;
 use App\Models\MeliOrderItem;
 use App\Models\User;
@@ -12,6 +14,27 @@ use Tests\TestCase;
 class ProfitabilityTest extends TestCase
 {
     use RefreshDatabase;
+
+    private function createAccountWithDefaultTaxProfile(User $user, string $nickname = 'Cuenta Principal'): MeliAccount
+    {
+        $account = MeliAccount::create([
+            'user_id' => $user->id,
+            'meli_user_id' => (string) random_int(10000000, 99999999),
+            'nickname' => $nickname,
+            'is_default' => true,
+        ]);
+
+        MeliAccountTaxProfile::create([
+            'meli_account_id' => $account->id,
+            'enabled' => true,
+            'vat_included_rate' => 16.0000,
+            'vat_withholding_rate' => 8.0000,
+            'income_tax_withholding_rate' => 2.5000,
+            'effective_from' => now()->subYear()->toDateString(),
+        ]);
+
+        return $account;
+    }
 
     public function test_guests_are_redirected_to_login_page(): void
     {
@@ -33,9 +56,10 @@ class ProfitabilityTest extends TestCase
     {
         $user = User::factory()->create();
         $this->actingAs($user);
+        $account = $this->createAccountWithDefaultTaxProfile($user);
 
-        // Crear una orden con venta de $1000, comision ML de $150, envío de $80 y costo syscom de $500
         $order = MeliOrder::create([
+            'meli_account_id' => $account->id,
             'order_id' => '200009998881',
             'status' => 'paid',
             'shipping_status' => 'delivered',
@@ -73,22 +97,23 @@ class ProfitabilityTest extends TestCase
         $service = app(ProfitabilityService::class);
         $result = $service->calculateOrderProfitability($order);
 
-        // Impuestos retenidos ML sobre $1000.00 (base sin IVA = 862.068965):
-        // ISR (2.5%) = 21.55, IVA (8.0%) = 68.97, Total impuestos = 90.52
         $this->assertSame('syscom', $result['channel']);
         $this->assertSame(1000.0, $result['gross_sale']);
         $this->assertSame(500.0, $result['product_cost']);
+        $this->assertSame('confirmed', $result['cost_status']);
+        $this->assertTrue($result['cost_has_historical_evidence']);
         $this->assertSame(150.0, $result['meli_fee']);
         $this->assertSame(80.0, $result['shipping_fee']);
         $this->assertSame(21.55, $result['isr_fee']);
         $this->assertSame(68.97, $result['iva_fee']);
         $this->assertSame(90.52, $result['taxes_fee']);
-        // Total a recibir en ML: 1000 - 150 - 80 - 90.52 = 679.48
+        $this->assertSame('estimated_profile', $result['tax_status']);
         $this->assertSame(679.48, $result['meli_net_received']);
-        // Total deducciones: 500 + 150 + 80 + 90.52 = 820.52
+        // Utilidad operativa estimada (antes de retenciones SAT): 1000 - 150 - 80 - 500 = 270.00
+        $this->assertSame(270.0, $result['operating_profit_estimated']);
         $this->assertSame(820.52, $result['total_deductions']);
         $this->assertSame(1000.0, $result['net_sale']);
-        // Ganancia neta real: 679.48 - 500 = 179.48
+        // Flujo neto estimado tras retenciones: 679.48 - 500 = 179.48
         $this->assertSame(179.48, $result['net_profit']);
         $this->assertSame(17.95, $result['profit_margin_pct']);
         $this->assertFalse($result['is_cancelled_or_returned']);
@@ -98,9 +123,10 @@ class ProfitabilityTest extends TestCase
     {
         $user = User::factory()->create();
         $this->actingAs($user);
+        $account = $this->createAccountWithDefaultTaxProfile($user);
 
-        // Orden real #2000019104452344 / Venta Pack #2000015642440995 (Viakon 92-62 Cable Para Control De Acceso)
         $order = MeliOrder::create([
+            'meli_account_id' => $account->id,
             'order_id' => '2000019104452344',
             'pack_id' => '2000015642440995',
             'display_id' => '2000015642440995',
@@ -118,8 +144,8 @@ class ProfitabilityTest extends TestCase
             'shipping_raw' => [
                 'id' => 48316981887,
                 'shipping_option' => [
-                    'cost' => 0.0, // Lo que pagó el comprador (envío gratis)
-                    'list_cost' => 95.0, // Costo absorbido por el vendedor en ML
+                    'cost' => 0.0,
+                    'list_cost' => 95.0,
                 ],
             ],
             'raw' => [
@@ -163,7 +189,6 @@ class ProfitabilityTest extends TestCase
         $this->assertSame(1677.70, $result['net_profit']);
         $this->assertSame(20.61, $result['profit_margin_pct']);
 
-        // Verificar que la búsqueda por pack_id (2000015642440995) encuentra el pedido
         $summaryByPack = $service->getSummary([
             'period' => 'hoy',
             'search' => '2000015642440995',
@@ -173,12 +198,11 @@ class ProfitabilityTest extends TestCase
         $this->assertSame(1677.70, $summaryByPack['metrics']['total_net_profit']);
     }
 
-    public function test_deducts_cancelled_and_returned_orders(): void
+    public function test_marks_cancelled_and_returned_orders_as_pending_reconciliation(): void
     {
         $user = User::factory()->create();
         $this->actingAs($user);
 
-        // Orden que fue devuelta
         $order = MeliOrder::create([
             'order_id' => '200009998882',
             'status' => 'paid',
@@ -203,17 +227,21 @@ class ProfitabilityTest extends TestCase
         $result = $service->calculateOrderProfitability($order);
 
         $this->assertTrue($result['is_cancelled_or_returned']);
+        $this->assertSame('pending_reconciliation', $result['return_financial_status']);
+        $this->assertTrue($result['is_pending_reconciliation']);
         $this->assertSame(0.0, $result['net_sale']);
-        $this->assertSame(0.0, $result['net_profit']);
+        $this->assertNull($result['net_profit']);
+        $this->assertNull($result['operating_profit_estimated']);
     }
 
     public function test_simulates_commission_calculation(): void
     {
         $user = User::factory()->create();
         $this->actingAs($user);
+        $account = $this->createAccountWithDefaultTaxProfile($user);
 
-        // Crear una orden efectiva
         $order = MeliOrder::create([
+            'meli_account_id' => $account->id,
             'order_id' => '200009998883',
             'status' => 'paid',
             'shipping_status' => 'delivered',
@@ -242,8 +270,6 @@ class ProfitabilityTest extends TestCase
         /** @var ProfitabilityService $service */
         $service = app(ProfitabilityService::class);
 
-        // Resumen con comisión del 10% sobre ganancia neta
-        // (1000 - 150 fee - 50 envío - 90.52 impuestos - 600 costo = 109.48 ganancia neta)
         $summary = $service->getSummary([
             'commission_pct' => 10.0,
             'commission_base' => 'profit',
@@ -284,7 +310,7 @@ class ProfitabilityTest extends TestCase
 
         $response->assertStatus(200);
         $response->assertHeader('Content-Type', 'text/csv; charset=UTF-8');
-        $this->assertStringContainsString('attachment; filename="rentabilidad_comisiones_', (string) $response->headers->get('Content-Disposition'));
+        $this->assertStringContainsString('attachment; filename="rentabilidad_estimada_comisiones_', (string) $response->headers->get('Content-Disposition'));
     }
 
     public function test_beauty_shop_orders_are_classified_as_other_and_excluded_by_default(): void
@@ -292,7 +318,6 @@ class ProfitabilityTest extends TestCase
         $user = User::factory()->create();
         $this->actingAs($user);
 
-        // 1. Orden SYSCOM
         $orderSyscom = MeliOrder::create([
             'order_id' => '200009998885',
             'status' => 'paid',
@@ -312,7 +337,6 @@ class ProfitabilityTest extends TestCase
             'unit_price' => 800.0,
         ]);
 
-        // 2. Orden Llanta
         $orderLlanta = MeliOrder::create([
             'order_id' => '200009998886',
             'status' => 'paid',
@@ -329,7 +353,6 @@ class ProfitabilityTest extends TestCase
             'unit_price' => 1200.0,
         ]);
 
-        // 3. Orden Belleza / SBS (Tinte de pelo)
         $orderBeauty = MeliOrder::create([
             'order_id' => '200009998887',
             'status' => 'paid',
@@ -346,7 +369,6 @@ class ProfitabilityTest extends TestCase
             'unit_price' => 250.0,
         ]);
 
-        // 4. Orden Belleza / SBS con palabra "Neumático" en título (Cepillo Termix Raqueta Neumático)
         $orderBrush = MeliOrder::create([
             'order_id' => '2000019164959234',
             'status' => 'paid',
@@ -366,23 +388,19 @@ class ProfitabilityTest extends TestCase
         /** @var ProfitabilityService $service */
         $service = app(ProfitabilityService::class);
 
-        // Verificar clasificación unitaria
         $this->assertSame('syscom', $service->resolveOrderChannel($orderSyscom));
         $this->assertSame('llantas', $service->resolveOrderChannel($orderLlanta));
         $this->assertSame('otro', $service->resolveOrderChannel($orderBeauty));
         $this->assertSame('otro', $service->resolveOrderChannel($orderBrush));
 
-        // Consultar resumen con filtro por defecto ('all' = SYSCOM + Llantas)
         $summary = $service->getSummary(['period' => 'hoy']);
 
-        // Debe contener únicamente las 2 órdenes de SYSCOM y Llantas, excluyendo las 2 de belleza
         $this->assertSame(2, $summary['metrics']['total_orders_count']);
         $this->assertSame(2, $summary['metrics']['channel_counts']['all']);
         $this->assertSame(1, $summary['metrics']['channel_counts']['syscom']);
         $this->assertSame(1, $summary['metrics']['channel_counts']['llantas']);
         $this->assertSame(2, $summary['metrics']['channel_counts']['otro']);
 
-        // Las órdenes paginadas no deben incluir productos de belleza
         $orderSkus = collect($summary['orders']->items())->pluck('sku')->all();
         $this->assertContains('SYS-CAM-01', $orderSkus);
         $this->assertContains('LL-185-65-15', $orderSkus);

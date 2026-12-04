@@ -7,26 +7,31 @@ use App\Models\InventoryProduct;
 use App\Models\Llanta;
 use App\Models\LlantaSkuAlias;
 use App\Models\MeliAccount;
+use App\Models\MeliAccountTaxProfile;
 use App\Models\MeliOrder;
+use App\Models\MeliOrderFinancialReconciliation;
 use App\Models\MeliOrderItem;
 use App\Models\MeliPublication;
 use App\Models\ProductoCompuesto;
+use App\Models\ReturnCase;
 use App\Models\SyscomMeliQueue;
 use App\Models\SyscomProduct;
-use App\Models\User;
 use App\Services\SyscomProductPricingService;
 use Carbon\Carbon;
-use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 
 class ProfitabilityService
 {
     /** @var array<string, ?Llanta> */
     protected array $llantaCache = [];
+
+    /** @var array<string, ?ProductoCompuesto> */
+    protected array $compuestoCache = [];
 
     /** @var array<string, ?SyscomProduct> */
     protected array $syscomProductCache = [];
@@ -40,17 +45,17 @@ class ProfitabilityService
     /** @var ?float */
     protected ?float $cachedExchangeRate = null;
 
-    /** @var int */
-    protected int $remoteShippingLookupsCount = 0;
-
     public function __construct(
-        protected SyscomProductPricingService $syscomPricing
+        protected SyscomProductPricingService $syscomPricing,
+        protected ?OrderConsolidatedEconomicsService $consolidatedEconomics = null,
+        protected ?AccountingPeriodSummaryService $accountingPeriodSummary = null,
     ) {}
 
     /**
-     * Resumen general y cálculos de rentabilidad y comisiones.
+     * Resumen general y cálculos estimados de rentabilidad y simulador referencial de comisiones.
+     * Estrictamente de solo lectura: NO ejecuta consultas HTTP externas ni escrituras en BD.
      *
-     * @param array<string, mixed> $filters
+     * @param  array<string, mixed>  $filters
      * @return array<string, mixed>
      */
     public function getSummary(array $filters = []): array
@@ -64,6 +69,7 @@ class ProfitabilityService
         $commissionBase = $data['commissionBase'];
         $channelFilter = $data['channelFilter'];
         $statusFilter = $data['statusFilter'];
+        $accountFilter = $data['accountFilter'];
         $search = $data['search'];
         $fallbackFeePct = $data['fallbackFeePct'];
 
@@ -73,6 +79,18 @@ class ProfitabilityService
         // Sub-métricas por canal (SYSCOM vs Llantas) en el periodo
         $metrics['syscom'] = $this->aggregateChannelMetrics($data['periodSyscomOrders'] ?? collect());
         $metrics['llantas'] = $this->aggregateChannelMetrics($data['periodLlantasOrders'] ?? collect());
+
+        // Proyección económica consolidada (única fuente de cálculo PASO 3.3, sin duplicar fórmulas)
+        $econService = $this->consolidatedEconomics ?? app(OrderConsolidatedEconomicsService::class);
+        $metrics['consolidated'] = [
+            'all' => $econService->aggregateConsolidated($processedOrders->pluck('consolidated')->filter()->values()),
+            'syscom' => $econService->aggregateConsolidated(($data['periodSyscomOrders'] ?? collect())->pluck('consolidated')->filter()->values()),
+            'llantas' => $econService->aggregateConsolidated(($data['periodLlantasOrders'] ?? collect())->pluck('consolidated')->filter()->values()),
+        ];
+
+        $periodService = $this->accountingPeriodSummary ?? app(AccountingPeriodSummaryService::class);
+        $accountIdForPeriod = ($accountFilter !== 'all' && ctype_digit($accountFilter)) ? (int) $accountFilter : null;
+        $metrics['period_accounting'] = $periodService->summarizePeriod($startDate->format('Y-m'), $accountIdForPeriod);
         $metrics['channel_counts'] = $data['channelCounts'] ?? [
             'all' => $processedOrders->count(),
             'syscom' => 0,
@@ -81,8 +99,11 @@ class ProfitabilityService
             'todo' => $processedOrders->count(),
         ];
 
-        // Escenarios de propuesta de comisión para presentar al jefe
-        $metrics['scenarios'] = $this->calculateCommissionScenarios($metrics['total_net_profit'], $metrics['total_sales_net']);
+        // Escenarios referenciales de propuesta de comisión (solo estimación)
+        $metrics['scenarios'] = $this->calculateCommissionScenarios(
+            (float) ($metrics['total_net_profit'] ?? 0.0),
+            (float) ($metrics['total_sales_net'] ?? 0.0)
+        );
 
         // Línea temporal (Timeline para gráficas diarias)
         $timeline = $this->buildTimeline($processedOrders, $startDate, $endDate);
@@ -90,7 +111,7 @@ class ProfitabilityService
         // Paginación manual de la colección filtrada
         $page = max(1, (int) ($filters['page'] ?? 1));
         $perPage = max(10, min(100, (int) ($filters['per_page'] ?? 30)));
-        $paginatedOrders = new \Illuminate\Pagination\LengthAwarePaginator(
+        $paginatedOrders = new LengthAwarePaginator(
             $processedOrders->forPage($page, $perPage)->values(),
             $processedOrders->count(),
             $perPage,
@@ -102,12 +123,14 @@ class ProfitabilityService
             'metrics' => $metrics,
             'timeline' => $timeline,
             'orders' => $paginatedOrders,
+            'accounts' => $this->listAvailableAccounts(),
             'filters' => [
                 'period' => $filters['period'] ?? 'este_mes',
                 'from' => $startDate->toDateString(),
                 'to' => $endDate->toDateString(),
                 'channel' => $channelFilter,
                 'status' => $statusFilter,
+                'account_id' => $accountFilter,
                 'search' => $search,
                 'commission_pct' => $commissionPct,
                 'commission_base' => $commissionBase,
@@ -119,15 +142,19 @@ class ProfitabilityService
 
     /**
      * Consulta y procesa todas las órdenes que coinciden con los filtros (sin paginar).
+     * Estrictamente de solo lectura: NO ejecuta HTTP externo ni escrituras en BD.
      *
-     * @param array<string, mixed> $filters
+     * @param  array<string, mixed>  $filters
      * @return array<string, mixed>
      */
     public function getProcessedOrders(array $filters = []): array
     {
+        $this->resetRuntimeCaches();
+
         [$startDate, $endDate, $periodLabel] = $this->resolveDateRange($filters);
         $channelFilter = trim((string) ($filters['channel'] ?? 'all'));
         $statusFilter = trim((string) ($filters['status'] ?? 'all'));
+        $accountFilter = $this->normalizeAccountFilter($filters['account_id'] ?? 'all');
         $search = trim((string) ($filters['search'] ?? ''));
         $commissionPct = max(0, (float) ($filters['commission_pct'] ?? 10.0));
         $commissionBase = in_array($filters['commission_base'] ?? '', ['profit', 'sales'], true)
@@ -135,7 +162,6 @@ class ProfitabilityService
             : 'profit';
         $fallbackFeePct = max(0, (float) ($filters['fallback_fee_pct'] ?? 15.0));
 
-        // Obtener columnas existentes de forma segura por si alguna migración aún no se ha corrido en el servidor
         try {
             $existingCols = array_flip(Schema::getColumnListing('meli_orders'));
         } catch (\Throwable) {
@@ -158,6 +184,9 @@ class ProfitabilityService
             'syscom_order_cancelled_at',
             'syscom_order_raw',
             'shipping_raw',
+            'seller_shipping_cost',
+            'seller_shipping_cost_source',
+            'seller_shipping_cost_synced_at',
             'raw',
             'created_at',
         ];
@@ -174,6 +203,10 @@ class ProfitabilityService
             ])
             ->whereBetween('created_at', [$startDate->copy()->startOfDay(), $endDate->copy()->endOfDay()]);
 
+        if ($accountFilter !== 'all' && ctype_digit($accountFilter) && (empty($existingCols) || isset($existingCols['meli_account_id']))) {
+            $query->where('meli_account_id', (int) $accountFilter);
+        }
+
         if ($search !== '') {
             $query->where(function (Builder $q) use ($search, $existingCols) {
                 $q->where('order_id', 'like', "%{$search}%")
@@ -185,7 +218,6 @@ class ProfitabilityService
                     }
                 }
 
-                // Buscar también en el JSON raw por si pack_id o shipping_id viene dentro del payload de ML
                 if (empty($existingCols) || isset($existingCols['raw'])) {
                     $q->orWhere('raw', 'like', "%{$search}%");
                 }
@@ -200,27 +232,28 @@ class ProfitabilityService
 
         $allOrders = $query->orderByDesc('created_at')->get();
 
-        // Precarga en bloque de productos, llantas y colas (elimina 100% el problema N+1)
+        // Precarga en bloque (catálogos, cuentas, perfiles fiscales, envíos compartidos y evidencia financiera consolidada)
         $this->preloadRelationsForOrders($allOrders);
+        if ($this->consolidatedEconomics === null) {
+            $this->consolidatedEconomics = app(OrderConsolidatedEconomicsService::class);
+        }
+        $this->consolidatedEconomics->preloadForOrders($allOrders->pluck('id')->map(fn ($id) => (int) $id)->values()->all());
 
-        // Procesar y clasificar cada orden de forma segura
         $allProcessed = $allOrders->map(function (MeliOrder $order) use ($fallbackFeePct) {
             try {
                 return $this->calculateOrderProfitability($order, $fallbackFeePct);
             } catch (\Throwable $e) {
-                \Illuminate\Support\Facades\Log::warning("Error calculando rentabilidad para orden #{$order->order_id}: " . $e->getMessage());
+                Log::warning("Error calculando rentabilidad para orden #{$order->order_id}: ".$e->getMessage());
+
                 return $this->fallbackOrderProfitability($order, $fallbackFeePct);
             }
         });
 
-        // Colecciones separadas por canal del periodo
         $syscomOrdersAll = $allProcessed->filter(fn (array $o) => $o['channel'] === 'syscom');
         $llantasOrdersAll = $allProcessed->filter(fn (array $o) => $o['channel'] === 'llantas');
         $bothOrdersAll = $allProcessed->filter(fn (array $o) => in_array($o['channel'], ['syscom', 'llantas'], true));
         $otrosOrdersAll = $allProcessed->filter(fn (array $o) => $o['channel'] === 'otro');
 
-        // Filtrar según el canal seleccionado
-        // Por defecto 'all' incluye ÚNICAMENTE SYSCOM y Llantas (excluyendo automáticamente productos de belleza SBS)
         if ($channelFilter === 'all') {
             $processedOrders = $bothOrdersAll;
         } elseif ($channelFilter === 'syscom') {
@@ -235,7 +268,6 @@ class ProfitabilityService
             $processedOrders = $bothOrdersAll;
         }
 
-        // Filtrar por estado
         if ($statusFilter === 'ok') {
             $processedOrders = $processedOrders->filter(fn (array $o) => ! $o['is_cancelled_or_returned']);
         } elseif ($statusFilter === 'cancelled_returned') {
@@ -249,6 +281,7 @@ class ProfitabilityService
             'periodLabel' => $periodLabel,
             'channelFilter' => $channelFilter,
             'statusFilter' => $statusFilter,
+            'accountFilter' => $accountFilter,
             'search' => $search,
             'commissionPct' => $commissionPct,
             'commissionBase' => $commissionBase,
@@ -266,27 +299,32 @@ class ProfitabilityService
     }
 
     /**
-     * Calcula los datos financieros de una orden específica de Mercado Libre.
+     * Calcula los datos financieros estimados de una orden de Mercado Libre.
+     * Estrictamente de solo lectura (sin llamadas HTTP externas ni escrituras en BD).
      *
      * @return array<string, mixed>
      */
     public function calculateOrderProfitability(MeliOrder $order, float $fallbackFeePct = 15.0): array
     {
+        if (! $order->relationLoaded('items')) {
+            $order->load('items:id,meli_order_id,item_id,sku,title,quantity,unit_price');
+        }
+        if (! $order->relationLoaded('claims')) {
+            $order->load('claims:id,meli_order_id,type,stage,status');
+        }
+
         $channel = $this->resolveOrderChannel($order);
         $isCancelledOrReturned = $this->isCancelledOrReturned($order);
 
         // 1. Venta Bruta
         $raw = is_array($order->raw) ? $order->raw : [];
-        $grossSale = (float) data_get($raw, 'total_amount', 0);
-        if ($grossSale <= 0 && $order->items->isNotEmpty()) {
-            $grossSale = (float) $order->items->sum(fn (MeliOrderItem $i) => ((float) $i->unit_price) * ((int) $i->quantity));
-        }
-        $grossSale = round($grossSale, 2);
+        $grossSale = $this->resolveOrderGrossSale($order);
 
-        // 2. Cargo por venta (sale_fee) de Mercado Libre
+        // 2. Cargo por venta (sale_fee) de Mercado Libre — diferenciando fuente exacta vs hipótesis 15%
         $meliFee = 0.0;
         $rawItems = data_get($raw, 'order_items', []);
         $exactFeeFound = false;
+        $meliFeeSource = 'unknown';
 
         if (is_array($rawItems) && ! empty($rawItems)) {
             foreach ($rawItems as $rItem) {
@@ -295,11 +333,11 @@ class ProfitabilityService
                     $itemQty = max(1, (int) (data_get($rItem, 'quantity') ?? 1));
                     $meliFee += round(((float) $fee) * $itemQty, 2);
                     $exactFeeFound = true;
+                    $meliFeeSource = 'order_sale_fee';
                 }
             }
         }
 
-        // Si no vino sale_fee por ítem, revisar payments
         if (! $exactFeeFound) {
             $payments = data_get($raw, 'payments', []);
             if (is_array($payments)) {
@@ -308,52 +346,168 @@ class ProfitabilityService
                     if (is_numeric($mpFee) && (float) $mpFee > 0) {
                         $meliFee += round((float) $mpFee, 2);
                         $exactFeeFound = true;
+                        $meliFeeSource = 'order_sale_fee';
                     }
                 }
             }
         }
 
-        // Si no se encontró desglose exacto, aplicar porcentaje fallback sobre la venta bruta
         if (! $exactFeeFound && $grossSale > 0) {
             $meliFee = round($grossSale * ($fallbackFeePct / 100), 2);
+            $meliFeeSource = 'hypothesis_15pct';
         }
         $meliFee = round($meliFee, 2);
         $meliFeePct = $grossSale > 0 ? round(($meliFee / $grossSale) * 100, 2) : 0.0;
 
-        // 3. Costo de envío absorbido por el vendedor (desde shipping_raw, /shipments/{id}/costs o raw)
-        $shippingFee = $this->resolveSellerShippingFee($order, $grossSale);
+        // 3. Costo de envío a cargo del vendedor (sin HTTP externo; soporta packs con shipping_id compartido)
+        $shippingResolution = $this->resolveSellerShippingFeeDetail($order, $grossSale);
+        $shippingFee = $shippingResolution['amount']; // ?float
+        $shippingStatus = $shippingResolution['status']; // confirmed_api | confirmed_payload | confirmed_zero | estimated | unknown
+        $shippingTotalShipmentCost = $shippingResolution['shipment_total'];
+        $shippingSharedCount = $shippingResolution['shared_orders_count'];
+        $shippingIsProrated = $shippingResolution['is_prorated'];
 
-        // 4. Impuestos retenidos por Mercado Libre (IVA 8.00% + ISR 2.50% sobre base sin IVA)
+        // 4. Retenciones fiscales (prioriza datos reales documentados -> perfil fiscal de cuenta por fecha -> desconocido)
         $taxes = $this->resolveOrderTaxes($order, $grossSale);
-        $isrFee = $taxes['isr_fee'];
-        $ivaFee = $taxes['iva_fee'];
-        $taxesFee = $taxes['taxes_fee'];
+        $isrFee = $taxes['isr_fee']; // ?float
+        $ivaFee = $taxes['iva_fee']; // ?float
+        $taxesFee = $taxes['taxes_fee']; // ?float
+        $taxStatus = $taxes['status']; // real | estimated_profile | confirmed_zero_profile | unknown
+        $taxSource = $taxes['source'];
 
-        // 5. Total a recibir en Mercado Libre ("Información del cobro -> Total a recibir")
-        $meliNetReceived = round($grossSale - $meliFee - $shippingFee - $taxesFee, 2);
-        $meliNetReceivedPct = $grossSale > 0 ? round(($meliNetReceived / $grossSale) * 100, 2) : 0.0;
+        // 5. Costo de adquisición (sin inferir desconocidos como reales; corrige par=2, juego4=4 y MLM)
+        $costResolution = $this->resolveOrderCostDetail($order, $channel);
+        $productCost = $costResolution['amount']; // ?float
+        $costStatus = $costResolution['status']; // confirmed | estimated | unknown
+        $costSource = $costResolution['source'];
+        $costObservedAt = $costResolution['observed_at'] ?? null;
+        $costHasHistoricalEvidence = $costResolution['has_historical_evidence'];
+        $physicalUnits = $costResolution['physical_units'];
 
-        // 6. Costo del Producto (Costo de adquisición en SYSCOM / Llantas)
-        $productCost = $this->resolveOrderCost($order, $channel);
+        // 5.5 Conciliación financiera del ledger local (estrictamente solo lectura)
+        $reconciliation = $this->resolveFinancialReconciliation($order);
+        $centsToMxn = static fn (?int $cents): ?float => $cents !== null ? round($cents / 100, 2) : null;
 
-        // 7. Ganancia Real Neta Libre (Total a recibir ML - Costo Compra)
-        if ($isCancelledOrReturned) {
-            // En devoluciones/cancelaciones, la venta se reembolsa, ganancia neta es 0
-            $netSale = 0.0;
-            $meliNetReceived = 0.0;
-            $meliNetReceivedPct = 0.0;
-            $netProfit = 0.0;
-            $profitMarginPct = 0.0;
-        } else {
-            $netSale = $grossSale;
-            // Ganancia Neta Real = Total a Recibir ML - Costo Producto
-            $netProfit = round($meliNetReceived - $productCost, 2);
-            $profitMarginPct = $grossSale > 0 ? round(($netProfit / $grossSale) * 100, 2) : 0.0;
+        $commissionOriginal = $centsToMxn($reconciliation?->commission_original_cents);
+        $commissionBonus = $centsToMxn($reconciliation?->commission_bonus_cents);
+        $commissionNet = $centsToMxn($reconciliation?->commission_net_cents);
+
+        $shippingOutbound = $centsToMxn($reconciliation?->shipping_outbound_cents);
+        $shippingBonus = $centsToMxn($reconciliation?->shipping_bonus_cents);
+        $shippingReturnInformed = $centsToMxn($reconciliation?->shipping_return_informed_cents);
+        $shippingReturnReconciled = $centsToMxn($reconciliation?->shipping_return_reconciled_cents);
+
+        $taxIvaOriginal = $centsToMxn($reconciliation?->tax_iva_original_cents);
+        $taxIvaRefunded = $centsToMxn($reconciliation?->tax_iva_refunded_cents);
+        $taxIsrOriginal = $centsToMxn($reconciliation?->tax_isr_original_cents);
+        $taxIsrRefunded = $centsToMxn($reconciliation?->tax_isr_refunded_cents);
+
+        $returnStatus = $reconciliation?->return_status ?? ($isCancelledOrReturned ? 'order_cancelled_pending_evidence' : 'none');
+        $moneyStatus = $reconciliation?->money_status;
+        $reconciliationStatus = $reconciliation?->reconciliation_status ?? 'pending';
+        $hasCrossMonthAdjustments = (bool) ($reconciliation?->has_cross_month_adjustments ?? false);
+        $unclassifiedEventsCount = (int) ($reconciliation?->unclassified_events_count ?? 0);
+        $hasIncompleteSourceData = (bool) ($reconciliation?->has_incomplete_source_data ?? false);
+        $reconciliationMeta = is_array($reconciliation?->summary_meta) ? $reconciliation->summary_meta : [];
+        $shippingOutboundSource = $reconciliationMeta['shipping_outbound_source'] ?? null;
+
+        // Priorizar ledger autoritativo de Billing sin doble conteo con shipments/{id}/costs
+        if ($commissionNet !== null) {
+            $meliFee = $commissionNet;
+            $meliFeePct = $grossSale > 0 ? round(($meliFee / $grossSale) * 100, 2) : 0.0;
+            $exactFeeFound = true;
+            $meliFeeSource = 'ml_billing';
         }
 
-        // Descripción / Título principal de la orden e identificadores de venta/envío
+        $meliFeeIsHypothesis = ($meliFeeSource === 'hypothesis_15pct');
+        $meliFeeLabel = match ($meliFeeSource) {
+            'ml_billing' => 'Billing ML',
+            'order_sale_fee' => 'sale_fee informado',
+            'documented_rule' => 'Regla estimada documentada',
+            'hypothesis_15pct' => 'Hipótesis '.round($fallbackFeePct, 2).'% (sin evidencia ML)',
+            default => 'Comisión desconocida',
+        };
+
+        if ($shippingOutboundSource === 'ml_billing_cxd_authoritative' && $shippingOutbound !== null) {
+            $shippingFee = round($shippingOutbound - ($shippingBonus ?? 0.0), 2);
+            $shippingStatus = 'confirmed_billing';
+            $shippingTotalShipmentCost = $shippingOutbound;
+            $shippingIsProrated = false;
+        } elseif ($shippingOutboundSource === 'ml_shipment_costs_informative' && $shippingOutbound !== null && $shippingStatus === 'unknown') {
+            $sidForProrate = trim((string) ($order->shipping_id ?: data_get($raw, 'shipping.id') ?: ''));
+            $sharedOrders = $this->sharedOrdersForShippingId($sidForProrate);
+            $sharedCount = count($sharedOrders);
+            if ($sharedCount > 1 && $shippingOutbound > 0) {
+                $shippingFee = $this->allocateSharedShipmentCost($shippingOutbound, $sharedOrders, (string) $order->order_id);
+                $shippingIsProrated = true;
+            } else {
+                $shippingFee = $shippingOutbound;
+                $shippingIsProrated = false;
+            }
+            $shippingStatus = $shippingOutbound > 0 ? 'confirmed_api' : 'confirmed_zero';
+            $shippingTotalShipmentCost = $shippingOutbound;
+            $shippingSharedCount = max(1, $sharedCount);
+        }
+
+        if ($taxIvaOriginal !== null || $taxIsrOriginal !== null) {
+            $ivaFee = round(($taxIvaOriginal ?? 0.0) - ($taxIvaRefunded ?? 0.0), 2);
+            $isrFee = round(($taxIsrOriginal ?? 0.0) - ($taxIsrRefunded ?? 0.0), 2);
+            $taxesFee = round($ivaFee + $isrFee, 2);
+            $taxStatus = 'real';
+            $taxSource = 'ml_billing_ledger';
+        }
+
+        // 6. Separar flujo de efectivo (después de retenciones) vs utilidad económica operativa (antes de retenciones acreditables)
+        $meliNetReceived = null;
+        $meliNetReceivedPct = null;
+        $operatingProfitEstimated = null;
+        $operatingMarginPct = null;
+        $netProfit = null;
+        $profitMarginPct = null;
+        $totalDeductions = null;
+        $netSale = 0.0;
+        $returnFinancialStatus = null;
+
+        $blocksDefinitiveProfit = $isCancelledOrReturned
+            || in_array($reconciliationStatus, ['disputed', 'return_pending_physical', 'unclassified_events'], true);
+
+        if ($blocksDefinitiveProfit) {
+            // Nunca presentar una devolución/cancelación/disputa/evento no clasificado como utilidad o pérdida $0 confirmada.
+            $netSale = $isCancelledOrReturned ? 0.0 : $grossSale;
+            $returnFinancialStatus = $isCancelledOrReturned || in_array($reconciliationStatus, ['disputed', 'return_pending_physical'], true)
+                ? 'pending_reconciliation'
+                : null;
+        } else {
+            $netSale = $grossSale;
+
+            if ($shippingFee !== null && $productCost !== null) {
+                $operatingProfitEstimated = round($grossSale - $meliFee - $shippingFee - $productCost, 2);
+                $operatingMarginPct = $grossSale > 0 ? round(($operatingProfitEstimated / $grossSale) * 100, 2) : 0.0;
+            }
+
+            if ($shippingFee !== null && $taxesFee !== null) {
+                $meliNetReceived = round($grossSale - $meliFee - $shippingFee - $taxesFee, 2);
+                $meliNetReceivedPct = $grossSale > 0 ? round(($meliNetReceived / $grossSale) * 100, 2) : 0.0;
+            }
+
+            if ($meliNetReceived !== null && $productCost !== null) {
+                $netProfit = round($meliNetReceived - $productCost, 2);
+                $profitMarginPct = $grossSale > 0 ? round(($netProfit / $grossSale) * 100, 2) : 0.0;
+                $totalDeductions = round($meliFee + $shippingFee + $taxesFee + $productCost, 2);
+            }
+        }
+
+        $isPendingReconciliation = $blocksDefinitiveProfit
+            || $costStatus !== 'confirmed'
+            || ! $costHasHistoricalEvidence
+            || in_array($shippingStatus, ['estimated', 'unknown'], true)
+            || $taxStatus !== 'real'
+            || ! $exactFeeFound
+            || $unclassifiedEventsCount > 0
+            || $hasIncompleteSourceData;
+
         $firstItem = $order->items->first();
-        $title = $firstItem?->title ?? 'Pedido #' . $order->order_id;
+        $title = $firstItem?->title ?? 'Pedido #'.$order->order_id;
         $sku = $firstItem?->sku ?? '—';
         $quantity = (int) $order->items->sum('quantity');
 
@@ -361,15 +515,19 @@ class ProfitabilityService
         $displayId = trim((string) ($order->display_id ?: $packId ?: $order->order_id));
         $shippingId = trim((string) ($order->shipping_id ?: data_get($raw, 'shipping.id') ?: ''));
 
-        return [
+        $accountNickname = $this->resolveAccountNickname($order);
+
+        $row = [
             'id' => $order->id,
+            'meli_account_id' => $order->meli_account_id !== null ? (int) $order->meli_account_id : null,
+            'account_nickname' => $accountNickname,
             'order_id' => (string) $order->order_id,
             'pack_id' => $packId !== '' ? $packId : null,
             'display_id' => $displayId !== '' ? $displayId : (string) $order->order_id,
             'shipping_id' => $shippingId !== '' ? $shippingId : null,
             'created_at' => $order->created_at?->format('d/m/Y H:i'),
             'date_raw' => $order->created_at?->toDateString(),
-            'channel' => $channel, // 'syscom' | 'llantas' | 'otro'
+            'channel' => $channel,
             'channel_label' => match ($channel) {
                 'syscom' => 'SYSCOM',
                 'llantas' => 'Llantas',
@@ -378,176 +536,258 @@ class ProfitabilityService
             'status' => $order->status,
             'shipping_status' => $order->shipping_status ?? '—',
             'is_cancelled_or_returned' => $isCancelledOrReturned,
+            'return_financial_status' => $returnFinancialStatus,
             'cancellation_reason' => $this->resolveCancellationReason($order),
             'syscom_order_folio' => $order->syscom_order_folio,
             'title' => $title,
             'sku' => $sku,
             'quantity' => max(1, $quantity),
+            'physical_units' => max(1, $physicalUnits),
             'gross_sale' => $grossSale,
             'product_cost' => $productCost,
+            'cost_status' => $costStatus,
+            'cost_source' => $costSource,
+            'cost_observed_at' => $costObservedAt,
+            'cost_has_historical_evidence' => $costHasHistoricalEvidence,
+            'syscom_order_cancelled' => (bool) ($costResolution['syscom_order_cancelled'] ?? ($order->syscom_order_cancelled_at !== null)),
+            'syscom_original_cost' => $costResolution['original_cost'] ?? null,
             'meli_fee' => $meliFee,
             'meli_fee_pct' => $meliFeePct,
+            'meli_fee_is_exact' => $exactFeeFound,
+            'meli_fee_source' => $meliFeeSource,
+            'meli_fee_is_hypothesis' => $meliFeeIsHypothesis,
+            'meli_fee_label' => $meliFeeLabel,
             'shipping_fee' => $shippingFee,
+            'shipping_cost_status' => $shippingStatus,
+            'shipping_total_shipment_cost' => $shippingTotalShipmentCost,
+            'shipping_shared_orders_count' => $shippingSharedCount,
+            'shipping_is_prorated' => $shippingIsProrated,
             'isr_fee' => $isrFee,
             'iva_fee' => $ivaFee,
             'taxes_fee' => $taxesFee,
+            'tax_status' => $taxStatus,
+            'tax_source' => $taxSource,
             'meli_net_received' => $meliNetReceived,
             'meli_net_received_pct' => $meliNetReceivedPct,
-            'total_deductions' => round($meliFee + $shippingFee + $taxesFee + $productCost, 2),
+            'operating_profit_estimated' => $operatingProfitEstimated,
+            'operating_margin_pct' => $operatingMarginPct,
+            'total_deductions' => $totalDeductions,
             'net_sale' => $netSale,
             'net_profit' => $netProfit,
             'profit_margin_pct' => $profitMarginPct,
+            'is_pending_reconciliation' => $isPendingReconciliation,
             'has_syscom_raw' => ! empty($order->syscom_order_raw),
+            // Desglose separado del ledger financiero ML
+            'commission_original' => $commissionOriginal,
+            'commission_bonus' => $commissionBonus,
+            'commission_net' => $commissionNet,
+            'shipping_outbound' => $shippingOutbound,
+            'shipping_bonus' => $shippingBonus,
+            'shipping_return_informed' => $shippingReturnInformed,
+            'shipping_return_reconciled' => $shippingReturnReconciled,
+            'tax_iva_original' => $taxIvaOriginal,
+            'tax_iva_refunded' => $taxIvaRefunded,
+            'tax_isr_original' => $taxIsrOriginal,
+            'tax_isr_refunded' => $taxIsrRefunded,
+            'return_status' => $returnStatus,
+            'money_status' => $moneyStatus,
+            'reconciliation_status' => $reconciliationStatus,
+            'has_cross_month_adjustments' => $hasCrossMonthAdjustments,
+            'unclassified_events_count' => $unclassifiedEventsCount,
+            'has_incomplete_source_data' => $hasIncompleteSourceData,
         ];
+
+        $econService = $this->consolidatedEconomics ?? app(OrderConsolidatedEconomicsService::class);
+        $row['consolidated'] = $econService->consolidateOrder(
+            order: $order,
+            baseOrderData: $row,
+            reconciliation: $reconciliation,
+            orderReturnCases: $this->resolveReturnCasesForOrder($order),
+        );
+
+        return $row;
     }
 
     /**
-     * Resuelve el costo de envío absorbido por el vendedor ("Envíos en Mercado Libre a tu cargo").
+     * Resuelve el costo de envío absorbido por el vendedor sin realizar llamadas HTTP ni escrituras.
+     * Contempla prorrateo determinístico cuando varias órdenes comparten el mismo shipping_id.
+     *
+     * @return array{amount:?float,status:string,shipment_total:?float,shared_orders_count:int,is_prorated:bool}
      */
-    protected function resolveSellerShippingFee(MeliOrder $order, float $grossSale): float
+    protected function resolveSellerShippingFeeDetail(MeliOrder $order, float $grossSale): array
     {
         $shippingRaw = is_array($order->shipping_raw) ? $order->shipping_raw : [];
         $raw = is_array($order->raw) ? $order->raw : [];
         $rawShipping = is_array($raw['shipping'] ?? null) ? $raw['shipping'] : [];
-
-        // Si ya fue consultado y cacheado en shipping_raw
-        if (array_key_exists('seller_shipping_cost', $shippingRaw) && is_numeric($shippingRaw['seller_shipping_cost'])) {
-            return round(max(0.0, (float) $shippingRaw['seller_shipping_cost']), 2);
-        }
-
-        foreach ([$shippingRaw, $rawShipping] as $source) {
-            if ($source === []) {
-                continue;
-            }
-
-            // 1. Si viene el desglose explícito de senders (/shipments/{id}/costs)
-            foreach (['senders.0.cost', 'costs.senders.0.cost', 'costs.sender.cost', 'sender_cost', 'cost_components.sender_cost'] as $senderKey) {
-                $val = data_get($source, $senderKey);
-                if (is_numeric($val) && (float) $val > 0) {
-                    return round((float) $val, 2);
-                }
-            }
-
-            // 2. Envíos con list_cost (shipping_option.list_cost o lead_time.list_cost)
-            // En ML: list_cost es el cargo total con descuento por reputación, y cost es lo que pagó el comprador (0 cuando es envío gratis a cargo del vendedor).
-            foreach (['shipping_option', 'lead_time'] as $optKey) {
-                $listCost = data_get($source, "{$optKey}.list_cost");
-                $buyerCost = data_get($source, "{$optKey}.cost");
-                if (is_numeric($listCost) && (float) $listCost > 0) {
-                    $buyerPaid = is_numeric($buyerCost) && (float) $buyerCost > 0 ? (float) $buyerCost : 0.0;
-                    $sellerAbsorbed = round((float) $listCost - $buyerPaid, 2);
-                    if ($sellerAbsorbed > 0) {
-                        return $sellerAbsorbed;
-                    }
-                }
-            }
-
-            // 3. Fallback a base_cost o cost directo cuando es mayor a 0
-            foreach (['base_cost', 'cost', 'shipping_option.cost', 'lead_time.cost'] as $fallbackKey) {
-                $val = data_get($source, $fallbackKey);
-                if (is_numeric($val) && (float) $val > 0) {
-                    return round((float) $val, 2);
-                }
-            }
-        }
-
-        // 4. Si la orden tiene un shipping_id real de Mercado Envíos pero aún no tenía el costo del vendedor en shipping_raw,
-        // consultar GET /shipments/{id}/costs y guardarlo en shipping_raw para futuras consultas.
         $shippingId = trim((string) ($order->shipping_id ?: data_get($raw, 'shipping.id') ?: ''));
         $isAgreedDelivery = ($order->delivery_type === 'agreed_delivery') || ($order->shipping_mode === 'custom');
 
-        if ($shippingId !== '' && ! $isAgreedDelivery) {
-            $remoteCost = $this->fetchRemoteSellerShippingCost($order, $shippingId);
-            if ($remoteCost !== null && $remoteCost > 0) {
-                return $remoteCost;
-            }
+        $shipmentTotal = null;
+        $status = 'unknown';
 
-            // Si la API no devolvió el costo (ej. token expirado o sin red) y la venta es >= $299 (envío gratis obligatorio en ML México),
-            // aplicar el costo estándar de envío a cargo del vendedor ($95.00 MXN o el configurado).
-            if ($remoteCost === null && $grossSale >= 299.0) {
-                $configuredShip = (float) config('syscom.meli_recibes_estimate.shipping_absorb_mxn', 0);
+        // 1. Columnas dedicadas persistidas por el comando de sincronización independiente
+        $persistedSource = trim((string) ($order->seller_shipping_cost_source ?? ''));
+        $persistedCost = $order->seller_shipping_cost;
 
-                return $configuredShip > 0 ? round($configuredShip, 2) : 95.0;
-            }
+        if ($persistedSource === MeliOrderShippingCostSyncService::SOURCE_API_COSTS && is_numeric($persistedCost)) {
+            $val = round(max(0.0, (float) $persistedCost), 2);
+            $shipmentTotal = $val;
+            $status = $val > 0 ? 'confirmed_api' : 'confirmed_zero';
+        } elseif ($persistedSource === MeliOrderShippingCostSyncService::SOURCE_API_COSTS_ZERO) {
+            $shipmentTotal = 0.0;
+            $status = 'confirmed_zero';
+        } elseif ($persistedSource === MeliOrderShippingCostSyncService::SOURCE_AGREED_DELIVERY) {
+            $shipmentTotal = 0.0;
+            $status = 'confirmed_zero';
+        } elseif ($persistedSource === MeliOrderShippingCostSyncService::SOURCE_API_ERROR) {
+            // Nunca interpretar una petición fallida como costo de envío cero
+            return [
+                'amount' => null,
+                'status' => 'unknown',
+                'shipment_total' => null,
+                'shared_orders_count' => $this->sharedOrdersCountForShippingId($shippingId),
+                'is_prorated' => false,
+            ];
         }
 
-        return 0.0;
-    }
-
-    /**
-     * Consulta en Mercado Libre (GET /shipments/{id}/costs) el costo real absorbido por el vendedor
-     * y lo persiste en shipping_raw para que no vuelva a requerir llamada HTTP.
-     */
-    protected function fetchRemoteSellerShippingCost(MeliOrder $order, string $shippingId): ?float
-    {
-        if (app()->runningUnitTests() || $this->remoteShippingLookupsCount >= 3) {
-            return null;
+        // 2. Fallback a seller_shipping_cost legado preservado dentro de shipping_raw
+        if ($status === 'unknown' && array_key_exists('seller_shipping_cost', $shippingRaw) && is_numeric($shippingRaw['seller_shipping_cost'])) {
+            $val = round(max(0.0, (float) $shippingRaw['seller_shipping_cost']), 2);
+            $shipmentTotal = $val;
+            $status = $val > 0 ? 'confirmed_api' : 'confirmed_zero';
         }
 
-        $token = $this->resolveMeliAccessTokenForOrder($order);
-        if (! $token) {
-            return null;
-        }
+        // 3. Payload de envío guardado (shipping_raw o raw.shipping)
+        if ($status === 'unknown') {
+            foreach ([$shippingRaw, $rawShipping] as $source) {
+                if ($source === []) {
+                    continue;
+                }
 
-        $this->remoteShippingLookupsCount++;
-
-        try {
-            $resp = Http::withToken($token)
-                ->withHeaders(['X-Format-New' => 'true'])
-                ->acceptJson()
-                ->timeout(2)
-                ->get("https://api.mercadolibre.com/shipments/{$shippingId}/costs");
-
-            if ($resp->successful()) {
-                $json = $resp->json();
-                $sellerCost = data_get($json, 'senders.0.cost')
-                    ?? data_get($json, 'sender.cost')
-                    ?? data_get($json, 'gross_amount');
-
-                if (is_numeric($sellerCost)) {
-                    $costVal = round(max(0.0, (float) $sellerCost), 2);
-                    $shippingRaw = is_array($order->shipping_raw) ? $order->shipping_raw : [];
-                    $shippingRaw['seller_shipping_cost'] = $costVal;
-                    $order->shipping_raw = $shippingRaw;
-
-                    try {
-                        MeliOrder::query()->whereKey($order->id)->update([
-                            'shipping_raw' => json_encode($shippingRaw),
-                        ]);
-                    } catch (\Throwable) {
-                        // Ignorar si no se puede persistir en BD
+                foreach (['senders.0.cost', 'costs.senders.0.cost', 'costs.sender.cost', 'sender_cost', 'cost_components.sender_cost'] as $senderKey) {
+                    $val = data_get($source, $senderKey);
+                    if (is_numeric($val)) {
+                        $num = round(max(0.0, (float) $val), 2);
+                        $shipmentTotal = $num;
+                        $status = $num > 0 ? 'confirmed_payload' : 'confirmed_zero';
+                        break 2;
                     }
+                }
 
-                    return $costVal;
+                foreach (['shipping_option', 'lead_time'] as $optKey) {
+                    $listCost = data_get($source, "{$optKey}.list_cost");
+                    $buyerCost = data_get($source, "{$optKey}.cost");
+                    if (is_numeric($listCost) && (float) $listCost > 0) {
+                        $buyerPaid = is_numeric($buyerCost) && (float) $buyerCost > 0 ? (float) $buyerCost : 0.0;
+                        $sellerAbsorbed = round(max(0.0, (float) $listCost - $buyerPaid), 2);
+                        $shipmentTotal = $sellerAbsorbed;
+                        $status = $sellerAbsorbed > 0 ? 'confirmed_payload' : 'confirmed_zero';
+                        break 2;
+                    }
+                }
+
+                foreach (['base_cost', 'cost', 'shipping_option.cost', 'lead_time.cost'] as $fallbackKey) {
+                    $val = data_get($source, $fallbackKey);
+                    if (is_numeric($val) && (float) $val > 0) {
+                        $shipmentTotal = round((float) $val, 2);
+                        $status = 'confirmed_payload';
+                        break 2;
+                    }
                 }
             }
-        } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::debug("No se pudo consultar /shipments/{$shippingId}/costs: " . $e->getMessage());
         }
 
-        return null;
-    }
+        // 4. Entrega acordada o sin envío gestionado por ML
+        if ($status === 'unknown' && ($isAgreedDelivery || $shippingId === '')) {
+            $shipmentTotal = 0.0;
+            $status = 'confirmed_zero';
+        }
 
-    protected function resolveMeliAccessTokenForOrder(MeliOrder $order): ?string
-    {
-        $accountId = (int) ($order->meli_account_id ?? 0);
-        if ($accountId > 0 && isset($this->preloadedData['meliAccountsById'])) {
-            $acc = $this->preloadedData['meliAccountsById']->get($accountId);
-            if ($acc && filled($acc->access_token)) {
-                return (string) $acc->access_token;
+        // 5. Envío con shipping_id pero sin costo sincronizado aún
+        if ($status === 'unknown' && $shippingId !== '') {
+            $configuredEstimate = (float) config('syscom.meli_recibes_estimate.shipping_absorb_mxn', 0);
+            if ($configuredEstimate > 0 && $grossSale >= 299.0) {
+                $shipmentTotal = round($configuredEstimate, 2);
+                $status = 'estimated';
+            } else {
+                return [
+                    'amount' => null,
+                    'status' => 'unknown',
+                    'shipment_total' => null,
+                    'shared_orders_count' => $this->sharedOrdersCountForShippingId($shippingId),
+                    'is_prorated' => false,
+                ];
             }
         }
 
-        return $this->preloadedData['defaultMeliToken'] ?? null;
+        // 6. Prorrateo exacto por centavos cuando múltiples órdenes comparten shipping_id
+        $sharedOrders = $this->sharedOrdersForShippingId($shippingId);
+        $sharedCount = count($sharedOrders);
+
+        if ($shipmentTotal !== null && $sharedCount > 1 && $shipmentTotal > 0) {
+            $allocated = $this->allocateSharedShipmentCost($shipmentTotal, $sharedOrders, (string) $order->order_id);
+
+            return [
+                'amount' => $allocated,
+                'status' => $status,
+                'shipment_total' => $shipmentTotal,
+                'shared_orders_count' => $sharedCount,
+                'is_prorated' => true,
+            ];
+        }
+
+        return [
+            'amount' => $shipmentTotal,
+            'status' => $status,
+            'shipment_total' => $shipmentTotal,
+            'shared_orders_count' => max(1, $sharedCount),
+            'is_prorated' => false,
+        ];
     }
 
     /**
-     * Calcula las retenciones fiscales exactas de Mercado Libre México:
-     * Base sin IVA = Venta Bruta / 1.16
-     * Retención IVA = 8.00% de la base sin IVA
-     * Retención ISR = 2.50% de la base sin IVA
+     * Prorratea el costo total de un envío compartido entre las órdenes del pack sin perder ni duplicar centavos.
      *
-     * @return array{isr_fee: float, iva_fee: float, taxes_fee: float}
+     * @param  list<array{order_id:string,gross_sale:float}>  $sharedOrders
+     */
+    protected function allocateSharedShipmentCost(float $shipmentTotal, array $sharedOrders, string $targetOrderId): float
+    {
+        usort($sharedOrders, fn (array $a, array $b): int => strcmp($a['order_id'], $b['order_id']));
+
+        $totalCents = (int) round($shipmentTotal * 100);
+        $count = count($sharedOrders);
+        if ($count <= 1 || $totalCents <= 0) {
+            return round($shipmentTotal, 2);
+        }
+
+        $totalGross = array_sum(array_map(fn (array $row): float => max(0.0, $row['gross_sale']), $sharedOrders));
+        $allocatedCents = [];
+        $sumAllocated = 0;
+
+        foreach ($sharedOrders as $idx => $row) {
+            if ($idx === $count - 1) {
+                $cents = $totalCents - $sumAllocated;
+            } elseif ($totalGross > 0) {
+                $cents = (int) round($totalCents * (max(0.0, $row['gross_sale']) / $totalGross));
+                $sumAllocated += $cents;
+            } else {
+                $cents = (int) intdiv($totalCents, $count);
+                $sumAllocated += $cents;
+            }
+
+            $allocatedCents[$row['order_id']] = max(0, $cents);
+        }
+
+        return round(($allocatedCents[$targetOrderId] ?? 0) / 100, 2);
+    }
+
+    /**
+     * Resuelve las retenciones fiscales priorizando:
+     * 1) Retenciones reales documentadas en la orden (raw.taxes / billing_tax_details).
+     * 2) Perfil fiscal configurado para la cuenta (meli_account_tax_profiles) vigente en la fecha de venta.
+     * 3) Desconocido (jamás asume retención cero ni aplica porcentajes hardcodeados).
+     *
+     * @return array{isr_fee:?float,iva_fee:?float,taxes_fee:?float,status:string,source:string}
      */
     protected function resolveOrderTaxes(MeliOrder $order, float $grossSale): array
     {
@@ -556,10 +796,14 @@ class ProfitabilityService
                 'isr_fee' => 0.0,
                 'iva_fee' => 0.0,
                 'taxes_fee' => 0.0,
+                'status' => 'real',
+                'source' => 'zero_sale',
             ];
         }
 
         $raw = is_array($order->raw) ? $order->raw : [];
+
+        // 1. Retenciones reales explícitas en payload o billing normalizado
         $explicitIva = data_get($raw, 'taxes.iva_fee') ?? data_get($raw, 'taxes.iva');
         $explicitIsr = data_get($raw, 'taxes.isr_fee') ?? data_get($raw, 'taxes.isr');
 
@@ -571,55 +815,322 @@ class ProfitabilityService
                 'isr_fee' => $isrFee,
                 'iva_fee' => $ivaFee,
                 'taxes_fee' => round($isrFee + $ivaFee, 2),
+                'status' => 'real',
+                'source' => 'order_raw_taxes',
             ];
         }
 
-        // Regla fiscal validada de Mercado Libre México (Base = Precio / 1.16; IVA = 8.00%; ISR = 2.50%)
-        $taxableBase = $grossSale / 1.16;
-        $isrFee = round($taxableBase * 0.025, 2);
-        $ivaFee = round($taxableBase * 0.08, 2);
+        $billingTaxDetails = data_get($raw, 'billing_tax_details');
+        if (is_array($billingTaxDetails) && $billingTaxDetails !== []) {
+            $parsedBilling = $this->extractRealTaxesFromBillingDetails($billingTaxDetails);
+            if ($parsedBilling !== null) {
+                return [
+                    'isr_fee' => $parsedBilling['isr_fee'],
+                    'iva_fee' => $parsedBilling['iva_fee'],
+                    'taxes_fee' => $parsedBilling['taxes_fee'],
+                    'status' => 'real',
+                    'source' => 'mercadolibre_billing',
+                ];
+            }
+        }
 
+        // 2. Perfil fiscal de la cuenta (meli_account_tax_profiles) vigente en la fecha de venta
+        $profile = $this->resolveTaxProfileForOrder($order);
+        if ($profile !== null && $profile->enabled) {
+            $orderDate = $order->created_at?->copy()->startOfDay() ?? now()->startOfDay();
+            $effectiveFrom = $profile->effective_from?->copy()->startOfDay();
+
+            $isEffective = $effectiveFrom === null || $orderDate->greaterThanOrEqualTo($effectiveFrom);
+            if (
+                $isEffective
+                && is_numeric($profile->vat_included_rate)
+                && is_numeric($profile->vat_withholding_rate)
+                && is_numeric($profile->income_tax_withholding_rate)
+            ) {
+                $vatIncluded = (float) $profile->vat_included_rate;
+                $vatWithholding = (float) $profile->vat_withholding_rate;
+                $incomeTaxWithholding = (float) $profile->income_tax_withholding_rate;
+                $denominator = 1 + ($vatIncluded / 100);
+
+                if ($denominator > 0) {
+                    $taxableBase = $grossSale / $denominator;
+                    $isrFee = round($taxableBase * ($incomeTaxWithholding / 100), 2);
+                    $ivaFee = round($taxableBase * ($vatWithholding / 100), 2);
+                    $total = round($isrFee + $ivaFee, 2);
+
+                    return [
+                        'isr_fee' => $isrFee,
+                        'iva_fee' => $ivaFee,
+                        'taxes_fee' => $total,
+                        'status' => ($vatWithholding == 0.0 && $incomeTaxWithholding == 0.0)
+                            ? 'confirmed_zero_profile'
+                            : 'estimated_profile',
+                        'source' => 'account_tax_profile',
+                    ];
+                }
+            }
+        }
+
+        // 3. Sin perfil fiscal vigente ni datos reales: NO asumir 0 ni aplicar porcentajes hardcodeados
         return [
-            'isr_fee' => $isrFee,
-            'iva_fee' => $ivaFee,
-            'taxes_fee' => round($isrFee + $ivaFee, 2),
+            'isr_fee' => null,
+            'iva_fee' => null,
+            'taxes_fee' => null,
+            'status' => 'unknown',
+            'source' => 'missing_tax_profile',
         ];
     }
 
     /**
-     * Resuelve el costo de compra / adquisición para la orden según su canal.
+     * Extrae retenciones netas de IVA e ISR desde detalles normalizados de Billing ML.
+     *
+     * @param  array<int, mixed>  $taxDetails
+     * @return array{isr_fee:float,iva_fee:float,taxes_fee:float}|null
      */
-    protected function resolveOrderCost(MeliOrder $order, string $channel): float
+    protected function extractRealTaxesFromBillingDetails(array $taxDetails): ?array
+    {
+        $isr = 0.0;
+        $iva = 0.0;
+        $matched = false;
+
+        foreach ($taxDetails as $detail) {
+            if (! is_array($detail)) {
+                continue;
+            }
+            $original = is_numeric($detail['original_amount'] ?? null) ? (float) $detail['original_amount'] : null;
+            $refunded = is_numeric($detail['refunded_amount'] ?? null) ? (float) $detail['refunded_amount'] : 0.0;
+            if ($original === null) {
+                continue;
+            }
+            $netAmount = max(0.0, round($original - $refunded, 2));
+            $label = mb_strtolower(trim((string) ($detail['mov_detail'] ?? '').' '.(string) ($detail['mov_financial_entity'] ?? '')));
+
+            if (str_contains($label, 'isr')) {
+                $isr += $netAmount;
+                $matched = true;
+            } elseif (str_contains($label, 'iva') || str_contains($label, 'vat')) {
+                $iva += $netAmount;
+                $matched = true;
+            }
+        }
+
+        if (! $matched) {
+            return null;
+        }
+
+        $isr = round($isr, 2);
+        $iva = round($iva, 2);
+
+        return [
+            'isr_fee' => $isr,
+            'iva_fee' => $iva,
+            'taxes_fee' => round($isr + $iva, 2),
+        ];
+    }
+
+    /**
+     * Resuelve el costo de adquisición y su metadato de calidad para la orden.
+     * Nunca infiere costos desconocidos como costos reales ni duplica el costo de compuestos.
+     *
+     * @return array{amount:?float,status:string,source:string,has_historical_evidence:bool,physical_units:int}
+     */
+    protected function resolveOrderCostDetail(MeliOrder $order, string $channel): array
     {
         // 1. Canal SYSCOM
         if ($channel === 'syscom') {
-            // Intentar extraer el total exacto pagado a SYSCOM desde syscom_order_raw
-            if (! empty($order->syscom_order_raw) && is_array($order->syscom_order_raw)) {
-                $rawCost = data_get($order->syscom_order_raw, 'resumen.total')
-                    ?? data_get($order->syscom_order_raw, 'total');
-                if (is_numeric($rawCost) && $rawCost > 0) {
-                    return round((float) $rawCost, 2);
+            $physicalUnits = 0;
+            foreach ($order->items as $item) {
+                $qty = max(1, (int) $item->quantity);
+                $kitPieces = $this->extractSyscomKitPiecesFromSku(trim((string) $item->sku));
+                $physicalUnits += ($kitPieces * $qty);
+            }
+            $physicalUnits = max(1, $physicalUnits);
+
+            $isSyscomCancelled = $order->syscom_order_cancelled_at !== null;
+            $wrapSyscomResult = static function (array $res) use ($order, $isSyscomCancelled): array {
+                if (! $isSyscomCancelled) {
+                    return $res;
                 }
 
-                // O sumar los productos del carrito SYSCOM
-                $syscomProds = data_get($order->syscom_order_raw, 'productos', []);
+                // Corrección B (PASO 5.3): preservar costo histórico original incluso tras cancelación del proveedor.
+                // El costo original NO implica desembolso efectivo ni reembolso confirmado; la utilidad conciliada permanece bloqueada.
+                $origAmount = $res['amount'] ?? null;
+
+                return [
+                    'amount' => $origAmount,
+                    'original_cost' => $origAmount,
+                    'status' => $origAmount !== null ? 'cancelled_with_original_cost' : 'unknown',
+                    'source' => $origAmount !== null ? (($res['source'] ?? 'syscom_order_raw').'_cancelled') : 'syscom_order_cancelled',
+                    'has_historical_evidence' => (bool) ($res['has_historical_evidence'] ?? false) && $origAmount !== null,
+                    'physical_units' => (int) ($res['physical_units'] ?? 1),
+                    'observed_at' => $res['observed_at'] ?? $order->syscom_order_cancelled_at?->toIso8601String(),
+                    'syscom_order_cancelled' => true,
+                    'syscom_order_cancelled_at' => $order->syscom_order_cancelled_at?->toIso8601String(),
+                ];
+            };
+
+            // Evidencia histórica exacta: estructura real de producción `totales` + `resumen.moneda/tipo_cambio/iva_aplicado`
+            if (! empty($order->syscom_order_raw) && is_array($order->syscom_order_raw)) {
+                $rawSys = $order->syscom_order_raw;
+                $observedAt = is_string(data_get($rawSys, 'resumen.fecha_creacion')) && trim((string) data_get($rawSys, 'resumen.fecha_creacion')) !== ''
+                    ? trim((string) data_get($rawSys, 'resumen.fecha_creacion'))
+                    : $order->syscom_order_synced_at?->toIso8601String();
+
+                $monedaRaw = strtoupper(trim((string) (data_get($rawSys, 'resumen.moneda') ?? data_get($rawSys, 'moneda') ?? '')));
+                $tipoCambioRaw = data_get($rawSys, 'resumen.tipo_cambio') ?? data_get($rawSys, 'tipo_cambio');
+                $tipoCambio = (is_numeric($tipoCambioRaw) && (float) $tipoCambioRaw > 0) ? (float) $tipoCambioRaw : null;
+
+                $totales = data_get($rawSys, 'totales');
+                if (is_array($totales) && ! empty($totales)) {
+                    $rawTotal = null;
+                    if (isset($totales['total']) && is_numeric($totales['total']) && (float) $totales['total'] > 0) {
+                        $rawTotal = (float) $totales['total'];
+                    } elseif (isset($totales['subtotal']) && is_numeric($totales['subtotal']) && (float) $totales['subtotal'] > 0
+                        && isset($totales['iva']) && is_numeric($totales['iva'])) {
+                        $flete = (isset($totales['flete']) && is_numeric($totales['flete'])) ? (float) $totales['flete'] : 0.0;
+                        $descuento = (isset($totales['descuento']) && is_numeric($totales['descuento'])) ? (float) $totales['descuento'] : 0.0;
+                        $rawTotal = (float) $totales['subtotal'] + $flete + (float) $totales['iva'] - $descuento;
+                    }
+
+                    if ($rawTotal !== null && $rawTotal > 0) {
+                        // MXN (o sin moneda explícita): ya está en MXN con IVA incluido; no reconvertir ni duplicar IVA
+                        if ($monedaRaw === '' || in_array($monedaRaw, ['MXN', 'MN', 'PESOS'], true)) {
+                            return $wrapSyscomResult([
+                                'amount' => round($rawTotal, 2),
+                                'original_cost' => round($rawTotal, 2),
+                                'status' => 'confirmed',
+                                'source' => 'syscom_order_raw_totales_mxn',
+                                'has_historical_evidence' => true,
+                                'physical_units' => $physicalUnits,
+                                'observed_at' => $observedAt,
+                            ]);
+                        }
+
+                        // USD: exige tipo de cambio histórico verificable; convierte una sola vez sin duplicar IVA
+                        if ($monedaRaw === 'USD') {
+                            if ($tipoCambio === null) {
+                                return $wrapSyscomResult([
+                                    'amount' => null,
+                                    'status' => 'unknown',
+                                    'source' => 'syscom_order_raw_usd_missing_fx',
+                                    'has_historical_evidence' => false,
+                                    'physical_units' => $physicalUnits,
+                                    'observed_at' => $observedAt,
+                                ]);
+                            }
+
+                            return $wrapSyscomResult([
+                                'amount' => round($rawTotal * $tipoCambio, 2),
+                                'original_cost' => round($rawTotal * $tipoCambio, 2),
+                                'status' => 'confirmed',
+                                'source' => 'syscom_order_raw_totales_usd_fx',
+                                'has_historical_evidence' => true,
+                                'physical_units' => $physicalUnits,
+                                'observed_at' => $observedAt,
+                            ]);
+                        }
+
+                        return $wrapSyscomResult([
+                            'amount' => null,
+                            'status' => 'unknown',
+                            'source' => 'syscom_order_raw_unknown_currency',
+                            'has_historical_evidence' => false,
+                            'physical_units' => $physicalUnits,
+                            'observed_at' => $observedAt,
+                        ]);
+                    }
+                }
+
+                // Compatibilidad con formatos históricos previos (`resumen.total` / `total`)
+                $rawCost = data_get($rawSys, 'resumen.total')
+                    ?? data_get($rawSys, 'total');
+                if (is_numeric($rawCost) && (float) $rawCost > 0) {
+                    if ($monedaRaw === 'USD') {
+                        if ($tipoCambio === null) {
+                            return $wrapSyscomResult([
+                                'amount' => null,
+                                'status' => 'unknown',
+                                'source' => 'syscom_order_raw_usd_missing_fx',
+                                'has_historical_evidence' => false,
+                                'physical_units' => $physicalUnits,
+                                'observed_at' => $observedAt,
+                            ]);
+                        }
+
+                        return $wrapSyscomResult([
+                            'amount' => round(((float) $rawCost) * $tipoCambio, 2),
+                            'original_cost' => round(((float) $rawCost) * $tipoCambio, 2),
+                            'status' => 'confirmed',
+                            'source' => 'syscom_order_raw_usd_fx',
+                            'has_historical_evidence' => true,
+                            'physical_units' => $physicalUnits,
+                            'observed_at' => $observedAt,
+                        ]);
+                    }
+
+                    return $wrapSyscomResult([
+                        'amount' => round((float) $rawCost, 2),
+                        'original_cost' => round((float) $rawCost, 2),
+                        'status' => 'confirmed',
+                        'source' => 'syscom_order_raw',
+                        'has_historical_evidence' => true,
+                        'physical_units' => $physicalUnits,
+                        'observed_at' => $observedAt,
+                    ]);
+                }
+
+                $syscomProds = data_get($rawSys, 'productos', []);
                 if (is_array($syscomProds) && ! empty($syscomProds)) {
                     $sum = 0.0;
                     foreach ($syscomProds as $sp) {
                         $p = data_get($sp, 'precio') ?? data_get($sp, 'precio_unitario');
-                        $cant = (int) (data_get($sp, 'cantidad') ?? 1);
-                        if (is_numeric($p)) {
+                        $cant = max(1, (int) (data_get($sp, 'cantidad') ?? 1));
+                        if (is_numeric($p) && (float) $p > 0) {
                             $sum += ((float) $p) * $cant;
                         }
                     }
                     if ($sum > 0) {
-                        return round($sum, 2);
+                        if ($monedaRaw === 'USD') {
+                            if ($tipoCambio === null) {
+                                return $wrapSyscomResult([
+                                    'amount' => null,
+                                    'status' => 'unknown',
+                                    'source' => 'syscom_order_raw_items_usd_missing_fx',
+                                    'has_historical_evidence' => false,
+                                    'physical_units' => $physicalUnits,
+                                    'observed_at' => $observedAt,
+                                ]);
+                            }
+                            $sum = $sum * $tipoCambio;
+                        }
+
+                        return $wrapSyscomResult([
+                            'amount' => round($sum, 2),
+                            'original_cost' => round($sum, 2),
+                            'status' => 'confirmed',
+                            'source' => 'syscom_order_raw_items',
+                            'has_historical_evidence' => true,
+                            'physical_units' => $physicalUnits,
+                            'observed_at' => $observedAt,
+                        ]);
                     }
                 }
             }
 
-            // Fallback: calcular costo buscando los productos en SyscomProduct
+            if ($isSyscomCancelled) {
+                return $wrapSyscomResult([
+                    'amount' => null,
+                    'status' => 'unknown',
+                    'source' => 'syscom_order_cancelled',
+                    'has_historical_evidence' => false,
+                    'physical_units' => $physicalUnits,
+                ]);
+            }
+
+            // Fallback a catálogo actual de Syscom (estimado, sin snapshot histórico)
             $totalCost = 0.0;
+            $hasUnknownItem = false;
+
             foreach ($order->items as $item) {
                 $qty = max(1, (int) $item->quantity);
                 $sku = trim((string) $item->sku);
@@ -629,56 +1140,153 @@ class ProfitabilityService
                 if ($syscomProd) {
                     try {
                         $baseUsd = $this->syscomPricing->baseCosto($syscomProd);
-                        $costMxn = $this->safeUsdToMxnWithIva($baseUsd);
-                        $totalCost += ($costMxn * $kitPieces * $qty);
+                        if ($baseUsd > 0) {
+                            $costMxn = $this->safeUsdToMxnWithIva($baseUsd);
+                            $totalCost += round($costMxn * $kitPieces * $qty, 2);
+                        } else {
+                            $hasUnknownItem = true;
+                        }
                     } catch (\Throwable) {
-                        $unitPrice = (float) $item->unit_price;
-                        $totalCost += round(($unitPrice / 1.12) * $qty, 2);
+                        $hasUnknownItem = true;
                     }
                 } else {
-                    // Si no se encuentra en catálogo, estimar usando la fórmula estándar de SYSCOM (costo * 1.12)
-                    $unitPrice = (float) $item->unit_price;
-                    $totalCost += round(($unitPrice / 1.12) * $qty, 2);
+                    $hasUnknownItem = true;
                 }
             }
 
-            return round($totalCost, 2);
+            if ($hasUnknownItem || $order->items->isEmpty()) {
+                return [
+                    'amount' => null,
+                    'status' => 'unknown',
+                    'source' => 'syscom_unknown',
+                    'has_historical_evidence' => false,
+                    'physical_units' => $physicalUnits,
+                ];
+            }
+
+            return [
+                'amount' => round($totalCost, 2),
+                'status' => 'estimated',
+                'source' => 'syscom_catalog_usd',
+                'has_historical_evidence' => false,
+                'physical_units' => $physicalUnits,
+            ];
         }
 
-        // 2. Canal LLANTAS
+        // 2. Canal LLANTAS (Corrección A PASO 5.3: SKU, alias, MLM, meli_publications por cuenta + detección de conflictos/ambigüedad)
         if ($channel === 'llantas') {
             $totalCost = 0.0;
+            $physicalUnits = 0;
+            $hasUnknownItem = false;
+            $unknownSource = 'llanta_unknown';
+            $sourcesUsed = [];
+
             foreach ($order->items as $item) {
                 $qty = max(1, (int) $item->quantity);
                 $sku = trim((string) $item->sku);
                 $mlm = trim((string) $item->item_id);
 
-                $llanta = $this->findLlanta($sku, $mlm);
-                if ($llanta && (float) $llanta->costo > 0) {
-                    $totalCost += (((float) $llanta->costo) * $qty);
-                } else {
-                    // Revisar si es producto compuesto preloaded o consultar
-                    $compuesto = isset($this->preloadedData['compuestosByMlm'])
-                        ? $this->preloadedData['compuestosByMlm']->get($mlm)
-                        : ProductoCompuesto::query()->where('mlm', $mlm)->with('llanta')->first();
+                $resolved = $this->resolveTireEntityStrictly($order, $sku, $mlm);
 
-                    if ($compuesto && $compuesto->llanta && (float) $compuesto->llanta->costo > 0) {
-                        $totalCost += (((float) $compuesto->llanta->costo) * (int) ($compuesto->cantidad ?? 1) * $qty);
-                    } else {
-                        // Si no tiene costo explícito, estimar usando la fórmula estándar (costo * 1.5)
-                        $unitPrice = (float) $item->unit_price;
-                        $totalCost += round(($unitPrice / 1.5) * $qty, 2);
-                    }
+                if ($resolved['status'] === 'conflict' || $resolved['status'] === 'ambiguous') {
+                    $hasUnknownItem = true;
+                    $unknownSource = $resolved['source'];
+                    $physicalUnits += $qty;
+
+                    continue;
                 }
+
+                if ($resolved['entity_type'] === 'compuesto' && $resolved['compuesto'] instanceof ProductoCompuesto) {
+                    $compuesto = $resolved['compuesto'];
+                    $pieces = $this->resolveCompuestoPieces($compuesto);
+                    $physicalUnits += ($pieces * $qty);
+
+                    // CompuestoService almacena en producto_compuestos.costo el importe TOTAL del compuesto ($llanta->costo * $piezas).
+                    // Nunca volver a multiplicar producto_compuestos.costo por $pieces.
+                    if (is_numeric($compuesto->costo) && (float) $compuesto->costo > 0) {
+                        $totalCost += round(((float) $compuesto->costo) * $qty, 2);
+                        $sourcesUsed['llanta_compound_total'] = true;
+                    } elseif ($compuesto->llanta && is_numeric($compuesto->llanta->costo) && (float) $compuesto->llanta->costo > 0) {
+                        $totalCost += round(((float) $compuesto->llanta->costo) * $pieces * $qty, 2);
+                        $sourcesUsed['llanta_compound_from_unit'] = true;
+                    } else {
+                        $hasUnknownItem = true;
+                    }
+
+                    continue;
+                }
+
+                if ($resolved['entity_type'] === 'llanta' && $resolved['llanta'] instanceof Llanta) {
+                    $llanta = $resolved['llanta'];
+                    $physicalUnits += $qty;
+
+                    if (is_numeric($llanta->costo) && (float) $llanta->costo > 0) {
+                        $totalCost += round(((float) $llanta->costo) * $qty, 2);
+                        $sourcesUsed[$resolved['source']] = true;
+                    } else {
+                        $hasUnknownItem = true;
+                    }
+
+                    continue;
+                }
+
+                $physicalUnits += $qty;
+                $hasUnknownItem = true;
             }
 
-            return round($totalCost, 2);
+            if ($hasUnknownItem || $order->items->isEmpty()) {
+                return [
+                    'amount' => null,
+                    'status' => 'unknown',
+                    'source' => $unknownSource,
+                    'has_historical_evidence' => false,
+                    'physical_units' => max(1, $physicalUnits),
+                ];
+            }
+
+            return [
+                'amount' => round($totalCost, 2),
+                'status' => 'confirmed',
+                'source' => implode('+', array_keys($sourcesUsed)),
+                // El costo proviene del catálogo actual de llantas (estimación), no de un snapshot histórico al día de venta.
+                'has_historical_evidence' => false,
+                'physical_units' => max(1, $physicalUnits),
+            ];
         }
 
-        // Canal genérico / otro: estimar 70% del valor de venta si no hay dato
-        $gross = (float) $order->items->sum(fn ($i) => ((float) $i->unit_price) * ((int) $i->quantity));
+        // 3. Canal otro: no inventar 70% como costo real
+        $qty = max(1, (int) $order->items->sum('quantity'));
 
-        return round($gross * 0.70, 2);
+        return [
+            'amount' => null,
+            'status' => 'unknown',
+            'source' => 'other_channel_unknown',
+            'has_historical_evidence' => false,
+            'physical_units' => $qty,
+        ];
+    }
+
+    /**
+     * Devuelve el número real de piezas físicas de un ProductoCompuesto sin usar la columna inexistente `cantidad`.
+     */
+    protected function resolveCompuestoPieces(ProductoCompuesto $compuesto): int
+    {
+        $tipo = mb_strtolower(trim((string) ($compuesto->tipo ?? '')));
+
+        if ($tipo === 'par') {
+            return 2;
+        }
+
+        if ($tipo === 'juego4') {
+            return 4;
+        }
+
+        $stockPieces = (int) ($compuesto->stock ?? 0);
+        if (in_array($stockPieces, [2, 4], true)) {
+            return $stockPieces;
+        }
+
+        return 1;
     }
 
     /**
@@ -691,20 +1299,17 @@ class ProfitabilityService
             return $this->orderChannelCache[$orderId];
         }
 
-        // Si tiene folio o sincronización con SYSCOM
         if (filled($order->syscom_order_folio) || $order->syscom_order_synced_at !== null || ! empty($order->syscom_order_raw)) {
             $this->orderChannelCache[$orderId] = 'syscom';
 
             return 'syscom';
         }
 
-        // Verificar por items de la orden
         foreach ($order->items as $item) {
             $mlm = trim((string) $item->item_id);
             $sku = trim((string) $item->sku);
 
-            // 1. Revisar si está en la cola o catálogo de SYSCOM (en memoria primero)
-            if (isset($this->preloadedData['queuesByMlm'][$mlm]) || SyscomMeliQueue::query()->where('mlm', $mlm)->exists()) {
+            if (isset($this->preloadedData['queuesByMlm'][$mlm]) || ($mlm !== '' && SyscomMeliQueue::query()->where('mlm', $mlm)->exists())) {
                 $this->orderChannelCache[$orderId] = 'syscom';
 
                 return 'syscom';
@@ -716,32 +1321,24 @@ class ProfitabilityService
                 return 'syscom';
             }
 
-            // 2. Revisar si es una Llanta (en memoria primero)
+            if ($this->findProductoCompuesto($sku, $mlm) !== null) {
+                $this->orderChannelCache[$orderId] = 'llantas';
+
+                return 'llantas';
+            }
+
             if ($this->findLlanta($sku, $mlm) !== null) {
                 $this->orderChannelCache[$orderId] = 'llantas';
 
                 return 'llantas';
             }
 
-            if (isset($this->preloadedData['compuestosByMlm'][$mlm]) || ($mlm !== '' && ProductoCompuesto::query()->where('mlm', $mlm)->exists())) {
+            if ($this->hasAccountScopedLlantaPublication($order, $mlm)) {
                 $this->orderChannelCache[$orderId] = 'llantas';
 
                 return 'llantas';
             }
 
-            if ($sku !== '' && (isset($this->preloadedData['compuestosBySku'][$sku]) || ProductoCompuesto::query()->where('sku', $sku)->exists())) {
-                $this->orderChannelCache[$orderId] = 'llantas';
-
-                return 'llantas';
-            }
-
-            if (isset($this->preloadedData['meliPubsWithLlanta'][$mlm]) || ($mlm !== '' && MeliPublication::query()->where('mlm', $mlm)->whereHas('llanta')->exists())) {
-                $this->orderChannelCache[$orderId] = 'llantas';
-
-                return 'llantas';
-            }
-
-            // 3. Si pertenece al catálogo maestro de almacén / belleza SBS (InventoryProduct o InventoryChannelLink), excluir como 'otro'
             if (
                 ($sku !== '' && isset($this->preloadedData['inventorySkus'][$sku])) ||
                 ($mlm !== '' && isset($this->preloadedData['inventoryMlms'][$mlm]))
@@ -752,19 +1349,16 @@ class ProfitabilityService
             }
         }
 
-        // Clasificación por palabras clave en títulos o SKU de todos los items
         foreach ($order->items as $item) {
             $title = mb_strtolower((string) $item->title);
             $sku = mb_strtolower((string) $item->sku);
 
-            // 0. Descartar inmediatamente artículos de belleza, peluquería, estética o barbería (ej. "Cepillo Termix Raqueta Neumático")
             if ($this->isBeautyOrSalonItem($title, $sku)) {
                 $this->orderChannelCache[$orderId] = 'otro';
 
                 return 'otro';
             }
 
-            // 1. Detección estricta de Llantas Automotrices (palabra llanta/llantas o medida de llanta ej. 205/55R16)
             if (
                 str_contains($title, 'llanta') ||
                 str_contains($title, 'llantas') ||
@@ -777,7 +1371,6 @@ class ProfitabilityService
                 return 'llantas';
             }
 
-            // 2. Detección de SYSCOM (equipos de seguridad, redes, comunicación y marcas de Syscom)
             if (
                 str_contains($title, 'syscom') ||
                 str_contains($title, 'hikvision') ||
@@ -801,125 +1394,33 @@ class ProfitabilityService
             }
         }
 
-        // Fallback definitivo: si no pertenece a Syscom ni a Llantas, es producto general (Belleza / Estética / SBS / Otro)
         $this->orderChannelCache[$orderId] = 'otro';
 
         return 'otro';
     }
 
     /**
-     * Detecta si el título o SKU corresponde a un producto de belleza, estética, peluquería o barbería (SBS),
-     * evitando falsos positivos como "Cepillo Termix Raqueta Neumático".
+     * Detecta si el título o SKU corresponde a un producto de belleza, estética, peluquería o barbería (SBS).
      */
     protected function isBeautyOrSalonItem(string $title, string $sku): bool
     {
         $beautyKeywords = [
-            'cepillo',
-            'termix',
-            'raqueta',
-            'peine',
-            'peineta',
-            'secadora',
-            'plancha',
-            'alaciadora',
-            'rizadora',
-            'tenaza',
-            'ferro',
-            'tinte',
-            'shampoo',
-            'champú',
-            'champu',
-            'acondicionador',
-            'mascarilla',
-            'ampolleta',
-            'capilar',
-            'cabello',
-            'pelo',
-            'barba',
-            'barber',
-            'barbería',
-            'barberia',
-            'estética',
-            'estetica',
-            'salón',
-            'estilista',
-            'wahl',
-            'babyliss',
-            'andis',
-            'oster',
-            'jrl',
-            'stylecraft',
-            'wella',
-            'koleston',
-            'igora',
-            'schwarzkopf',
-            'loreal',
-            'l\'oreal',
-            'l\'oréal',
-            'revlon',
-            'salerm',
-            'alfaparf',
-            'pravana',
-            'olaplex',
-            'hidracolor',
-            'kuul',
-            'annonce',
-            'kokoro',
-            'moroccanoil',
-            'redken',
-            'matrix',
-            'biolage',
-            'joico',
-            'paul mitchell',
-            'nioxin',
-            'fanola',
-            'framesi',
-            'tec italy',
-            'avivah',
-            'nutrapel',
-            'reelance',
-            'manicure',
-            'pedicure',
-            'uñas',
-            'esmalte',
-            'acrílico',
-            'acrilico',
-            'gelish',
-            'polygel',
-            'monómero',
-            'monomero',
-            'pestañas',
-            'cejas',
-            'depilación',
-            'depilacion',
-            'oxidante',
-            'peróxido',
-            'peroxido',
-            'decolorante',
-            'matizador',
-            'keratina',
-            'queratina',
-            'alaciado',
-            'loción',
-            'locion',
-            'tónico',
-            'tonico',
-            'serum',
-            'sérum',
-            'fijador',
-            'pomada',
-            'tijera',
-            'navaja',
-            'atomizador',
-            'rociador',
-            'cerdas',
-            'jabalí',
-            'jabali',
-            'difusor',
-            'maquillaje',
-            'facial',
-            'corporal',
-            'exfoliante',
+            'cepillo', 'termix', 'raqueta', 'peine', 'peineta', 'secadora', 'plancha',
+            'alaciadora', 'rizadora', 'tenaza', 'ferro', 'tinte', 'shampoo', 'champú',
+            'champu', 'acondicionador', 'mascarilla', 'ampolleta', 'capilar', 'cabello',
+            'pelo', 'barba', 'barber', 'barbería', 'barberia', 'estética', 'estetica',
+            'salón', 'estilista', 'wahl', 'babyliss', 'andis', 'oster', 'jrl',
+            'stylecraft', 'wella', 'koleston', 'igora', 'schwarzkopf', 'loreal',
+            "l'oreal", "l'oréal", 'revlon', 'salerm', 'alfaparf', 'pravana', 'olaplex',
+            'hidracolor', 'kuul', 'annonce', 'kokoro', 'moroccanoil', 'redken', 'matrix',
+            'biolage', 'joico', 'paul mitchell', 'nioxin', 'fanola', 'framesi', 'tec italy',
+            'avivah', 'nutrapel', 'reelance', 'manicure', 'pedicure', 'uñas', 'esmalte',
+            'acrílico', 'acrilico', 'gelish', 'polygel', 'monómero', 'monomero',
+            'pestañas', 'cejas', 'depilación', 'depilacion', 'oxidante', 'peróxido',
+            'peroxido', 'decolorante', 'matizador', 'keratina', 'queratina', 'alaciado',
+            'loción', 'locion', 'tónico', 'tonico', 'serum', 'sérum', 'fijador', 'pomada',
+            'tijera', 'navaja', 'atomizador', 'rociador', 'cerdas', 'jabalí', 'jabali',
+            'difusor', 'maquillaje', 'facial', 'corporal', 'exfoliante',
         ];
 
         foreach ($beautyKeywords as $kw) {
@@ -935,9 +1436,6 @@ class ProfitabilityService
         return false;
     }
 
-    /**
-     * Verifica si una orden fue cancelada o devuelta.
-     */
     protected function isCancelledOrReturned(MeliOrder $order): bool
     {
         $status = mb_strtolower(trim((string) $order->status));
@@ -954,7 +1452,6 @@ class ProfitabilityService
             return true;
         }
 
-        // Revisar reclamos con devolución
         if ($order->relationLoaded('claims') && $order->claims->isNotEmpty()) {
             foreach ($order->claims as $claim) {
                 $type = mb_strtolower((string) ($claim->type ?? ''));
@@ -971,7 +1468,7 @@ class ProfitabilityService
     protected function resolveCancellationReason(MeliOrder $order): ?string
     {
         if ($order->syscom_order_cancelled_at !== null) {
-            return 'Cancelado en SYSCOM (' . $order->syscom_order_cancelled_at->format('d/m/Y') . ')';
+            return 'Cancelado en SYSCOM ('.$order->syscom_order_cancelled_at->format('d/m/Y').')';
         }
 
         $status = mb_strtolower(trim((string) $order->status));
@@ -984,13 +1481,23 @@ class ProfitabilityService
             return 'Paquete devuelto por paquetería';
         }
 
+        if ($order->relationLoaded('claims') && $order->claims->isNotEmpty()) {
+            foreach ($order->claims as $claim) {
+                $type = mb_strtolower((string) ($claim->type ?? ''));
+                $claimStage = mb_strtolower((string) ($claim->stage ?? ''));
+                if (str_contains($type, 'return') || str_contains($claimStage, 'return') || str_contains($type, 'devolucion')) {
+                    return 'Reclamo / Devolución en Mercado Libre';
+                }
+            }
+        }
+
         return null;
     }
 
     /**
-     * Precarga masiva en memoria de colas, productos SYSCOM, llantas y compuestos para eliminar N+1.
+     * Precarga masiva en memoria de catálogos, cuentas, perfiles fiscales y envíos compartidos.
      *
-     * @param Collection<int, MeliOrder> $orders
+     * @param  Collection<int, MeliOrder>  $orders
      */
     protected function preloadRelationsForOrders(Collection $orders): void
     {
@@ -998,14 +1505,22 @@ class ProfitabilityService
         $allMlms = [];
         $allSyscomIds = [];
         $allAccountIds = [];
+        $allShippingIds = [];
 
         foreach ($orders as $order) {
             if ($order->meli_account_id) {
                 $allAccountIds[(int) $order->meli_account_id] = true;
             }
+
+            $shipId = trim((string) ($order->shipping_id ?: data_get($order->raw, 'shipping.id') ?: ''));
+            if ($shipId !== '') {
+                $allShippingIds[$shipId] = true;
+            }
+
             if (! $order->relationLoaded('items')) {
                 continue;
             }
+
             foreach ($order->items as $item) {
                 $sku = trim((string) $item->sku);
                 $mlm = trim((string) $item->item_id);
@@ -1026,6 +1541,7 @@ class ProfitabilityService
         $uniqueMlms = array_keys($allMlms);
         $uniqueSyscomIds = array_keys($allSyscomIds);
         $uniqueAccountIds = array_keys($allAccountIds);
+        $uniqueShippingIds = array_keys($allShippingIds);
 
         $queues = ! empty($uniqueMlms)
             ? SyscomMeliQueue::query()
@@ -1058,20 +1574,29 @@ class ProfitabilityService
             : collect();
 
         $this->preloadedData['llantasBySku'] = ! empty($uniqueSkus)
-            ? Llanta::query()->whereIn('sku', $uniqueSkus)->get()->keyBy('sku')
+            ? Llanta::query()->whereIn('sku', $uniqueSkus)->get()->groupBy(fn (Llanta $l) => mb_strtoupper(trim((string) $l->sku)))
             : collect();
 
         $this->preloadedData['llantasByMlm'] = ! empty($uniqueMlms)
-            ? Llanta::query()->whereIn('MLM', $uniqueMlms)->get()->keyBy('MLM')
+            ? Llanta::query()->whereIn('MLM', $uniqueMlms)->get()->groupBy(fn (Llanta $l) => mb_strtoupper(trim((string) $l->MLM)))
             : collect();
 
+        // Corregido: la columna en producto_compuestos es `MLM` (mayúsculas)
         $this->preloadedData['compuestosByMlm'] = ! empty($uniqueMlms)
-            ? ProductoCompuesto::query()->whereIn('mlm', $uniqueMlms)->with('llanta')->get()->keyBy('mlm')
+            ? ProductoCompuesto::query()
+                ->whereIn('MLM', $uniqueMlms)
+                ->with('llanta')
+                ->get()
+                ->groupBy(fn (ProductoCompuesto $c) => mb_strtoupper(trim((string) $c->MLM)))
             : collect();
 
         try {
             $this->preloadedData['compuestosBySku'] = ! empty($uniqueSkus)
-                ? ProductoCompuesto::query()->whereIn('sku', $uniqueSkus)->with('llanta')->get()->keyBy('sku')
+                ? ProductoCompuesto::query()
+                    ->whereIn('sku', $uniqueSkus)
+                    ->with('llanta')
+                    ->get()
+                    ->groupBy(fn (ProductoCompuesto $c) => mb_strtoupper(trim((string) $c->sku)))
                 : collect();
         } catch (\Throwable) {
             $this->preloadedData['compuestosBySku'] = collect();
@@ -1079,15 +1604,28 @@ class ProfitabilityService
 
         try {
             $this->preloadedData['llantaAliasBySku'] = ! empty($uniqueSkus)
-                ? LlantaSkuAlias::query()->whereIn('sku_alias', $uniqueSkus)->with('llanta')->get()->keyBy('sku_alias')
+                ? LlantaSkuAlias::query()
+                    ->whereIn('sku_alias', $uniqueSkus)
+                    ->with('llanta')
+                    ->get()
+                    ->groupBy(fn (LlantaSkuAlias $a) => mb_strtoupper(trim((string) $a->sku_alias)))
                 : collect();
         } catch (\Throwable) {
             $this->preloadedData['llantaAliasBySku'] = collect();
         }
 
-        $this->preloadedData['meliPubsWithLlanta'] = ! empty($uniqueMlms)
-            ? MeliPublication::query()->whereIn('mlm', $uniqueMlms)->whereHas('llanta')->pluck('mlm')->flip()->all()
-            : [];
+        try {
+            $this->preloadedData['meliPubsByAccountAndMlm'] = (! empty($uniqueMlms) && ! empty($uniqueAccountIds))
+                ? MeliPublication::query()
+                    ->whereIn('meli_account_id', $uniqueAccountIds)
+                    ->whereIn('mlm', $uniqueMlms)
+                    ->with('llanta')
+                    ->get()
+                    ->groupBy(fn (MeliPublication $p) => ((int) $p->meli_account_id).'|'.mb_strtoupper(trim((string) $p->mlm)))
+                : collect();
+        } catch (\Throwable) {
+            $this->preloadedData['meliPubsByAccountAndMlm'] = collect();
+        }
 
         try {
             $this->preloadedData['inventorySkus'] = ! empty($uniqueSkus)
@@ -1098,8 +1636,12 @@ class ProfitabilityService
         }
 
         try {
-            $this->preloadedData['inventoryMlms'] = ! empty($uniqueMlms)
-                ? InventoryChannelLink::query()->whereIn('remote_listing_id', $uniqueMlms)->pluck('remote_listing_id')->flip()->all()
+            $listingCol = Schema::hasColumn('inventory_channel_links', 'external_listing_id')
+                ? 'external_listing_id'
+                : (Schema::hasColumn('inventory_channel_links', 'remote_listing_id') ? 'remote_listing_id' : null);
+
+            $this->preloadedData['inventoryMlms'] = (! empty($uniqueMlms) && $listingCol !== null)
+                ? InventoryChannelLink::query()->whereIn($listingCol, $uniqueMlms)->pluck($listingCol)->flip()->all()
                 : [];
         } catch (\Throwable) {
             $this->preloadedData['inventoryMlms'] = [];
@@ -1109,11 +1651,234 @@ class ProfitabilityService
             $this->preloadedData['meliAccountsById'] = ! empty($uniqueAccountIds)
                 ? MeliAccount::query()->whereIn('id', $uniqueAccountIds)->get()->keyBy('id')
                 : collect();
-            $this->preloadedData['defaultMeliToken'] = User::query()->whereNotNull('access_token')->value('access_token');
         } catch (\Throwable) {
             $this->preloadedData['meliAccountsById'] = collect();
-            $this->preloadedData['defaultMeliToken'] = null;
         }
+
+        try {
+            $this->preloadedData['taxProfilesByAccountId'] = (! empty($uniqueAccountIds) && Schema::hasTable('meli_account_tax_profiles'))
+                ? MeliAccountTaxProfile::query()->whereIn('meli_account_id', $uniqueAccountIds)->get()->keyBy('meli_account_id')
+                : collect();
+        } catch (\Throwable) {
+            $this->preloadedData['taxProfilesByAccountId'] = collect();
+        }
+
+        // Precargar todas las órdenes que comparten shipping_id (incluso si alguna no está en el filtro actual)
+        $sharedByShipping = [];
+        if (! empty($uniqueShippingIds) && Schema::hasColumn('meli_orders', 'shipping_id')) {
+            try {
+                $siblingOrders = MeliOrder::query()
+                    ->whereIn('shipping_id', $uniqueShippingIds)
+                    ->with('items:id,meli_order_id,quantity,unit_price')
+                    ->get(['id', 'order_id', 'shipping_id', 'raw']);
+
+                foreach ($siblingOrders as $sib) {
+                    $sid = trim((string) ($sib->shipping_id ?? ''));
+                    if ($sid === '') {
+                        continue;
+                    }
+                    $sharedByShipping[$sid][(string) $sib->order_id] = [
+                        'order_id' => (string) $sib->order_id,
+                        'gross_sale' => $this->resolveOrderGrossSale($sib),
+                    ];
+                }
+            } catch (\Throwable) {
+                $sharedByShipping = [];
+            }
+        }
+
+        foreach ($orders as $order) {
+            $sid = trim((string) ($order->shipping_id ?: data_get($order->raw, 'shipping.id') ?: ''));
+            if ($sid !== '') {
+                $sharedByShipping[$sid][(string) $order->order_id] = [
+                    'order_id' => (string) $order->order_id,
+                    'gross_sale' => $this->resolveOrderGrossSale($order),
+                ];
+            }
+        }
+
+        $this->preloadedData['sharedOrdersByShippingId'] = array_map(
+            static fn (array $map): array => array_values($map),
+            $sharedByShipping
+        );
+
+        try {
+            $orderIds = $orders->pluck('id')->filter()->values()->all();
+            $this->preloadedData['reconciliationsByOrderId'] = (! empty($orderIds) && Schema::hasTable('meli_order_financial_reconciliations'))
+                ? MeliOrderFinancialReconciliation::query()->whereIn('meli_order_id', $orderIds)->get()->keyBy('meli_order_id')
+                : collect();
+        } catch (\Throwable) {
+            $this->preloadedData['reconciliationsByOrderId'] = collect();
+        }
+
+        try {
+            $orderIds = $orders->pluck('id')->filter()->values()->all();
+            if (! empty($orderIds) && Schema::hasTable('return_cases')) {
+                $rcRelations = ['items', 'movements'];
+                if (Schema::hasTable('return_case_item_inspections')) {
+                    $rcRelations[] = 'items.inspections';
+                }
+                $this->preloadedData['returnCasesByOrderId'] = ReturnCase::query()
+                    ->whereIn('meli_order_id', $orderIds)
+                    ->with($rcRelations)
+                    ->get()
+                    ->groupBy('meli_order_id');
+            } else {
+                $this->preloadedData['returnCasesByOrderId'] = collect();
+            }
+        } catch (\Throwable) {
+            $this->preloadedData['returnCasesByOrderId'] = collect();
+        }
+    }
+
+    /**
+     * @return Collection<int, ReturnCase>
+     */
+    protected function resolveReturnCasesForOrder(MeliOrder $order): Collection
+    {
+        if (isset($this->preloadedData['returnCasesByOrderId'])) {
+            return $this->preloadedData['returnCasesByOrderId']->get($order->id, collect());
+        }
+
+        if (! Schema::hasTable('return_cases')) {
+            return collect();
+        }
+
+        $relations = ['items', 'movements'];
+        if (Schema::hasTable('return_case_item_inspections')) {
+            $relations[] = 'items.inspections';
+        }
+
+        return ReturnCase::query()->where('meli_order_id', $order->id)->with($relations)->get();
+    }
+
+    protected function resolveFinancialReconciliation(MeliOrder $order): ?MeliOrderFinancialReconciliation
+    {
+        if (isset($this->preloadedData['reconciliationsByOrderId'])) {
+            return $this->preloadedData['reconciliationsByOrderId']->get($order->id);
+        }
+
+        if (! Schema::hasTable('meli_order_financial_reconciliations')) {
+            return null;
+        }
+
+        return MeliOrderFinancialReconciliation::query()->where('meli_order_id', $order->id)->first();
+    }
+
+    protected function resolveOrderGrossSale(MeliOrder $order): float
+    {
+        $raw = is_array($order->raw) ? $order->raw : [];
+        $grossSale = (float) data_get($raw, 'total_amount', 0);
+        if ($grossSale <= 0 && $order->relationLoaded('items') && $order->items->isNotEmpty()) {
+            $grossSale = (float) $order->items->sum(fn (MeliOrderItem $i) => ((float) $i->unit_price) * ((int) $i->quantity));
+        }
+
+        return round(max(0.0, $grossSale), 2);
+    }
+
+    /**
+     * @return list<array{order_id:string,gross_sale:float}>
+     */
+    protected function sharedOrdersForShippingId(string $shippingId): array
+    {
+        if ($shippingId === '') {
+            return [];
+        }
+
+        if (isset($this->preloadedData['sharedOrdersByShippingId'][$shippingId])) {
+            return $this->preloadedData['sharedOrdersByShippingId'][$shippingId];
+        }
+
+        if (! Schema::hasColumn('meli_orders', 'shipping_id')) {
+            return [];
+        }
+
+        $siblings = MeliOrder::query()
+            ->where('shipping_id', $shippingId)
+            ->with('items:id,meli_order_id,quantity,unit_price')
+            ->get(['id', 'order_id', 'shipping_id', 'raw']);
+
+        $result = [];
+        foreach ($siblings as $sib) {
+            $result[] = [
+                'order_id' => (string) $sib->order_id,
+                'gross_sale' => $this->resolveOrderGrossSale($sib),
+            ];
+        }
+
+        return $result;
+    }
+
+    protected function sharedOrdersCountForShippingId(string $shippingId): int
+    {
+        $count = count($this->sharedOrdersForShippingId($shippingId));
+
+        return max(1, $count);
+    }
+
+    protected function resolveTaxProfileForOrder(MeliOrder $order): ?MeliAccountTaxProfile
+    {
+        $accountId = (int) ($order->meli_account_id ?? 0);
+        if ($accountId <= 0) {
+            return null;
+        }
+
+        if (isset($this->preloadedData['taxProfilesByAccountId'])) {
+            return $this->preloadedData['taxProfilesByAccountId']->get($accountId);
+        }
+
+        if (! Schema::hasTable('meli_account_tax_profiles')) {
+            return null;
+        }
+
+        return MeliAccountTaxProfile::query()->where('meli_account_id', $accountId)->first();
+    }
+
+    protected function resolveAccountNickname(MeliOrder $order): ?string
+    {
+        $accountId = (int) ($order->meli_account_id ?? 0);
+        if ($accountId <= 0) {
+            return null;
+        }
+
+        if (isset($this->preloadedData['meliAccountsById'])) {
+            $acc = $this->preloadedData['meliAccountsById']->get($accountId);
+            if ($acc) {
+                return $acc->nickname ?: ('Cuenta #'.$acc->id);
+            }
+        }
+
+        $acc = MeliAccount::query()->find($accountId, ['id', 'nickname']);
+
+        return $acc ? ($acc->nickname ?: ('Cuenta #'.$acc->id)) : null;
+    }
+
+    /**
+     * @return list<array{id:int,nickname:string,meli_user_id:string,is_default:bool,has_tax_profile:bool}>
+     */
+    public function listAvailableAccounts(): array
+    {
+        if (! Schema::hasTable('meli_accounts')) {
+            return [];
+        }
+
+        $hasTaxTable = Schema::hasTable('meli_account_tax_profiles');
+        $query = MeliAccount::query()->orderByDesc('is_default')->orderBy('nickname')->orderBy('id');
+        if ($hasTaxTable) {
+            $query->with('taxProfile');
+        }
+
+        return $query->get()->map(function (MeliAccount $acc) use ($hasTaxTable): array {
+            $profile = $hasTaxTable ? $acc->taxProfile : null;
+
+            return [
+                'id' => (int) $acc->id,
+                'nickname' => (string) ($acc->nickname ?: ('Cuenta #'.$acc->id)),
+                'meli_user_id' => (string) ($acc->meli_user_id ?? ''),
+                'is_default' => (bool) $acc->is_default,
+                'has_tax_profile' => (bool) ($profile && $profile->enabled),
+            ];
+        })->values()->all();
     }
 
     protected function extractSyscomIdFromSku(string $sku): ?string
@@ -1124,7 +1889,7 @@ class ProfitabilityService
         }
 
         $prefix = (string) config('syscom.sku_prefix', 'SYSCOM');
-        $pattern = '/^' . preg_quote($prefix, '/') . '-(\d+)(?:-(?:2|4))?$/i';
+        $pattern = '/^'.preg_quote($prefix, '/').'-(\d+)(?:-(?:2|4))?$/i';
         if (preg_match($pattern, $sku, $m)) {
             return (string) $m[1];
         }
@@ -1136,7 +1901,7 @@ class ProfitabilityService
     {
         $sku = trim($sku);
         $prefix = (string) config('syscom.sku_prefix', 'SYSCOM');
-        $pattern = '/^' . preg_quote($prefix, '/') . '-\d+-(2|4)$/i';
+        $pattern = '/^'.preg_quote($prefix, '/').'-\d+-(2|4)$/i';
         if (preg_match($pattern, $sku, $m)) {
             return (int) $m[1];
         }
@@ -1145,7 +1910,7 @@ class ProfitabilityService
     }
 
     /**
-     * Resuelve el tipo de cambio USD/MXN con protección de timeout y fallback seguro.
+     * Resuelve el tipo de cambio USD/MXN exclusivamente desde caché o fallback configurado (sin HTTP externo).
      */
     protected function resolveExchangeRate(): float
     {
@@ -1154,34 +1919,21 @@ class ProfitabilityService
         }
 
         try {
-            $cached = \Illuminate\Support\Facades\Cache::get('syscom_tipo_cambio');
+            $cached = Cache::get('syscom_tipo_cambio');
             if (is_numeric($cached) && (float) $cached > 0) {
                 $this->cachedExchangeRate = (float) $cached;
 
                 return $this->cachedExchangeRate;
             }
-
-            // Intentar convertir 1 USD de forma segura sin bloquear el hilo
-            $costMx = $this->syscomPricing->usdToMxnWithIva(1.0);
-            $iva = max(0.0, (float) config('syscom.iva_pct', 16));
-            $rate = $costMx / (1 + $iva / 100);
-            if ($rate > 10.0 && $rate < 40.0) {
-                $this->cachedExchangeRate = round($rate, 4);
-
-                return $this->cachedExchangeRate;
-            }
         } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::warning('SYSCOM tipo_cambio fallback en ProfitabilityService: ' . $e->getMessage());
+            Log::warning('SYSCOM tipo_cambio cache fallback en ProfitabilityService: '.$e->getMessage());
         }
 
-        $this->cachedExchangeRate = (float) config('syscom.tc_fallback', config('syscom.tipo_cambio_fallback', 20.0));
+        $this->cachedExchangeRate = (float) config('syscom.tc_fallback', config('syscom.tipo_cambio_fallback', 17.5));
 
         return $this->cachedExchangeRate;
     }
 
-    /**
-     * Convierte USD a MXN con IVA usando el tipo de cambio cacheado seguro sin llamadas bloqueantes a la API.
-     */
     protected function safeUsdToMxnWithIva(float $usd): float
     {
         if ($usd <= 0) {
@@ -1195,31 +1947,17 @@ class ProfitabilityService
     }
 
     /**
-     * Genera datos financieros seguros de contingencia si una orden individual falla por datos corruptos.
-     *
      * @return array<string, mixed>
      */
     protected function fallbackOrderProfitability(MeliOrder $order, float $fallbackFeePct = 15.0): array
     {
-        $grossSale = 0.0;
-        if ($order->relationLoaded('items')) {
-            $grossSale = (float) $order->items->sum(fn ($i) => ((float) $i->unit_price) * ((int) $i->quantity));
-        }
-        $grossSale = round($grossSale, 2);
-
+        $grossSale = $this->resolveOrderGrossSale($order);
         $meliFee = round($grossSale * ($fallbackFeePct / 100), 2);
-        $taxes = $this->resolveOrderTaxes($order, $grossSale);
-        $isrFee = $taxes['isr_fee'];
-        $ivaFee = $taxes['iva_fee'];
-        $taxesFee = $taxes['taxes_fee'];
-        $meliNetReceived = round($grossSale - $meliFee - $taxesFee, 2);
-        $meliNetReceivedPct = $grossSale > 0 ? round(($meliNetReceived / $grossSale) * 100, 2) : 0.0;
-
-        $productCost = round($grossSale * 0.75, 2);
-        $netProfit = round($meliNetReceived - $productCost, 2);
 
         return [
             'id' => $order->id,
+            'meli_account_id' => $order->meli_account_id !== null ? (int) $order->meli_account_id : null,
+            'account_nickname' => $this->resolveAccountNickname($order),
             'order_id' => (string) $order->order_id,
             'pack_id' => $order->pack_id ?: null,
             'display_id' => $order->display_id ?: (string) $order->order_id,
@@ -1231,26 +1969,63 @@ class ProfitabilityService
             'status' => $order->status ?? 'closed',
             'shipping_status' => $order->shipping_status ?? '—',
             'is_cancelled_or_returned' => false,
+            'return_financial_status' => null,
             'cancellation_reason' => null,
             'syscom_order_folio' => $order->syscom_order_folio,
-            'title' => $order->items->first()?->title ?? 'Pedido #' . $order->order_id,
+            'title' => $order->items->first()?->title ?? 'Pedido #'.$order->order_id,
             'sku' => $order->items->first()?->sku ?? '—',
             'quantity' => 1,
+            'physical_units' => 1,
             'gross_sale' => $grossSale,
-            'product_cost' => $productCost,
+            'product_cost' => null,
+            'cost_status' => 'unknown',
+            'cost_source' => 'fallback_error',
+            'cost_has_historical_evidence' => false,
+            'syscom_order_cancelled' => $order->syscom_order_cancelled_at !== null,
+            'syscom_original_cost' => null,
             'meli_fee' => $meliFee,
             'meli_fee_pct' => $grossSale > 0 ? round(($meliFee / $grossSale) * 100, 2) : 0.0,
-            'shipping_fee' => 0.0,
-            'isr_fee' => $isrFee,
-            'iva_fee' => $ivaFee,
-            'taxes_fee' => $taxesFee,
-            'meli_net_received' => $meliNetReceived,
-            'meli_net_received_pct' => $meliNetReceivedPct,
-            'total_deductions' => round($meliFee + $taxesFee + $productCost, 2),
+            'meli_fee_is_exact' => false,
+            'meli_fee_source' => $grossSale > 0 ? 'hypothesis_15pct' : 'unknown',
+            'meli_fee_is_hypothesis' => $grossSale > 0,
+            'meli_fee_label' => $grossSale > 0 ? ('Hipótesis '.round($fallbackFeePct, 2).'% (sin evidencia ML)') : 'Comisión desconocida',
+            'shipping_fee' => null,
+            'shipping_cost_status' => 'unknown',
+            'shipping_total_shipment_cost' => null,
+            'shipping_shared_orders_count' => 1,
+            'shipping_is_prorated' => false,
+            'isr_fee' => null,
+            'iva_fee' => null,
+            'taxes_fee' => null,
+            'tax_status' => 'unknown',
+            'tax_source' => 'fallback_error',
+            'meli_net_received' => null,
+            'meli_net_received_pct' => null,
+            'operating_profit_estimated' => null,
+            'operating_margin_pct' => null,
+            'total_deductions' => null,
             'net_sale' => $grossSale,
-            'net_profit' => $netProfit,
-            'profit_margin_pct' => $grossSale > 0 ? round(($netProfit / $grossSale) * 100, 2) : 0.0,
+            'net_profit' => null,
+            'profit_margin_pct' => null,
+            'is_pending_reconciliation' => true,
             'has_syscom_raw' => false,
+            'commission_original' => null,
+            'commission_bonus' => null,
+            'commission_net' => null,
+            'shipping_outbound' => null,
+            'shipping_bonus' => null,
+            'shipping_return_informed' => null,
+            'shipping_return_reconciled' => null,
+            'tax_iva_original' => null,
+            'tax_iva_refunded' => null,
+            'tax_isr_original' => null,
+            'tax_isr_refunded' => null,
+            'return_status' => 'none',
+            'money_status' => null,
+            'reconciliation_status' => 'pending',
+            'has_cross_month_adjustments' => false,
+            'unclassified_events_count' => 0,
+            'has_incomplete_source_data' => true,
         ];
     }
 
@@ -1258,7 +2033,6 @@ class ProfitabilityService
     {
         $syscomId = $this->extractSyscomIdFromSku($sku);
 
-        // 1. Buscar en datos precargados en lote
         if ($syscomId !== null && isset($this->preloadedData['syscomProductsBySyscomId'])) {
             $p = $this->preloadedData['syscomProductsBySyscomId']->get($syscomId);
             if ($p) {
@@ -1283,7 +2057,6 @@ class ProfitabilityService
             }
         }
 
-        // 2. Fallback con caché en memoria individual
         $cacheKey = "syscom:{$sku}:{$mlm}";
         if (array_key_exists($cacheKey, $this->syscomProductCache)) {
             return $this->syscomProductCache[$cacheKey];
@@ -1312,32 +2085,74 @@ class ProfitabilityService
         return $prod;
     }
 
+    protected function findProductoCompuesto(string $sku, string $mlm): ?ProductoCompuesto
+    {
+        $skuKey = mb_strtoupper(trim($sku));
+        $mlmKey = mb_strtoupper(trim($mlm));
+
+        if ($mlmKey !== '' && isset($this->preloadedData['compuestosByMlm'])) {
+            $matches = $this->preloadedData['compuestosByMlm']->get($mlmKey);
+            if ($matches instanceof Collection && $matches->isNotEmpty()) {
+                return $matches->first();
+            }
+        }
+
+        if ($skuKey !== '' && isset($this->preloadedData['compuestosBySku'])) {
+            $matches = $this->preloadedData['compuestosBySku']->get($skuKey);
+            if ($matches instanceof Collection && $matches->isNotEmpty()) {
+                return $matches->first();
+            }
+        }
+
+        $cacheKey = "compuesto:{$skuKey}:{$mlmKey}";
+        if (array_key_exists($cacheKey, $this->compuestoCache)) {
+            return $this->compuestoCache[$cacheKey];
+        }
+
+        $compuesto = null;
+        if ($mlm !== '') {
+            $compuesto = ProductoCompuesto::query()->where('MLM', $mlm)->with('llanta')->first();
+        }
+
+        if (! $compuesto && $sku !== '') {
+            $compuesto = ProductoCompuesto::query()->where('sku', $sku)->with('llanta')->first();
+        }
+
+        $this->compuestoCache[$cacheKey] = $compuesto;
+
+        return $compuesto;
+    }
+
     protected function findLlanta(string $sku, string $mlm): ?Llanta
     {
-        // 1. Buscar en datos precargados en lote
-        if ($sku !== '' && isset($this->preloadedData['llantasBySku'])) {
-            $l = $this->preloadedData['llantasBySku']->get($sku);
-            if ($l) {
-                return $l;
+        $skuKey = mb_strtoupper(trim($sku));
+        $mlmKey = mb_strtoupper(trim($mlm));
+
+        if ($skuKey !== '' && isset($this->preloadedData['llantasBySku'])) {
+            $matches = $this->preloadedData['llantasBySku']->get($skuKey);
+            if ($matches instanceof Collection && $matches->isNotEmpty()) {
+                return $matches->first();
             }
         }
 
-        if ($sku !== '' && isset($this->preloadedData['llantaAliasBySku'])) {
-            $alias = $this->preloadedData['llantaAliasBySku']->get($sku);
-            if ($alias && $alias->llanta) {
-                return $alias->llanta;
+        if ($skuKey !== '' && isset($this->preloadedData['llantaAliasBySku'])) {
+            $matches = $this->preloadedData['llantaAliasBySku']->get($skuKey);
+            if ($matches instanceof Collection && $matches->isNotEmpty()) {
+                $first = $matches->first(fn (LlantaSkuAlias $a) => $a->llanta !== null);
+                if ($first?->llanta) {
+                    return $first->llanta;
+                }
             }
         }
 
-        if ($mlm !== '' && isset($this->preloadedData['llantasByMlm'])) {
-            $l = $this->preloadedData['llantasByMlm']->get($mlm);
-            if ($l) {
-                return $l;
+        if ($mlmKey !== '' && isset($this->preloadedData['llantasByMlm'])) {
+            $matches = $this->preloadedData['llantasByMlm']->get($mlmKey);
+            if ($matches instanceof Collection && $matches->isNotEmpty()) {
+                return $matches->first();
             }
         }
 
-        // 2. Fallback con caché en memoria individual
-        $cacheKey = "llanta:{$sku}:{$mlm}";
+        $cacheKey = "llanta:{$skuKey}:{$mlmKey}";
         if (array_key_exists($cacheKey, $this->llantaCache)) {
             return $this->llantaCache[$cacheKey];
         }
@@ -1345,6 +2160,11 @@ class ProfitabilityService
         $llanta = null;
         if ($sku !== '') {
             $llanta = Llanta::query()->where('sku', $sku)->first();
+        }
+
+        if (! $llanta && $sku !== '') {
+            $alias = LlantaSkuAlias::query()->where('sku_alias', $sku)->with('llanta')->first();
+            $llanta = $alias?->llanta;
         }
 
         if (! $llanta && $mlm !== '') {
@@ -1356,8 +2176,226 @@ class ProfitabilityService
         return $llanta;
     }
 
+    protected function hasAccountScopedLlantaPublication(MeliOrder $order, string $mlm): bool
+    {
+        $accountId = (int) ($order->meli_account_id ?? 0);
+        $mlmNorm = mb_strtoupper(trim($mlm));
+        if ($accountId <= 0 || $mlmNorm === '') {
+            return false;
+        }
+
+        if (isset($this->preloadedData['meliPubsByAccountAndMlm'])) {
+            $pubs = $this->preloadedData['meliPubsByAccountAndMlm']->get($accountId.'|'.$mlmNorm);
+
+            return $pubs instanceof Collection && $pubs->contains(fn (MeliPublication $p) => $p->llanta !== null);
+        }
+
+        return MeliPublication::query()
+            ->where('meli_account_id', $accountId)
+            ->where('mlm', $mlm)
+            ->whereHas('llanta')
+            ->exists();
+    }
+
     /**
-     * @param Collection<int, array<string, mixed>> $orders
+     * Corrección A (PASO 5.3): Resolución estricta de entidad de llanta (compuesto o individual)
+     * por SKU, alias, MLM y meli_publications acotado por meli_account_id, con detección de
+     * conflictos entre identificadores y ambigüedad múltiple.
+     *
+     * @return array{
+     *   status: 'resolved'|'conflict'|'ambiguous'|'not_found',
+     *   entity_type: 'compuesto'|'llanta'|null,
+     *   compuesto: ?ProductoCompuesto,
+     *   llanta: ?Llanta,
+     *   source: string
+     * }
+     */
+    protected function resolveTireEntityStrictly(MeliOrder $order, string $sku, string $mlm): array
+    {
+        $skuTrim = trim($sku);
+        $mlmTrim = trim($mlm);
+        $skuKey = mb_strtoupper($skuTrim);
+        $mlmKey = mb_strtoupper($mlmTrim);
+        $accountId = (int) ($order->meli_account_id ?? 0);
+
+        // 1. Recolectar candidatos de ProductoCompuesto (MLM y SKU)
+        $compuestosByMlm = collect();
+        if ($mlmKey !== '') {
+            $compuestosByMlm = isset($this->preloadedData['compuestosByMlm'])
+                ? ($this->preloadedData['compuestosByMlm']->get($mlmKey) ?? collect())
+                : ProductoCompuesto::query()->where('MLM', $mlmTrim)->with('llanta')->get();
+        }
+
+        $compuestosBySku = collect();
+        if ($skuKey !== '') {
+            $compuestosBySku = isset($this->preloadedData['compuestosBySku'])
+                ? ($this->preloadedData['compuestosBySku']->get($skuKey) ?? collect())
+                : ProductoCompuesto::query()->where('sku', $skuTrim)->with('llanta')->get();
+        }
+
+        $compMlmIds = $compuestosByMlm->pluck('id')->unique()->values();
+        $compSkuIds = $compuestosBySku->pluck('id')->unique()->values();
+
+        if ($compMlmIds->count() > 1 || $compSkuIds->count() > 1) {
+            return [
+                'status' => 'ambiguous',
+                'entity_type' => null,
+                'compuesto' => null,
+                'llanta' => null,
+                'source' => 'llanta_compuesto_ambiguous',
+            ];
+        }
+
+        $matchedCompMlm = $compuestosByMlm->first();
+        $matchedCompSku = $compuestosBySku->first();
+        if ($matchedCompMlm && $matchedCompSku && (int) $matchedCompMlm->id !== (int) $matchedCompSku->id) {
+            return [
+                'status' => 'conflict',
+                'entity_type' => null,
+                'compuesto' => null,
+                'llanta' => null,
+                'source' => 'llanta_compuesto_sku_mlm_conflict',
+            ];
+        }
+        $matchedCompuesto = $matchedCompMlm ?? $matchedCompSku;
+
+        // 2. Recolectar candidatos de Llanta (SKU, alias, MLM y meli_publications acotado por cuenta)
+        $llantasBySku = collect();
+        if ($skuKey !== '') {
+            $llantasBySku = isset($this->preloadedData['llantasBySku'])
+                ? ($this->preloadedData['llantasBySku']->get($skuKey) ?? collect())
+                : Llanta::query()->where('sku', $skuTrim)->get();
+        }
+
+        $aliasesBySku = collect();
+        if ($skuKey !== '') {
+            $aliasesBySku = isset($this->preloadedData['llantaAliasBySku'])
+                ? ($this->preloadedData['llantaAliasBySku']->get($skuKey) ?? collect())
+                : LlantaSkuAlias::query()->where('sku_alias', $skuTrim)->with('llanta')->get();
+        }
+        $llantasByAlias = $aliasesBySku->map(fn (LlantaSkuAlias $a) => $a->llanta)->filter()->unique('id')->values();
+
+        $llantasByMlm = collect();
+        if ($mlmKey !== '') {
+            $llantasByMlm = isset($this->preloadedData['llantasByMlm'])
+                ? ($this->preloadedData['llantasByMlm']->get($mlmKey) ?? collect())
+                : Llanta::query()->where('MLM', $mlmTrim)->get();
+        }
+
+        $llantasByPub = collect();
+        if ($mlmKey !== '' && $accountId > 0) {
+            $pubs = isset($this->preloadedData['meliPubsByAccountAndMlm'])
+                ? ($this->preloadedData['meliPubsByAccountAndMlm']->get($accountId.'|'.$mlmKey) ?? collect())
+                : MeliPublication::query()
+                    ->where('meli_account_id', $accountId)
+                    ->where('mlm', $mlmTrim)
+                    ->with('llanta')
+                    ->get();
+            $llantasByPub = $pubs->map(fn (MeliPublication $p) => $p->llanta)->filter()->unique('id')->values();
+        }
+
+        // 3. Verificar ambigüedad dentro de cada señal individual
+        if ($llantasBySku->pluck('id')->unique()->count() > 1) {
+            return ['status' => 'ambiguous', 'entity_type' => null, 'compuesto' => null, 'llanta' => null, 'source' => 'llanta_sku_ambiguous'];
+        }
+        if ($llantasByAlias->count() > 1) {
+            return ['status' => 'ambiguous', 'entity_type' => null, 'compuesto' => null, 'llanta' => null, 'source' => 'llanta_alias_ambiguous'];
+        }
+        if ($llantasByMlm->pluck('id')->unique()->count() > 1) {
+            return ['status' => 'ambiguous', 'entity_type' => null, 'compuesto' => null, 'llanta' => null, 'source' => 'llanta_mlm_ambiguous'];
+        }
+        if ($llantasByPub->count() > 1) {
+            return ['status' => 'ambiguous', 'entity_type' => null, 'compuesto' => null, 'llanta' => null, 'source' => 'llanta_publication_ambiguous'];
+        }
+
+        $lSku = $llantasBySku->first();
+        $lAlias = $llantasByAlias->first();
+        $lMlm = $llantasByMlm->first();
+        $lPub = $llantasByPub->first();
+
+        $llantaCandidates = collect([$lSku, $lAlias, $lMlm, $lPub])->filter()->unique('id')->values();
+
+        // 4. Conflicto compuesto vs llanta individual
+        if ($matchedCompuesto !== null && $llantaCandidates->isNotEmpty()) {
+            return [
+                'status' => 'conflict',
+                'entity_type' => null,
+                'compuesto' => null,
+                'llanta' => null,
+                'source' => 'llanta_individual_vs_compuesto_conflict',
+            ];
+        }
+
+        if ($matchedCompuesto !== null) {
+            return [
+                'status' => 'resolved',
+                'entity_type' => 'compuesto',
+                'compuesto' => $matchedCompuesto,
+                'llanta' => null,
+                'source' => $matchedCompMlm ? 'llanta_compuesto_mlm' : 'llanta_compuesto_sku',
+            ];
+        }
+
+        // 5. Conflicto entre señales de llanta individual (ej. SKU apunta a Llanta A y MLM/publicación a Llanta B)
+        if ($llantaCandidates->count() > 1) {
+            return [
+                'status' => 'conflict',
+                'entity_type' => null,
+                'compuesto' => null,
+                'llanta' => null,
+                'source' => 'llanta_sku_mlm_conflict',
+            ];
+        }
+
+        if ($llantaCandidates->count() === 1) {
+            $llanta = $llantaCandidates->first();
+            $source = match (true) {
+                $lSku !== null => 'llanta_catalog_sku',
+                $lAlias !== null => 'llanta_catalog_alias',
+                $lMlm !== null => 'llanta_catalog_mlm',
+                default => 'llanta_meli_publication_account',
+            };
+
+            return [
+                'status' => 'resolved',
+                'entity_type' => 'llanta',
+                'compuesto' => null,
+                'llanta' => $llanta,
+                'source' => $source,
+            ];
+        }
+
+        return [
+            'status' => 'not_found',
+            'entity_type' => null,
+            'compuesto' => null,
+            'llanta' => null,
+            'source' => 'llanta_unknown',
+        ];
+    }
+
+    /**
+     * Suma una métrica nullable sobre órdenes activas sin presentar desconocidos como $0.00.
+     * Si existen órdenes activas y ninguna tiene dato conocido, devuelve null.
+     *
+     * @param  Collection<int, array<string, mixed>>  $orders
+     */
+    protected function sumNullableMetric(Collection $orders, string $field): ?float
+    {
+        if ($orders->isEmpty()) {
+            return 0.0;
+        }
+
+        $known = $orders->filter(fn (array $o): bool => $o[$field] !== null);
+        if ($known->isEmpty()) {
+            return null;
+        }
+
+        return round((float) $known->sum($field), 2);
+    }
+
+    /**
+     * @param  Collection<int, array<string, mixed>>  $orders
      * @return array<string, mixed>
      */
     protected function aggregateMetrics(Collection $orders, float $commissionPct, string $commissionBase): array
@@ -1365,32 +2403,93 @@ class ProfitabilityService
         $totalOrders = $orders->count();
         $cancelledOrders = $orders->filter(fn (array $o) => $o['is_cancelled_or_returned']);
         $deliveredOrders = $orders->filter(fn (array $o) => ! $o['is_cancelled_or_returned']);
+        $deliveredCount = $deliveredOrders->count();
 
-        $grossSalesTotal = round($orders->sum('gross_sale'), 2);
-        $returnsAmountTotal = round($cancelledOrders->sum('gross_sale'), 2);
-        $netSalesTotal = round($deliveredOrders->sum('gross_sale'), 2);
+        $grossSalesTotal = round((float) $orders->sum('gross_sale'), 2);
+        $returnsAmountTotal = round((float) $cancelledOrders->sum('gross_sale'), 2);
+        $netSalesTotal = round((float) $deliveredOrders->sum('gross_sale'), 2);
 
-        $productCostTotal = round($deliveredOrders->sum('product_cost'), 2);
-        $meliFeesTotal = round($deliveredOrders->sum('meli_fee'), 2);
-        $shippingFeesTotal = round($deliveredOrders->sum('shipping_fee'), 2);
-        $isrFeesTotal = round($deliveredOrders->sum('isr_fee'), 2);
-        $ivaFeesTotal = round($deliveredOrders->sum('iva_fee'), 2);
-        $taxesFeesTotal = round($deliveredOrders->sum('taxes_fee'), 2);
-        $meliNetReceivedTotal = round($deliveredOrders->sum('meli_net_received'), 2);
-        $meliNetReceivedPct = $netSalesTotal > 0 ? round(($meliNetReceivedTotal / $netSalesTotal) * 100, 2) : 0.0;
-        $totalDeductions = round($productCostTotal + $meliFeesTotal + $shippingFeesTotal + $taxesFeesTotal, 2);
+        $productCostTotal = $this->sumNullableMetric($deliveredOrders, 'product_cost');
+        $meliFeesTotal = round((float) $deliveredOrders->sum('meli_fee'), 2);
+        $shippingFeesTotal = $this->sumNullableMetric($deliveredOrders, 'shipping_fee');
+        $isrFeesTotal = $this->sumNullableMetric($deliveredOrders, 'isr_fee');
+        $ivaFeesTotal = $this->sumNullableMetric($deliveredOrders, 'iva_fee');
+        $taxesFeesTotal = $this->sumNullableMetric($deliveredOrders, 'taxes_fee');
+        $meliNetReceivedTotal = $this->sumNullableMetric($deliveredOrders, 'meli_net_received');
 
-        $netProfitTotal = round($deliveredOrders->sum('net_profit'), 2);
-        $overallMarginPct = $netSalesTotal > 0 ? round(($netProfitTotal / $netSalesTotal) * 100, 2) : 0.0;
+        $knownMeliNetSales = round((float) $deliveredOrders->filter(fn (array $o): bool => $o['meli_net_received'] !== null)->sum('gross_sale'), 2);
+        $meliNetReceivedPct = ($meliNetReceivedTotal !== null && $knownMeliNetSales > 0)
+            ? round(($meliNetReceivedTotal / $knownMeliNetSales) * 100, 2)
+            : null;
 
-        // Cálculo de Comisión Propuesta para el usuario
-        $baseAmount = $commissionBase === 'sales' ? $netSalesTotal : max(0, $netProfitTotal);
+        $operatingProfitTotal = $this->sumNullableMetric($deliveredOrders, 'operating_profit_estimated');
+        $knownOperatingSales = round((float) $deliveredOrders->filter(fn (array $o): bool => $o['operating_profit_estimated'] !== null)->sum('gross_sale'), 2);
+        $operatingMarginPct = ($operatingProfitTotal !== null && $knownOperatingSales > 0)
+            ? round(($operatingProfitTotal / $knownOperatingSales) * 100, 2)
+            : null;
+
+        $totalDeductions = ($productCostTotal !== null && $shippingFeesTotal !== null && $taxesFeesTotal !== null)
+            ? round($productCostTotal + $meliFeesTotal + $shippingFeesTotal + $taxesFeesTotal, 2)
+            : null;
+
+        $netProfitTotal = $this->sumNullableMetric($deliveredOrders, 'net_profit');
+        $knownProfitSales = round((float) $deliveredOrders->filter(fn (array $o): bool => $o['net_profit'] !== null)->sum('gross_sale'), 2);
+        $overallMarginPct = ($netProfitTotal !== null && $knownProfitSales > 0)
+            ? round(($netProfitTotal / $knownProfitSales) * 100, 2)
+            : null;
+
+        $costUnknownCount = $deliveredOrders->filter(fn (array $o) => $o['cost_status'] === 'unknown')->count();
+        $shippingUnknownCount = $deliveredOrders->filter(fn (array $o) => $o['shipping_cost_status'] === 'unknown')->count();
+        $taxesUnknownCount = $deliveredOrders->filter(fn (array $o) => $o['tax_status'] === 'unknown')->count();
+
+        $dataQuality = [
+            'cost_confirmed_count' => $deliveredOrders->filter(fn (array $o) => $o['cost_status'] === 'confirmed')->count(),
+            'cost_estimated_count' => $deliveredOrders->filter(fn (array $o) => $o['cost_status'] === 'estimated')->count(),
+            'cost_unknown_count' => $costUnknownCount,
+            'shipping_confirmed_count' => $deliveredOrders->filter(fn (array $o) => in_array($o['shipping_cost_status'], ['confirmed_billing', 'confirmed_api', 'confirmed_payload', 'confirmed_zero'], true))->count(),
+            'shipping_estimated_count' => $deliveredOrders->filter(fn (array $o) => $o['shipping_cost_status'] === 'estimated')->count(),
+            'shipping_unknown_count' => $shippingUnknownCount,
+            'taxes_real_count' => $deliveredOrders->filter(fn (array $o) => $o['tax_status'] === 'real')->count(),
+            'taxes_estimated_count' => $deliveredOrders->filter(fn (array $o) => in_array($o['tax_status'], ['estimated_profile', 'confirmed_zero_profile'], true))->count(),
+            'taxes_unknown_count' => $taxesUnknownCount,
+            'pending_reconciliation_count' => $orders->filter(fn (array $o) => $o['is_pending_reconciliation'])->count(),
+            'cancelled_returned_pending_count' => $cancelledOrders->count(),
+            'missing_historical_cost_snapshot_count' => $deliveredOrders->filter(fn (array $o) => ! $o['cost_has_historical_evidence'])->count(),
+            'hypothesis_fee_orders_count' => $orders->filter(fn (array $o) => (bool) ($o['meli_fee_is_hypothesis'] ?? false))->count(),
+            'ledger_reconciled_count' => $orders->filter(fn (array $o) => ($o['reconciliation_status'] ?? 'pending') === 'platform_reconciled')->count(),
+            'ledger_unclassified_events_orders_count' => $orders->filter(fn (array $o) => (int) ($o['unclassified_events_count'] ?? 0) > 0)->count(),
+            'ledger_cross_month_orders_count' => $orders->filter(fn (array $o) => (bool) ($o['has_cross_month_adjustments'] ?? false))->count(),
+            'ledger_return_pending_physical_count' => $orders->filter(fn (array $o) => ($o['reconciliation_status'] ?? 'pending') === 'return_pending_physical')->count(),
+            'ledger_disputed_count' => $orders->filter(fn (array $o) => ($o['reconciliation_status'] ?? 'pending') === 'disputed')->count(),
+            'total_product_cost_is_partial' => $deliveredCount > 0 && $costUnknownCount > 0,
+            'total_shipping_fees_is_partial' => $deliveredCount > 0 && $shippingUnknownCount > 0,
+            'total_taxes_fees_is_partial' => $deliveredCount > 0 && $taxesUnknownCount > 0,
+            'total_net_profit_is_partial' => $deliveredCount > 0 && ($costUnknownCount > 0 || $shippingUnknownCount > 0 || $taxesUnknownCount > 0),
+        ];
+
+        $ledgerTotals = [
+            'commission_original' => $this->sumNullableMetric($orders, 'commission_original'),
+            'commission_bonus' => $this->sumNullableMetric($orders, 'commission_bonus'),
+            'commission_net' => $this->sumNullableMetric($orders, 'commission_net'),
+            'shipping_outbound' => $this->sumNullableMetric($orders, 'shipping_outbound'),
+            'shipping_bonus' => $this->sumNullableMetric($orders, 'shipping_bonus'),
+            'shipping_return_informed' => $this->sumNullableMetric($orders, 'shipping_return_informed'),
+            'shipping_return_reconciled' => $this->sumNullableMetric($orders, 'shipping_return_reconciled'),
+            'tax_iva_original' => $this->sumNullableMetric($orders, 'tax_iva_original'),
+            'tax_iva_refunded' => $this->sumNullableMetric($orders, 'tax_iva_refunded'),
+            'tax_isr_original' => $this->sumNullableMetric($orders, 'tax_isr_original'),
+            'tax_isr_refunded' => $this->sumNullableMetric($orders, 'tax_isr_refunded'),
+        ];
+
+        $netProfitForSim = (float) ($netProfitTotal ?? 0.0);
+        $baseAmount = $commissionBase === 'sales' ? $netSalesTotal : max(0, $netProfitForSim);
         $userCommission = round($baseAmount * ($commissionPct / 100), 2);
-        $companyProfit = round($netProfitTotal - $userCommission, 2);
+        $companyProfit = round($netProfitForSim - $userCommission, 2);
 
         return [
+            'is_estimated_mode' => true,
             'total_orders_count' => $totalOrders,
-            'delivered_orders_count' => $deliveredOrders->count(),
+            'delivered_orders_count' => $deliveredCount,
             'cancelled_returned_count' => $cancelledOrders->count(),
             'total_sales_gross' => $grossSalesTotal,
             'total_returns_amount' => $returnsAmountTotal,
@@ -1403,22 +2502,26 @@ class ProfitabilityService
             'total_taxes_fees' => $taxesFeesTotal,
             'total_meli_net_received' => $meliNetReceivedTotal,
             'meli_net_received_pct' => $meliNetReceivedPct,
+            'total_operating_profit_estimated' => $operatingProfitTotal,
+            'operating_margin_pct' => $operatingMarginPct,
             'total_deductions' => $totalDeductions,
             'total_net_profit' => $netProfitTotal,
             'profit_margin_pct' => $overallMarginPct,
+            'data_quality' => $dataQuality,
+            'ledger' => $ledgerTotals,
             'commission' => [
                 'rate_pct' => $commissionPct,
                 'base' => $commissionBase,
-                'base_label' => $commissionBase === 'sales' ? 'Venta Neta' : 'Ganancia Neta Real',
+                'base_label' => $commissionBase === 'sales' ? 'Venta Neta' : 'Flujo Neto Estimado (sin conciliar)',
                 'user_amount' => $userCommission,
                 'company_amount' => $companyProfit,
-                'company_share_pct' => $netProfitTotal > 0 ? round(($companyProfit / $netProfitTotal) * 100, 2) : 100.0,
+                'company_share_pct' => $netProfitForSim > 0 ? round(($companyProfit / $netProfitForSim) * 100, 2) : 100.0,
             ],
         ];
     }
 
     /**
-     * @param Collection<int, array<string, mixed>> $orders
+     * @param  Collection<int, array<string, mixed>>  $orders
      * @return array<string, mixed>
      */
     protected function aggregateChannelMetrics(Collection $orders): array
@@ -1427,15 +2530,18 @@ class ProfitabilityService
         $cancelled = $orders->filter(fn (array $o) => $o['is_cancelled_or_returned']);
         $active = $orders->filter(fn (array $o) => ! $o['is_cancelled_or_returned']);
 
-        $gross = round($orders->sum('gross_sale'), 2);
-        $returns = round($cancelled->sum('gross_sale'), 2);
-        $netSales = round($active->sum('gross_sale'), 2);
-        $cost = round($active->sum('product_cost'), 2);
-        $fees = round($active->sum('meli_fee') + $active->sum('shipping_fee'), 2);
-        $taxes = round($active->sum('taxes_fee'), 2);
-        $meliReceived = round($active->sum('meli_net_received'), 2);
-        $profit = round($active->sum('net_profit'), 2);
-        $margin = $netSales > 0 ? round(($profit / $netSales) * 100, 2) : 0.0;
+        $gross = round((float) $orders->sum('gross_sale'), 2);
+        $returns = round((float) $cancelled->sum('gross_sale'), 2);
+        $netSales = round((float) $active->sum('gross_sale'), 2);
+        $cost = $this->sumNullableMetric($active, 'product_cost');
+        $shipping = $this->sumNullableMetric($active, 'shipping_fee');
+        $fees = $shipping !== null ? round((float) $active->sum('meli_fee') + $shipping, 2) : null;
+        $taxes = $this->sumNullableMetric($active, 'taxes_fee');
+        $meliReceived = $this->sumNullableMetric($active, 'meli_net_received');
+        $operatingProfit = $this->sumNullableMetric($active, 'operating_profit_estimated');
+        $profit = $this->sumNullableMetric($active, 'net_profit');
+        $knownProfitSales = round((float) $active->filter(fn (array $o): bool => $o['net_profit'] !== null)->sum('gross_sale'), 2);
+        $margin = ($profit !== null && $knownProfitSales > 0) ? round(($profit / $knownProfitSales) * 100, 2) : null;
 
         return [
             'total_orders' => $total,
@@ -1448,14 +2554,13 @@ class ProfitabilityService
             'fees_and_shipping' => $fees,
             'taxes_fees' => $taxes,
             'meli_net_received' => $meliReceived,
+            'operating_profit_estimated' => $operatingProfit,
             'net_profit' => $profit,
             'margin_pct' => $margin,
         ];
     }
 
     /**
-     * Escenarios precalculados (ej. 3%, 5%, 8%, 10%, 12%, 15%, 20%) para presentar al jefe.
-     *
      * @return array<int, array<string, mixed>>
      */
     protected function calculateCommissionScenarios(float $netProfit, float $netSales): array
@@ -1487,9 +2592,7 @@ class ProfitabilityService
     }
 
     /**
-     * Agrupa las ventas y ganancias por día para la gráfica temporal.
-     *
-     * @param Collection<int, array<string, mixed>> $orders
+     * @param  Collection<int, array<string, mixed>>  $orders
      * @return array<int, array<string, mixed>>
      */
     protected function buildTimeline(Collection $orders, Carbon $start, Carbon $end): array
@@ -1508,10 +2611,10 @@ class ProfitabilityService
             $timeline[] = [
                 'date' => $cursor->format('d/m'),
                 'date_full' => $dateKey,
-                'sales' => round($dayDelivered->sum('gross_sale'), 2),
-                'returns' => round($dayCancelled->sum('gross_sale'), 2),
-                'cost' => round($dayDelivered->sum('product_cost'), 2),
-                'profit' => round($dayDelivered->sum('net_profit'), 2),
+                'sales' => round((float) $dayDelivered->sum('gross_sale'), 2),
+                'returns' => round((float) $dayCancelled->sum('gross_sale'), 2),
+                'cost' => round((float) $dayDelivered->sum(fn (array $o) => (float) ($o['product_cost'] ?? 0)), 2),
+                'profit' => round((float) $dayDelivered->sum(fn (array $o) => (float) ($o['net_profit'] ?? 0)), 2),
                 'orders_count' => $dayOrders->count(),
             ];
 
@@ -1522,7 +2625,7 @@ class ProfitabilityService
     }
 
     /**
-     * @param array<string, mixed> $filters
+     * @param  array<string, mixed>  $filters
      * @return array{0: Carbon, 1: Carbon, 2: string}
      */
     protected function resolveDateRange(array $filters): array
@@ -1533,17 +2636,17 @@ class ProfitabilityService
             'hoy' => [
                 now()->startOfDay(),
                 now()->endOfDay(),
-                'Hoy (' . now()->format('d/m/Y') . ')',
+                'Hoy ('.now()->format('d/m/Y').')',
             ],
             'esta_semana' => [
                 now()->startOfWeek(),
                 now()->endOfWeek(),
-                'Esta semana (' . now()->startOfWeek()->format('d/m') . ' - ' . now()->endOfWeek()->format('d/m') . ')',
+                'Esta semana ('.now()->startOfWeek()->format('d/m').' - '.now()->endOfWeek()->format('d/m').')',
             ],
             'mes_pasado' => [
                 now()->subMonth()->startOfMonth(),
                 now()->subMonth()->endOfMonth(),
-                'Mes pasado (' . now()->subMonth()->translatedFormat('F Y') . ')',
+                'Mes pasado ('.now()->subMonth()->translatedFormat('F Y').')',
             ],
             'ultimos_30' => [
                 now()->subDays(29)->startOfDay(),
@@ -1558,7 +2661,7 @@ class ProfitabilityService
             'anio_actual' => [
                 now()->startOfYear(),
                 now()->endOfYear(),
-                'Año ' . now()->year,
+                'Año '.now()->year,
             ],
             'custom' => [
                 ! empty($filters['from']) ? Carbon::parse($filters['from'])->startOfDay() : now()->startOfMonth(),
@@ -1568,15 +2671,33 @@ class ProfitabilityService
             default => [
                 now()->startOfMonth(),
                 now()->endOfMonth(),
-                'Este mes (' . now()->translatedFormat('F Y') . ')',
+                'Este mes ('.now()->translatedFormat('F Y').')',
             ],
         };
     }
 
+    protected function normalizeAccountFilter(mixed $value): string
+    {
+        $trimmed = trim((string) ($value ?? 'all'));
+        if ($trimmed === '' || $trimmed === 'all') {
+            return 'all';
+        }
+
+        return ctype_digit($trimmed) && (int) $trimmed > 0 ? $trimmed : 'all';
+    }
+
+    protected function resetRuntimeCaches(): void
+    {
+        $this->llantaCache = [];
+        $this->compuestoCache = [];
+        $this->syscomProductCache = [];
+        $this->orderChannelCache = [];
+        $this->preloadedData = [];
+        $this->cachedExchangeRate = null;
+    }
+
     /**
-     * Resumen seguro de contingencia con métricas en cero en caso de fallo crítico en la consulta.
-     *
-     * @param array<string, mixed> $filters
+     * @param  array<string, mixed>  $filters
      * @return array<string, mixed>
      */
     public function getEmptySummary(array $filters = [], string $errorMessage = ''): array
@@ -1585,6 +2706,7 @@ class ProfitabilityService
 
         return [
             'metrics' => [
+                'is_estimated_mode' => true,
                 'total_orders_count' => 0,
                 'delivered_orders_count' => 0,
                 'cancelled_returned_count' => 0,
@@ -1599,13 +2721,48 @@ class ProfitabilityService
                 'total_taxes_fees' => 0.0,
                 'total_meli_net_received' => 0.0,
                 'meli_net_received_pct' => 0.0,
+                'total_operating_profit_estimated' => 0.0,
+                'operating_margin_pct' => 0.0,
                 'total_deductions' => 0.0,
                 'total_net_profit' => 0.0,
                 'profit_margin_pct' => 0.0,
+                'data_quality' => [
+                    'cost_confirmed_count' => 0,
+                    'cost_estimated_count' => 0,
+                    'cost_unknown_count' => 0,
+                    'shipping_confirmed_count' => 0,
+                    'shipping_estimated_count' => 0,
+                    'shipping_unknown_count' => 0,
+                    'taxes_real_count' => 0,
+                    'taxes_estimated_count' => 0,
+                    'taxes_unknown_count' => 0,
+                    'pending_reconciliation_count' => 0,
+                    'cancelled_returned_pending_count' => 0,
+                    'missing_historical_cost_snapshot_count' => 0,
+                    'hypothesis_fee_orders_count' => 0,
+                    'ledger_reconciled_count' => 0,
+                    'ledger_unclassified_events_orders_count' => 0,
+                    'ledger_cross_month_orders_count' => 0,
+                    'ledger_return_pending_physical_count' => 0,
+                    'ledger_disputed_count' => 0,
+                ],
+                'ledger' => [
+                    'commission_original' => null,
+                    'commission_bonus' => null,
+                    'commission_net' => null,
+                    'shipping_outbound' => null,
+                    'shipping_bonus' => null,
+                    'shipping_return_informed' => null,
+                    'shipping_return_reconciled' => null,
+                    'tax_iva_original' => null,
+                    'tax_iva_refunded' => null,
+                    'tax_isr_original' => null,
+                    'tax_isr_refunded' => null,
+                ],
                 'commission' => [
                     'rate_pct' => (float) ($filters['commission_pct'] ?? 10.0),
                     'base' => $filters['commission_base'] ?? 'profit',
-                    'base_label' => ($filters['commission_base'] ?? 'profit') === 'sales' ? 'Venta Neta' : 'Ganancia Neta Real',
+                    'base_label' => ($filters['commission_base'] ?? 'profit') === 'sales' ? 'Venta Neta' : 'Flujo Neto Estimado (sin conciliar)',
                     'user_amount' => 0.0,
                     'company_amount' => 0.0,
                     'company_share_pct' => 100.0,
@@ -1621,6 +2778,7 @@ class ProfitabilityService
                     'fees_and_shipping' => 0.0,
                     'taxes_fees' => 0.0,
                     'meli_net_received' => 0.0,
+                    'operating_profit_estimated' => 0.0,
                     'net_profit' => 0.0,
                     'margin_pct' => 0.0,
                 ],
@@ -1635,6 +2793,7 @@ class ProfitabilityService
                     'fees_and_shipping' => 0.0,
                     'taxes_fees' => 0.0,
                     'meli_net_received' => 0.0,
+                    'operating_profit_estimated' => 0.0,
                     'net_profit' => 0.0,
                     'margin_pct' => 0.0,
                 ],
@@ -1648,13 +2807,15 @@ class ProfitabilityService
                 'scenarios' => $this->calculateCommissionScenarios(0.0, 0.0),
             ],
             'timeline' => [],
-            'orders' => new \Illuminate\Pagination\LengthAwarePaginator([], 0, 30),
+            'orders' => new LengthAwarePaginator([], 0, 30),
+            'accounts' => $this->listAvailableAccounts(),
             'filters' => [
                 'period' => $filters['period'] ?? 'este_mes',
                 'from' => $startDate->toDateString(),
                 'to' => $endDate->toDateString(),
                 'channel' => $filters['channel'] ?? 'all',
                 'status' => $filters['status'] ?? 'all',
+                'account_id' => $this->normalizeAccountFilter($filters['account_id'] ?? 'all'),
                 'search' => $filters['search'] ?? '',
                 'commission_pct' => (float) ($filters['commission_pct'] ?? 10.0),
                 'commission_base' => $filters['commission_base'] ?? 'profit',

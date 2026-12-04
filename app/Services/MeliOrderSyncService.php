@@ -484,6 +484,21 @@ class MeliOrderSyncService
                     $shipping
                 );
 
+                $shippingRawToStore = $shipping['shipping_raw'] ?? null;
+                if (
+                    is_array($existingOrder?->shipping_raw)
+                    && array_key_exists('seller_shipping_cost', $existingOrder->shipping_raw)
+                    && is_numeric($existingOrder->shipping_raw['seller_shipping_cost'])
+                ) {
+                    if (is_array($shippingRawToStore)) {
+                        if (! array_key_exists('seller_shipping_cost', $shippingRawToStore)) {
+                            $shippingRawToStore['seller_shipping_cost'] = round((float) $existingOrder->shipping_raw['seller_shipping_cost'], 2);
+                        }
+                    } else {
+                        $shippingRawToStore = $existingOrder->shipping_raw;
+                    }
+                }
+
                 /*
                  * Serializa actualizaciones concurrentes del mismo pedido bajo bloqueo de fila
                  * (orden global: meli_orders -> inventory_meli_order_reconciliations -> jobs)
@@ -619,6 +634,7 @@ class MeliOrderSyncService
                  *
                  * Cuando una orden antigua ya existe sin meli_account_id,
                  * esta actualización le asignará la cuenta correcta.
+                 * Los campos dedicados seller_shipping_cost* no se sobrescriben aquí.
                  */
                 $order = MeliOrder::updateOrCreate(
                     [
@@ -647,9 +663,7 @@ class MeliOrderSyncService
                         'shipping_process_date' => $shipping[
                             'shipping_process_date'
                         ],
-                        'shipping_raw' => $shipping[
-                            'shipping_raw'
-                        ] ?? null,
+                        'shipping_raw' => $shippingRawToStore,
 
                         'display_id' => $displayId,
 

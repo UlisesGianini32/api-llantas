@@ -21,7 +21,10 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        $this->app->bind(
+            \App\Contracts\Profitability\MercadoPagoReportImporterContract::class,
+            \App\Services\Profitability\MercadoPagoReportImporterService::class,
+        );
     }
 
     /**

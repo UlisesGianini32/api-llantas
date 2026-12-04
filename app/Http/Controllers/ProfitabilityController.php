@@ -2,8 +2,13 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\MpReportImport;
+use App\Services\Profitability\MercadoPagoReportImporterService;
+use App\Services\Profitability\MonthlyCloseService;
 use App\Services\Profitability\ProfitabilityService;
+use App\Services\Profitability\ReturnCaseService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Schema;
 use Inertia\Inertia;
 use Inertia\Response;
 use Symfony\Component\HttpFoundation\StreamedResponse;
@@ -11,11 +16,15 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 class ProfitabilityController extends Controller
 {
     public function __construct(
-        protected ProfitabilityService $profitabilityService
+        protected ProfitabilityService $profitabilityService,
+        protected ReturnCaseService $returnCaseService,
+        protected MercadoPagoReportImporterService $mpImporter,
+        protected MonthlyCloseService $monthlyCloseService,
     ) {}
 
     /**
-     * Muestra el panel interactivo de rentabilidad y simulador de comisiones.
+     * Muestra el panel interactivo de rentabilidad estimada y simulador referencial de comisiones.
+     * Estrictamente de solo lectura (sin llamadas HTTP externas ni escrituras en BD).
      */
     public function index(Request $request): Response
     {
@@ -25,6 +34,7 @@ class ProfitabilityController extends Controller
             'to',
             'channel',
             'status',
+            'account_id',
             'search',
             'commission_pct',
             'commission_base',
@@ -36,24 +46,117 @@ class ProfitabilityController extends Controller
         try {
             $summary = $this->profitabilityService->getSummary($filters);
         } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::error('Error cargando módulo de Rentabilidad y Comisiones: ' . $e->getMessage(), [
+            \Illuminate\Support\Facades\Log::error('Error cargando módulo de Rentabilidad y Comisiones: '.$e->getMessage(), [
                 'trace' => $e->getTraceAsString(),
             ]);
 
             $summary = $this->profitabilityService->getEmptySummary($filters, $e->getMessage());
         }
 
+        $returnFilters = $request->only([
+            'account_id',
+            'channel',
+            'return_status',
+            'from',
+            'to',
+            'return_search',
+            'search',
+        ]);
+        $user = $request->user();
+        $returnsSection = $user
+            ? $this->returnCaseService->listCasesForUser($user, $returnFilters)
+            : ['cases' => [], 'kpis' => [], 'status_labels' => []];
+
+        $accountIdFilter = $request->string('account_id', 'all')->toString();
+        $mpAccountId = ctype_digit($accountIdFilter) ? (int) $accountIdFilter : null;
+        $mpHistory = $user ? $this->mpImporter->listImportsForUser($user, $mpAccountId) : [];
+
+        $activeMpImport = null;
+        $mpImportId = $request->integer('mp_import_id');
+        if ($user && $mpImportId > 0 && Schema::hasTable('mp_report_imports')) {
+            $imp = MpReportImport::query()
+                ->with(['meliAccount:id,nickname', 'rows' => fn ($q) => $q->limit(100)])
+                ->find($mpImportId);
+
+            if ($imp !== null && ($user->isAdmin() || (int) ($imp->meliAccount?->user_id ?? 0) === (int) $user->id)) {
+                $activeMpImport = [
+                    'id' => $imp->id,
+                    'meli_account_id' => $imp->meli_account_id,
+                    'account_nickname' => $imp->meliAccount?->nickname ?? ('Cuenta #'.$imp->meli_account_id),
+                    'report_type' => $imp->report_type,
+                    'original_filename' => $imp->original_filename,
+                    'detected_encoding' => $imp->detected_encoding,
+                    'detected_delimiter' => $imp->detected_delimiter,
+                    'currency_id' => $imp->currency_id,
+                    'period_from' => $imp->period_from?->toDateString(),
+                    'period_to' => $imp->period_to?->toDateString(),
+                    'status' => $imp->status,
+                    'total_rows' => $imp->total_rows,
+                    'valid_rows' => $imp->valid_rows,
+                    'duplicate_rows' => $imp->duplicate_rows,
+                    'rejected_rows' => $imp->rejected_rows,
+                    'matched_rows' => $imp->matched_rows,
+                    'unmatched_rows' => $imp->unmatched_rows,
+                    'ambiguous_rows' => $imp->ambiguous_rows,
+                    'events_created' => $imp->events_created,
+                    'links_created' => $imp->links_created,
+                    'summary_meta' => $imp->summary_meta,
+                    'rows' => $imp->rows->map(fn ($r) => [
+                        'id' => $r->id,
+                        'row_number' => $r->row_number,
+                        'row_status' => $r->row_status,
+                        'movement_category' => $r->movement_category,
+                        'recognition_scope' => $r->recognition_scope,
+                        'source_id' => $r->source_id,
+                        'order_id' => $r->order_id,
+                        'gross_amount' => $r->gross_amount_cents !== null ? round($r->gross_amount_cents / 100, 2) : null,
+                        'net_amount' => $r->net_amount_cents !== null ? round($r->net_amount_cents / 100, 2) : null,
+                        'currency_id' => $r->currency_id,
+                        'event_date' => $r->event_date?->format('d/m/Y H:i'),
+                        'validation_error' => $r->validation_error,
+                        'candidate_order_ids' => $r->candidate_order_ids,
+                    ])->values()->all(),
+                ];
+            }
+        }
+
+        $closePeriodYm = $request->string('close_period', now()->format('Y-m'))->toString();
+        $monthlyClosesSection = $user
+            ? $this->monthlyCloseService->getDashboardSection($user, $closePeriodYm, $mpAccountId)
+            : ['rules' => [], 'closes' => [], 'adjustments' => []];
+
         return Inertia::render('Profitability/Index', [
             'metrics' => $summary['metrics'],
             'timeline' => $summary['timeline'],
             'orders' => $summary['orders'],
-            'filters' => $summary['filters'],
+            'accounts' => $summary['accounts'] ?? [],
+            'filters' => array_merge($summary['filters'], [
+                'return_status' => $request->string('return_status', 'all')->toString(),
+                'return_search' => $request->string('return_search', '')->toString(),
+                'close_period' => $closePeriodYm,
+                'tab' => $request->string('tab', 'rentabilidad')->toString(),
+            ]),
+            'returnsSection' => $returnsSection,
+            'mercadoPagoSection' => [
+                'history' => $mpHistory,
+                'activeImport' => $activeMpImport,
+            ],
+            'monthlyClosesSection' => $monthlyClosesSection,
+            'deploymentMode' => [
+                'official_settlements_enabled' => (bool) config('profitability.official_settlements_enabled', false),
+                'mp_import_enabled' => (bool) config('profitability.mp_import_enabled', false),
+                'return_restock_enabled' => (bool) config('profitability.return_restock_enabled', false),
+                'limited_audit_mode' => ! (bool) config('profitability.official_settlements_enabled', false)
+                    || ! (bool) config('profitability.mp_import_enabled', false)
+                    || ! (bool) config('profitability.return_restock_enabled', false),
+            ],
             'error' => $summary['error'] ?? null,
         ]);
     }
 
     /**
-     * Exporta todas las órdenes con desglose financiero a un archivo CSV estructurado.
+     * Exporta todas las órdenes con desglose financiero estimado y metadatos de calidad a CSV.
+     * Estrictamente de solo lectura (sin llamadas HTTP externas ni escrituras en BD).
      */
     public function exportCsv(Request $request): StreamedResponse
     {
@@ -63,6 +166,7 @@ class ProfitabilityController extends Controller
             'to',
             'channel',
             'status',
+            'account_id',
             'search',
             'commission_pct',
             'commission_base',
@@ -72,9 +176,10 @@ class ProfitabilityController extends Controller
         $data = $this->profitabilityService->getProcessedOrders($filters);
         $summary = $this->profitabilityService->getSummary($filters);
         $metrics = $summary['metrics'];
+        $dq = $metrics['data_quality'] ?? [];
         $orders = $data['orders'];
 
-        $filename = 'rentabilidad_comisiones_' . now()->format('Ymd_His') . '.csv';
+        $filename = 'rentabilidad_estimada_comisiones_'.now()->format('Ymd_His').'.csv';
 
         $headers = [
             'Content-Type' => 'text/csv; charset=UTF-8',
@@ -84,93 +189,188 @@ class ProfitabilityController extends Controller
             'Expires' => '0',
         ];
 
-        return response()->stream(function () use ($orders, $metrics, $data) {
+        return response()->stream(function () use ($orders, $metrics, $dq, $data) {
             $handle = fopen('php://output', 'w');
 
             // UTF-8 BOM para apertura correcta con acentos en Excel
             fputs($handle, "\xEF\xBB\xBF");
 
-            // Encabezados ejecutivos
-            fputcsv($handle, ['REPORTE EJECUTIVO DE RENTABILIDAD Y PROPUESTA DE COMISIONES']);
+            $fmtNullable = static fn (?float $val, string $emptyLabel = 'DESCONOCIDO'): string => $val !== null
+                ? number_format($val, 2, '.', '')
+                : $emptyLabel;
+
+            // Protección contra CSV Injection en campos de texto exportados
+            $safeText = static function (mixed $val): string {
+                $str = (string) ($val ?? '');
+                if ($str !== '' && in_array($str[0], ['=', '+', '-', '@', "\t", "\r"], true)) {
+                    return "'".$str;
+                }
+
+                return $str;
+            };
+
+            fputcsv($handle, ['REPORTE DE RENTABILIDAD ESTIMADA (SIN CONCILIACION FINANCIERA COMPLETA)']);
+            fputcsv($handle, ['Aviso:', 'Cifras estimadas de referencia. Las devoluciones/cancelaciones estan pendientes de calculo definitivo y NO equivalen a perdida $0.']);
             fputcsv($handle, ['Periodo:', $data['periodLabel']]);
             fputcsv($handle, ['Fecha de emision:', now()->format('d/m/Y H:i:s')]);
             fputcsv($handle, ['Canal seleccionado:', strtoupper($data['channelFilter'])]);
+            fputcsv($handle, ['Cuenta ML seleccionada:', $data['accountFilter'] === 'all' ? 'TODAS' : ('ID '.$data['accountFilter'])]);
             fputcsv($handle, ['Total Ordenes:', $metrics['total_orders_count']]);
-            fputcsv($handle, ['Ordenes Entregadas/Efectivas:', $metrics['delivered_orders_count']]);
-            fputcsv($handle, ['Ordenes Canceladas/Devueltas:', $metrics['cancelled_returned_count']]);
-            fputcsv($handle, ['Venta Bruta Total:', '$' . number_format($metrics['total_sales_gross'], 2)]);
-            fputcsv($handle, ['Devoluciones / Cancelaciones:', '-$' . number_format($metrics['total_returns_amount'], 2)]);
-            fputcsv($handle, ['Venta Neta:', '$' . number_format($metrics['total_sales_net'], 2)]);
-            fputcsv($handle, ['Comisiones Mercado Libre (Cargo por venta):', '-$' . number_format($metrics['total_meli_fees'], 2)]);
-            fputcsv($handle, ['Envios a Cargo del Vendedor ML:', '-$' . number_format($metrics['total_shipping_fees'], 2)]);
-            fputcsv($handle, ['ISR Retenido ML (2.5%):', '-$' . number_format($metrics['total_isr_fees'] ?? 0, 2)]);
-            fputcsv($handle, ['IVA Retenido ML (8.0%):', '-$' . number_format($metrics['total_iva_fees'] ?? 0, 2)]);
-            fputcsv($handle, ['Total Impuestos Retenidos ML:', '-$' . number_format($metrics['total_taxes_fees'] ?? 0, 2)]);
-            fputcsv($handle, ['TOTAL A RECIBIR EN MERCADO LIBRE:', '$' . number_format($metrics['total_meli_net_received'] ?? 0, 2)]);
-            fputcsv($handle, ['Costo Mercancia (SYSCOM/Llantas):', '-$' . number_format($metrics['total_product_cost'], 2)]);
-            fputcsv($handle, ['Total Deducciones (ML + Impuestos + Costo):', '-$' . number_format($metrics['total_deductions'], 2)]);
-            fputcsv($handle, ['GANANCIA REAL NETA LIBRE:', '$' . number_format($metrics['total_net_profit'], 2)]);
-            fputcsv($handle, ['Margen de Rentabilidad Neta:', $metrics['profit_margin_pct'] . '%']);
+            fputcsv($handle, ['Ordenes Activas/Entregadas:', $metrics['delivered_orders_count']]);
+            fputcsv($handle, ['Ordenes Canceladas/Devueltas (Pendientes calculo definitivo):', $metrics['cancelled_returned_count']]);
+            $fmtSummaryMoney = static function (?float $val, string $prefix = '$', bool $isPartial = false): string {
+                if ($val === null) {
+                    return 'DESCONOCIDO (sin datos confirmados)';
+                }
+
+                return $prefix.number_format($val, 2).($isPartial ? ' (PARCIAL - incluye ordenes desconocidas)' : '');
+            };
+
+            fputcsv($handle, ['Venta Bruta Total:', '$'.number_format($metrics['total_sales_gross'], 2)]);
+            fputcsv($handle, ['Exposicion Bruta Devoluciones / Cancelaciones (Pendiente):', '-$'.number_format($metrics['total_returns_amount'], 2)]);
+            fputcsv($handle, ['Venta Neta Activa:', '$'.number_format($metrics['total_sales_net'], 2)]);
+            fputcsv($handle, ['Comisiones Mercado Libre (Cargo por venta):', '-$'.number_format($metrics['total_meli_fees'], 2)]);
+            fputcsv($handle, ['Envios a Cargo del Vendedor ML (Prorrateado si pack):', $fmtSummaryMoney($metrics['total_shipping_fees'] ?? null, '-$', (bool) ($dq['total_shipping_fees_is_partial'] ?? false))]);
+            fputcsv($handle, ['ISR Retenido ML (Flujo de efectivo):', $fmtSummaryMoney($metrics['total_isr_fees'] ?? null, '-$', (bool) ($dq['total_taxes_fees_is_partial'] ?? false))]);
+            fputcsv($handle, ['IVA Retenido ML (Flujo de efectivo):', $fmtSummaryMoney($metrics['total_iva_fees'] ?? null, '-$', (bool) ($dq['total_taxes_fees_is_partial'] ?? false))]);
+            fputcsv($handle, ['Total Retenciones Fiscales ML (Flujo, no gasto definitivo):', $fmtSummaryMoney($metrics['total_taxes_fees'] ?? null, '-$', (bool) ($dq['total_taxes_fees_is_partial'] ?? false))]);
+            fputcsv($handle, ['TOTAL ESTIMADO A RECIBIR EN MERCADO LIBRE:', $fmtSummaryMoney($metrics['total_meli_net_received'] ?? null, '$', (bool) ($dq['total_taxes_fees_is_partial'] ?? false) || (bool) ($dq['total_shipping_fees_is_partial'] ?? false))]);
+            fputcsv($handle, ['Costo Mercancia (SYSCOM/Llantas):', $fmtSummaryMoney($metrics['total_product_cost'] ?? null, '-$', (bool) ($dq['total_product_cost_is_partial'] ?? false))]);
+            fputcsv($handle, ['UTILIDAD OPERATIVA ESTIMADA (ANTES DE RETENCIONES):', $fmtSummaryMoney($metrics['total_operating_profit_estimated'] ?? null, '$', (bool) ($dq['total_product_cost_is_partial'] ?? false) || (bool) ($dq['total_shipping_fees_is_partial'] ?? false))]);
+            fputcsv($handle, ['FLUJO NETO ESTIMADO TRAS RETENCIONES (NO CONCILIADO):', $fmtSummaryMoney($metrics['total_net_profit'] ?? null, '$', (bool) ($dq['total_net_profit_is_partial'] ?? false))]);
+            fputcsv($handle, ['Margen Estimado tras Retenciones:', $metrics['profit_margin_pct'] !== null ? ($metrics['profit_margin_pct'].'%') : 'DESCONOCIDO']);
             fputcsv($handle, []);
-            fputcsv($handle, ['SIMULACION DE COMISION:']);
+            fputcsv($handle, ['INDICADORES DE CALIDAD DE DATOS:']);
+            fputcsv($handle, ['Costo confirmado / estimado / desconocido:', ($dq['cost_confirmed_count'] ?? 0).' / '.($dq['cost_estimated_count'] ?? 0).' / '.($dq['cost_unknown_count'] ?? 0)]);
+            fputcsv($handle, ['Envio confirmado / estimado / desconocido:', ($dq['shipping_confirmed_count'] ?? 0).' / '.($dq['shipping_estimated_count'] ?? 0).' / '.($dq['shipping_unknown_count'] ?? 0)]);
+            fputcsv($handle, ['Retenciones reales / estimadas perfil / desconocidas:', ($dq['taxes_real_count'] ?? 0).' / '.($dq['taxes_estimated_count'] ?? 0).' / '.($dq['taxes_unknown_count'] ?? 0)]);
+            fputcsv($handle, ['Ordenes pendientes de conciliacion:', $dq['pending_reconciliation_count'] ?? 0]);
+            fputcsv($handle, ['Ordenes sin snapshot historico de costo:', $dq['missing_historical_cost_snapshot_count'] ?? 0]);
+            fputcsv($handle, ['Ordenes con comision ML por hipotesis (sin evidencia ML):', $dq['hypothesis_fee_orders_count'] ?? 0]);
+            fputcsv($handle, []);
+            fputcsv($handle, ['SIMULACION REFERENCIAL DE COMISION (NO HABILITA CIERRE NI PAGO):']);
             fputcsv($handle, ['Base de calculo:', $metrics['commission']['base_label']]);
-            fputcsv($handle, ['Porcentaje aplicado:', $metrics['commission']['rate_pct'] . '%']);
-            fputcsv($handle, ['Comision estimada usuario:', '$' . number_format($metrics['commission']['user_amount'], 2)]);
-            fputcsv($handle, ['Ganancia libre para el Jefe / Empresa:', '$' . number_format($metrics['commission']['company_amount'], 2)]);
+            fputcsv($handle, ['Porcentaje simulado:', $metrics['commission']['rate_pct'].'%']);
+            fputcsv($handle, ['Comision referencial estimada:', '$'.number_format($metrics['commission']['user_amount'], 2)]);
+            fputcsv($handle, ['Remanente estimado empresa:', '$'.number_format($metrics['commission']['company_amount'], 2)]);
             fputcsv($handle, []);
             fputcsv($handle, [
                 'ID Orden ML',
+                'Cuenta ML',
                 'ID Venta / Pack ML',
+                'ID Envio ML',
                 'Fecha',
                 'Canal',
                 'Folio Syscom',
                 'Producto / Publicacion',
                 'SKU',
-                'Cantidad',
+                'Cant Comercial',
+                'Piezas Fisicas',
                 'Estado ML',
                 'Estado Envio',
                 'Cancelada/Devuelta',
                 'Motivo Cancelacion',
                 'Venta Bruta (MXN)',
                 'Comision ML (MXN)',
+                'Fuente Comision ML',
                 'Envio Vendedor ML (MXN)',
+                'Estado Costo Envio',
+                'Envio Compartido (Ordenes)',
                 'ISR Retenido ML (MXN)',
                 'IVA Retenido ML (MXN)',
-                'Total Impuestos ML (MXN)',
-                'Total a Recibir ML (MXN)',
+                'Total Retenciones ML (MXN)',
+                'Estado Retenciones',
+                'Total Estimado a Recibir ML (MXN)',
                 'Costo Compra (MXN)',
-                'Total Deducciones (MXN)',
-                'Venta Neta (MXN)',
-                'Ganancia Neta Real (MXN)',
-                'Margen %',
+                'Estado Costo Compra',
+                'Evidencia Historica Costo',
+                'Utilidad Operativa Estimada Antes Retenciones (MXN)',
+                'Flujo Neto Estimado Tras Retenciones (MXN)',
+                'Margen Estimado %',
+                'Pendiente Conciliacion',
+                'Comision Original ML (MXN)',
+                'Comision Bonificada ML (MXN)',
+                'Comision Neta ML (MXN)',
+                'Envio Ida ML (MXN)',
+                'Envio Bonificado ML (MXN)',
+                'Envio Devolucion Informado ML (MXN)',
+                'Envio Devolucion Conciliado ML (MXN)',
+                'IVA Retenido Original ML (MXN)',
+                'IVA Reembolsado ML (MXN)',
+                'ISR Retenido Original ML (MXN)',
+                'ISR Reembolsado ML (MXN)',
+                'Estado Devolucion',
+                'Estado Conciliacion Ledger',
+                'Ajuste Cross-Month',
+                'Estado Calidad Economica',
+                'Motivos Pendientes',
+                'Reembolso Comprador Confirmado (MXN)',
+                'Utilidad Operativa Conciliada (MXN)',
+                'Perdida Definitiva Consolidada (MXN)',
+                'Valor Recuperable Activo (MXN)',
+                'Flujo Efectivo Conciliado (MXN)',
             ]);
 
             foreach ($orders as $order) {
+                $isReturned = (bool) $order['is_cancelled_or_returned'];
+                $pendingLabel = $isReturned ? 'PENDIENTE_CALCULO_DEVOLUCION' : 'DESCONOCIDO';
+                $cons = $order['consolidated'] ?? [];
+
                 fputcsv($handle, [
                     $order['order_id'],
-                    $order['pack_id'] ?? $order['display_id'] ?? $order['order_id'],
+                    $safeText($order['account_nickname'] ?? 'Sin cuenta'),
+                    $safeText($order['pack_id'] ?? $order['display_id'] ?? $order['order_id']),
+                    $safeText($order['shipping_id'] ?? '—'),
                     $order['created_at'],
                     $order['channel_label'],
-                    $order['syscom_order_folio'] ?? '—',
-                    $order['title'],
-                    $order['sku'],
+                    $safeText($order['syscom_order_folio'] ?? '—'),
+                    $safeText($order['title']),
+                    $safeText($order['sku']),
                     $order['quantity'],
+                    $order['physical_units'] ?? $order['quantity'],
                     $order['status'],
                     $order['shipping_status'],
-                    $order['is_cancelled_or_returned'] ? 'SI (Devuelta/Cancelada)' : 'NO (Efectiva)',
+                    $isReturned ? 'SI (Pendiente calculo definitivo)' : 'NO (Activa)',
                     $order['cancellation_reason'] ?? '',
-                    number_format($order['gross_sale'], 2, '.', ''),
-                    number_format($order['meli_fee'], 2, '.', ''),
-                    number_format($order['shipping_fee'], 2, '.', ''),
-                    number_format($order['isr_fee'] ?? 0, 2, '.', ''),
-                    number_format($order['iva_fee'] ?? 0, 2, '.', ''),
-                    number_format($order['taxes_fee'] ?? 0, 2, '.', ''),
-                    number_format($order['meli_net_received'] ?? 0, 2, '.', ''),
-                    number_format($order['product_cost'], 2, '.', ''),
-                    number_format($order['total_deductions'], 2, '.', ''),
-                    number_format($order['net_sale'], 2, '.', ''),
-                    number_format($order['net_profit'], 2, '.', ''),
-                    number_format($order['profit_margin_pct'], 2, '.', '') . '%',
+                    number_format((float) $order['gross_sale'], 2, '.', ''),
+                    number_format((float) $order['meli_fee'], 2, '.', ''),
+                    $safeText($order['meli_fee_label'] ?? ($order['meli_fee_source'] ?? 'unknown')),
+                    $fmtNullable($order['shipping_fee'], $pendingLabel),
+                    $order['shipping_cost_status'] ?? 'unknown',
+                    $order['shipping_shared_orders_count'] ?? 1,
+                    $fmtNullable($order['isr_fee'], $pendingLabel),
+                    $fmtNullable($order['iva_fee'], $pendingLabel),
+                    $fmtNullable($order['taxes_fee'], $pendingLabel),
+                    $order['tax_status'] ?? 'unknown',
+                    $fmtNullable($order['meli_net_received'], $pendingLabel),
+                    $fmtNullable($order['product_cost'], $pendingLabel),
+                    $order['cost_status'] ?? 'unknown',
+                    ($order['cost_has_historical_evidence'] ?? false) ? 'SI' : 'NO (Catalogo actual)',
+                    $fmtNullable($order['operating_profit_estimated'], $pendingLabel),
+                    $fmtNullable($order['net_profit'], $pendingLabel),
+                    $order['profit_margin_pct'] !== null ? number_format((float) $order['profit_margin_pct'], 2, '.', '').'%' : $pendingLabel,
+                    ($order['is_pending_reconciliation'] ?? true) ? 'SI' : 'NO',
+                    $fmtNullable($order['commission_original'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['commission_bonus'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['commission_net'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['shipping_outbound'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['shipping_bonus'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['shipping_return_informed'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['shipping_return_reconciled'] ?? null, 'NO_CONCILIADO'),
+                    $fmtNullable($order['tax_iva_original'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['tax_iva_refunded'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['tax_isr_original'] ?? null, 'NO_OBSERVADO'),
+                    $fmtNullable($order['tax_isr_refunded'] ?? null, 'NO_OBSERVADO'),
+                    $order['return_status'] ?? 'none',
+                    $order['reconciliation_status'] ?? 'pending',
+                    ($order['has_cross_month_adjustments'] ?? false) ? 'SI' : 'NO',
+                    $cons['quality_state'] ?? 'estimada',
+                    implode(' | ', $cons['pending_reasons'] ?? []),
+                    $fmtNullable($cons['buyer_refund_confirmed'] ?? null, 'SIN_CONFIRMAR'),
+                    $fmtNullable($cons['operating_profit_reconciled'] ?? null, 'PENDIENTE'),
+                    $fmtNullable($cons['definitive_loss'] ?? null, 'PENDIENTE'),
+                    $fmtNullable($cons['recoverable_merchandise_asset'] ?? null, 'PENDIENTE'),
+                    $fmtNullable($cons['reconciled_cashflow'] ?? null, 'PENDIENTE_EFECTIVO'),
                 ]);
             }
 

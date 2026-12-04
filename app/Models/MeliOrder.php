@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class MeliOrder extends Model
 {
@@ -30,6 +31,10 @@ class MeliOrder extends Model
         'shipping_process_date',
         'display_id',
         'shipping_raw',
+        'seller_shipping_cost',
+        'seller_shipping_cost_source',
+        'seller_shipping_cost_synced_at',
+        'seller_shipping_cost_raw',
         'raw',
         'processed_at',
         'stock_applied_at',
@@ -47,6 +52,9 @@ class MeliOrder extends Model
     protected $casts = [
         'raw' => 'array',
         'shipping_raw' => 'array',
+        'seller_shipping_cost' => 'decimal:2',
+        'seller_shipping_cost_synced_at' => 'datetime',
+        'seller_shipping_cost_raw' => 'array',
         'shipping_process_date' => 'date',
         'delivery_classified_at' => 'datetime',
         'needs_shipping_review' => 'boolean',
@@ -73,5 +81,20 @@ class MeliOrder extends Model
     public function claims(): HasMany
     {
         return $this->hasMany(MeliClaim::class, 'meli_order_id');
+    }
+
+    public function financialEvents(): HasMany
+    {
+        return $this->hasMany(FinancialSourceEvent::class, 'meli_order_id');
+    }
+
+    public function financialReconciliation(): HasOne
+    {
+        return $this->hasOne(MeliOrderFinancialReconciliation::class, 'meli_order_id');
+    }
+
+    public function returnCases(): HasMany
+    {
+        return $this->hasMany(ReturnCase::class, 'meli_order_id');
     }
 }

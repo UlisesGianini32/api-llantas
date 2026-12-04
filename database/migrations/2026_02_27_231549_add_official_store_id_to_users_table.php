@@ -8,7 +8,10 @@ return new class extends Migration {
     public function up(): void
     {
         Schema::table('users', function (Blueprint $table) {
-            $table->unsignedBigInteger('official_store_id')->nullable()->after('meli_id');
+            $col = $table->unsignedBigInteger('official_store_id')->nullable();
+            if (Schema::hasColumn('users', 'meli_id')) {
+                $col->after('meli_id');
+            }
         });
     }
 
