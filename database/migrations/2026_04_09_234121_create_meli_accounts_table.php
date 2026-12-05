@@ -24,7 +24,7 @@ return new class extends Migration
             $table->unique(['user_id', 'meli_user_id']);
         });
 
-        if (! Schema::hasTable('users')) {
+        if (! Schema::hasTable('users') || ! Schema::hasColumn('users', 'meli_id')) {
             return;
         }
 

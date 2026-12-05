@@ -4,7 +4,10 @@ import AppShell from '@/Components/layout/AppShell'
 import Pagination from '@/Components/ui/Pagination'
 
 function formatMoney(amount) {
-    const val = Number(amount || 0)
+    if (amount === null || amount === undefined || Number.isNaN(Number(amount))) {
+        return '—'
+    }
+    const val = Number(amount)
     return new Intl.NumberFormat('es-MX', {
         style: 'currency',
         currency: 'MXN',
@@ -13,8 +16,27 @@ function formatMoney(amount) {
 }
 
 function formatPercent(val) {
-    const n = Number(val || 0)
+    if (val === null || val === undefined || Number.isNaN(Number(val))) {
+        return '—'
+    }
+    const n = Number(val)
     return `${n.toFixed(1)}%`
+}
+
+function StatusPill({ label, tone = 'slate' }) {
+    const tones = {
+        emerald: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
+        amber: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300',
+        rose: 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300',
+        sky: 'bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300',
+        purple: 'bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300',
+        slate: 'bg-slate-100 text-slate-700 dark:bg-neutral-800 dark:text-neutral-300',
+    }
+    return (
+        <span className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${tones[tone] || tones.slate}`}>
+            {label}
+        </span>
+    )
 }
 
 function StatCard({ title, value, subtitle, badge, badgeColor = 'bg-slate-100 text-slate-700 dark:bg-neutral-800 dark:text-neutral-300', accentBorder = 'border-slate-200/80 dark:border-neutral-800/80', isHighlight = false, highlightBg = '' }) {
@@ -34,21 +56,30 @@ function StatCard({ title, value, subtitle, badge, badgeColor = 'bg-slate-100 te
     )
 }
 
-export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders = { data: [] }, filters = {}, error = null }) {
-    // Estado local para filtros reactivos
+export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders = { data: [] }, accounts = [], filters = {}, returnsSection = { cases: [], kpis: {}, status_labels: {} }, mercadoPagoSection = { history: [], activeImport: null }, monthlyClosesSection = { rules: [], closes: [], adjustments: [] }, deploymentMode = { official_settlements_enabled: false, mp_import_enabled: false, return_restock_enabled: false, limited_audit_mode: true }, error = null }) {
     const [period, setPeriod] = useState(filters.period || 'este_mes')
     const [from, setFrom] = useState(filters.from || '')
     const [to, setTo] = useState(filters.to || '')
     const [channel, setChannel] = useState(filters.channel || 'all')
     const [status, setStatus] = useState(filters.status || 'all')
+    const [accountId, setAccountId] = useState(String(filters.account_id || 'all'))
     const [search, setSearch] = useState(filters.search || '')
-    const [fallbackFeePct, setFallbackFeePct] = useState(filters.fallback_fee_pct ?? 15)
+    const [returnStatus, setReturnStatus] = useState(filters.return_status || 'all')
+    const [returnSearch, setReturnSearch] = useState(filters.return_search || '')
+    const [mpAccountId, setMpAccountId] = useState(String(accounts?.[0]?.id || ''))
+    const [mpFile, setMpFile] = useState(null)
+    const [mpUploading, setMpUploading] = useState(false)
+    const [closePeriod, setClosePeriod] = useState(filters.close_period || new Date().toISOString().slice(0, 7))
+    const [simSyscomPct, setSimSyscomPct] = useState(10)
+    const [simLlantasPct, setSimLlantasPct] = useState(8)
+    const [fallbackFeePct] = useState(filters.fallback_fee_pct ?? 15)
 
-    // Simulador interactivo en cliente (permite mover slider en tiempo real sin recargar)
+    // Simulador referencial en cliente (NO habilita cierres ni pagos de comisiones)
     const [commissionPct, setCommissionPct] = useState(Number(filters.commission_pct ?? 10))
     const [commissionBase, setCommissionBase] = useState(filters.commission_base || 'profit')
 
-    // Cálculo dinámico de comisiones en el cliente
+    const dq = metrics.data_quality || {}
+
     const currentBaseAmount = commissionBase === 'sales'
         ? Number(metrics.total_sales_net || 0)
         : Math.max(0, Number(metrics.total_net_profit || 0))
@@ -67,7 +98,6 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
         return Math.max(0, Math.min(100, Math.round((simulatedCompanyProfit / netProfit) * 1000) / 10))
     }, [metrics.total_net_profit, simulatedCompanyProfit])
 
-    // Desglose porcentual de la venta neta
     const costBreakdown = useMemo(() => {
         const netSale = Number(metrics.total_sales_net || 0)
         if (netSale <= 0) return { costPct: 0, feesPct: 0, taxesPct: 0, profitPct: 0 }
@@ -90,6 +120,7 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
             to,
             channel,
             status,
+            account_id: accountId,
             search,
             commission_pct: commissionPct,
             commission_base: commissionBase,
@@ -125,44 +156,167 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
             to,
             channel,
             status,
+            account_id: accountId,
             search,
             commission_pct: commissionPct,
             commission_base: commissionBase,
             fallback_fee_pct: fallbackFeePct,
         })
         return `/rentabilidad-comisiones/export?${params.toString()}`
-    }, [period, from, to, channel, status, search, commissionPct, commissionBase, fallbackFeePct])
+    }, [period, from, to, channel, status, accountId, search, commissionPct, commissionBase, fallbackFeePct])
+
+    const renderShippingBadge = (order) => {
+        switch (order.shipping_cost_status) {
+            case 'confirmed_billing':
+                return <StatusPill label="Billing CXD" tone="emerald" />
+            case 'confirmed_api':
+                return <StatusPill label="Envío API" tone="emerald" />
+            case 'confirmed_payload':
+                return <StatusPill label="Envío ML" tone="emerald" />
+            case 'confirmed_zero':
+                return <StatusPill label="Envío $0 conf." tone="sky" />
+            case 'estimated':
+                return <StatusPill label="Envío estimado" tone="amber" />
+            default:
+                return <StatusPill label="Envío desconocido" tone="rose" />
+        }
+    }
+
+    const renderReconciliationBadge = (order) => {
+        switch (order.reconciliation_status) {
+            case 'platform_reconciled':
+                return <StatusPill label="Ledger ML conciliado" tone="emerald" />
+            case 'return_pending_physical':
+                return <StatusPill label="Dev. pendiente físico" tone="amber" />
+            case 'disputed':
+                return <StatusPill label="En reclamo / disputa" tone="rose" />
+            case 'unclassified_events':
+                return <StatusPill label={`Sin clasificar (${order.unclassified_events_count || 0})`} tone="rose" />
+            case 'partial':
+                return <StatusPill label="Datos parciales" tone="amber" />
+            default:
+                return <StatusPill label="Ledger pendiente" tone="slate" />
+        }
+    }
+
+    const renderReturnStatusBadge = (order) => {
+        switch (order.return_status) {
+            case 'claim_open':
+                return <StatusPill label="Reclamo abierto" tone="rose" />
+            case 'label_generated':
+                return <StatusPill label="Etiqueta generada" tone="amber" />
+            case 'in_transit':
+                return <StatusPill label="Devolución en tránsito" tone="amber" />
+            case 'refunded_pending_physical':
+                return <StatusPill label="Reembolsada (sin físico)" tone="amber" />
+            case 'delivered_pending_inspection':
+                return <StatusPill label="Entregada (pend. revisión)" tone="sky" />
+            default:
+                return null
+        }
+    }
+
+    const renderCostBadge = (order) => {
+        if (order.cost_status === 'cancelled_with_original_cost') {
+            return <StatusPill label="Costo orig. (canc. prov.)" tone="amber" />
+        }
+        if (order.cost_status === 'confirmed') {
+            return order.cost_has_historical_evidence
+                ? <StatusPill label="Costo real" tone="emerald" />
+                : <StatusPill label="Catálogo actual" tone="sky" />
+        }
+        if (order.cost_status === 'estimated') {
+            return <StatusPill label="Costo estimado" tone="amber" />
+        }
+        return <StatusPill label="Sin costo" tone="rose" />
+    }
+
+    const renderFeeSourceBadge = (order) => {
+        if (order.meli_fee_source === 'ml_billing') {
+            return <StatusPill label="Com. Billing ML" tone="emerald" />
+        }
+        if (order.meli_fee_source === 'order_sale_fee') {
+            return <StatusPill label="Com. sale_fee" tone="sky" />
+        }
+        if (order.meli_fee_source === 'documented_rule') {
+            return <StatusPill label="Com. regla doc." tone="sky" />
+        }
+        if (order.meli_fee_is_hypothesis || order.meli_fee_source === 'hypothesis_15pct') {
+            return <StatusPill label="Hipótesis 15% (simulación)" tone="amber" />
+        }
+        return <StatusPill label="Comisión desc." tone="rose" />
+    }
+
+    const renderTaxBadge = (order) => {
+        if (order.tax_status === 'real') {
+            return <StatusPill label="Real ML" tone="emerald" />
+        }
+        if (order.tax_status === 'estimated_profile' || order.tax_status === 'confirmed_zero_profile') {
+            return <StatusPill label="Perfil cuenta" tone="purple" />
+        }
+        return <StatusPill label="Sin perfil fiscal" tone="rose" />
+    }
 
     return (
         <AppShell>
-            <Head title="Rentabilidad y Propuesta de Comisiones" />
+            <Head title="Rentabilidad Estimada (SYSCOM & Llantas)" />
 
             <div className="space-y-6 pb-12">
                 {error && (
                     <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 shadow-xs dark:border-amber-800 dark:bg-amber-950/40">
                         <div className="flex items-center gap-2 text-amber-800 dark:text-amber-200">
-                            <svg className="h-5 w-5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-                            </svg>
                             <span className="font-bold text-sm">Aviso de diagnóstico del servidor:</span>
                         </div>
                         <p className="mt-1 text-xs text-amber-700 dark:text-amber-300 font-mono">{error}</p>
                     </div>
                 )}
 
+                {deploymentMode?.limited_audit_mode && (
+                    <div className="rounded-2xl border border-sky-300/90 bg-sky-50/90 p-4 shadow-2xs dark:border-sky-800/80 dark:bg-sky-950/30">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-md bg-sky-700 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-white">
+                                Despliegue Inicial Limitado · Modo Consulta y Auditoría
+                            </span>
+                            <span className="text-xs font-semibold text-sky-900 dark:text-sky-200">
+                                Protección activa en backend: las operaciones de cierre oficial, importación de reportes MP y reingreso automático a inventario están bloqueadas por defecto.
+                            </span>
+                        </div>
+                        <p className="mt-1.5 text-xs text-sky-800/90 dark:text-sky-300/90">
+                            Disponibles: consulta de rentabilidad, auditoría de calidad de datos, simulador referencial de comisiones, exportación CSV y gestión controlada de expedientes de devolución (sin afectar inventario ni pagos oficiales).
+                        </p>
+                    </div>
+                )}
+
+                {/* AVISO DE MODO ESTIMADO */}
+                <div className="rounded-2xl border border-amber-300/90 bg-amber-50/90 p-4 shadow-2xs dark:border-amber-800/80 dark:bg-amber-950/30">
+                    <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+                        <div className="flex items-center gap-2">
+                            <span className="rounded-md bg-amber-600 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-white">
+                                Utilidad Estimada · Sin Conciliación Completa
+                            </span>
+                            <span className="text-xs font-semibold text-amber-900 dark:text-amber-200">
+                                Este tablero muestra cifras estimadas de referencia y no habilita cierres ni pagos de comisiones.
+                            </span>
+                        </div>
+                    </div>
+                    <p className="mt-1.5 text-xs text-amber-800/90 dark:text-amber-300/90">
+                        Las órdenes canceladas o devueltas se muestran como <strong>pendientes de cálculo financiero definitivo</strong> (no equivalen a pérdida $0). Las retenciones fiscales (IVA/ISR) impactan el flujo depositado por Mercado Libre, pero se separan de la utilidad operativa estimada porque son impuestos acreditables.
+                    </p>
+                </div>
+
                 {/* ENCABEZADO EJECUTIVO */}
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between print:block">
                     <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                             <h1 className="text-2xl font-black tracking-tight text-slate-900 dark:text-white sm:text-3xl">
-                                Rentabilidad y Propuesta de Comisiones
+                                Rentabilidad Estimada y Simulador Referencial
                             </h1>
                             <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-bold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
                                 SYSCOM & Llantas
                             </span>
                         </div>
                         <p className="mt-1 text-sm text-slate-600 dark:text-neutral-400">
-                            Cálculo transparente de margen real de tus ventas de <strong>SYSCOM</strong> y <strong>Llantas</strong>, deduciendo costo de mercancía, cargos por venta de Mercado Libre, envíos a tu cargo, impuestos retenidos (IVA 8% + ISR 2.5%) y cancelaciones/devoluciones. El catálogo general de belleza queda automáticamente excluido.
+                            Cálculo transparente de margen estimado de <strong>SYSCOM</strong> y <strong>Llantas</strong> con trazabilidad de calidad de datos, prorrateo de envíos compartidos y perfil fiscal por cuenta. El catálogo de belleza queda excluido por defecto.
                         </p>
                     </div>
 
@@ -171,10 +325,7 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                             href={exportUrl}
                             className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 shadow-2xs hover:bg-slate-50 dark:border-neutral-700 dark:bg-neutral-800 dark:text-slate-200 dark:hover:bg-neutral-700"
                         >
-                            <svg className="h-4 w-4 text-emerald-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                            </svg>
-                            Exportar a Excel / CSV
+                            Exportar CSV (Estimado)
                         </a>
 
                         <button
@@ -182,18 +333,14 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                             onClick={() => window.print()}
                             className="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-slate-800 dark:bg-white dark:text-slate-900 dark:hover:bg-slate-100"
                         >
-                            <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
-                            </svg>
                             Imprimir / Guardar PDF
                         </button>
                     </div>
                 </div>
 
-                {/* FILTROS Y CONTROLES TEMPORALES */}
+                {/* FILTROS Y CONTROLES */}
                 <div className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-2xs dark:border-neutral-800 dark:bg-neutral-900 print:hidden">
                     <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-                        {/* Selector de periodos predefinidos */}
                         <div className="flex flex-wrap items-center gap-1.5">
                             <span className="mr-1 text-xs font-semibold text-slate-500 dark:text-neutral-400">Periodo:</span>
                             {[
@@ -220,8 +367,25 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                             ))}
                         </div>
 
-                        {/* Estado de entrega y buscador */}
-                        <div className="flex flex-wrap items-center gap-3">
+                        <div className="flex flex-wrap items-center gap-2.5">
+                            {/* Filtro Cuenta ML */}
+                            <select
+                                value={accountId}
+                                onChange={(e) => {
+                                    setAccountId(e.target.value)
+                                    applyFilters({ account_id: e.target.value })
+                                }}
+                                aria-label="Cuenta de Mercado Libre"
+                                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 focus:border-indigo-500 focus:outline-hidden dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200"
+                            >
+                                <option value="all">Todas las cuentas ML</option>
+                                {(accounts || []).map((acc) => (
+                                    <option key={acc.id} value={String(acc.id)}>
+                                        {acc.nickname}{acc.has_tax_profile ? '' : ' (Sin perfil fiscal)'}
+                                    </option>
+                                ))}
+                            </select>
+
                             {/* Filtro estado */}
                             <select
                                 value={status}
@@ -232,8 +396,8 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                 className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 focus:border-indigo-500 focus:outline-hidden dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200"
                             >
                                 <option value="all">Todas las órdenes</option>
-                                <option value="ok">Solo Efectivas (Entregadas)</option>
-                                <option value="cancelled_returned">Solo Canceladas / Devoluciones</option>
+                                <option value="ok">Solo Activas / Entregadas</option>
+                                <option value="cancelled_returned">Solo Canceladas / Devueltas</option>
                             </select>
 
                             {/* Búsqueda rápida */}
@@ -243,7 +407,7 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                     value={search}
                                     onChange={(e) => setSearch(e.target.value)}
                                     placeholder="Buscar venta/pack, orden, envío, SKU, folio..."
-                                    className="w-56 rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-8 pl-3 text-xs text-slate-800 placeholder-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-hidden dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200 sm:w-72"
+                                    className="w-56 rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-8 pl-3 text-xs text-slate-800 placeholder-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-hidden dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200 sm:w-64"
                                 />
                                 {search && (
                                     <button
@@ -261,7 +425,6 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                         </div>
                     </div>
 
-                    {/* Rango personalizado de fechas */}
                     {period === 'custom' && (
                         <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-slate-100 pt-3 dark:border-neutral-800">
                             <div className="flex items-center gap-2">
@@ -293,7 +456,7 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                     )}
                 </div>
 
-                {/* PESTAÑAS DE CANAL (SYSCOM Y LLANTAS / SOLO SYSCOM / SOLO LLANTAS) */}
+                {/* PESTAÑAS DE CANAL */}
                 <div className="flex flex-wrap items-center justify-between border-b border-slate-200 dark:border-neutral-800 print:hidden">
                     <div className="flex items-center">
                         {[
@@ -329,144 +492,132 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                     )}
                 </div>
 
-                {/* TARJETAS DE KPIS FINANCIEROS AUDITADOS */}
+                {/* INDICADORES DE CALIDAD DE DATOS */}
+                <div className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-2xs dark:border-neutral-800 dark:bg-neutral-900">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-neutral-300">
+                            Calidad de Datos y Estado de Conciliación
+                        </h3>
+                        <span className="text-[11px] text-slate-500 dark:text-neutral-400">
+                            Sin snapshot histórico de costo: <strong>{dq.missing_historical_cost_snapshot_count ?? 0}</strong> órdenes
+                        </span>
+                    </div>
+                    <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+                        <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-neutral-800 dark:bg-neutral-800/40">
+                            <p className="text-[11px] font-semibold text-slate-500 dark:text-neutral-400">Costo Adquisición</p>
+                            <p className="mt-1 text-xs text-slate-800 dark:text-neutral-200">
+                                <strong className="text-emerald-700 dark:text-emerald-400">{dq.cost_confirmed_count ?? 0}</strong> conf. ·{' '}
+                                <strong className="text-amber-700 dark:text-amber-400">{dq.cost_estimated_count ?? 0}</strong> est. ·{' '}
+                                <strong className="text-rose-700 dark:text-rose-400">{dq.cost_unknown_count ?? 0}</strong> desc.
+                            </p>
+                        </div>
+                        <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-neutral-800 dark:bg-neutral-800/40">
+                            <p className="text-[11px] font-semibold text-slate-500 dark:text-neutral-400">Costo de Envío</p>
+                            <p className="mt-1 text-xs text-slate-800 dark:text-neutral-200">
+                                <strong className="text-emerald-700 dark:text-emerald-400">{dq.shipping_confirmed_count ?? 0}</strong> conf. ·{' '}
+                                <strong className="text-amber-700 dark:text-amber-400">{dq.shipping_estimated_count ?? 0}</strong> est. ·{' '}
+                                <strong className="text-rose-700 dark:text-rose-400">{dq.shipping_unknown_count ?? 0}</strong> desc.
+                            </p>
+                        </div>
+                        <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-neutral-800 dark:bg-neutral-800/40">
+                            <p className="text-[11px] font-semibold text-slate-500 dark:text-neutral-400">Retenciones Fiscales</p>
+                            <p className="mt-1 text-xs text-slate-800 dark:text-neutral-200">
+                                <strong className="text-emerald-700 dark:text-emerald-400">{dq.taxes_real_count ?? 0}</strong> reales ·{' '}
+                                <strong className="text-purple-700 dark:text-purple-400">{dq.taxes_estimated_count ?? 0}</strong> perfil ·{' '}
+                                <strong className="text-rose-700 dark:text-rose-400">{dq.taxes_unknown_count ?? 0}</strong> sin perfil
+                            </p>
+                        </div>
+                        <div className="rounded-xl border border-amber-200/80 bg-amber-50/60 p-3 dark:border-amber-900/50 dark:bg-amber-950/20">
+                            <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">Pendientes Conciliar</p>
+                            <p className="mt-1 text-sm font-black text-amber-900 dark:text-amber-200">
+                                {dq.pending_reconciliation_count ?? 0} órdenes
+                            </p>
+                        </div>
+                        <div className="rounded-xl border border-rose-200/80 bg-rose-50/60 p-3 dark:border-rose-900/50 dark:bg-rose-950/20">
+                            <p className="text-[11px] font-semibold text-rose-800 dark:text-rose-300">Devoluciones Pendientes</p>
+                            <p className="mt-1 text-sm font-black text-rose-900 dark:text-rose-200">
+                                {dq.cancelled_returned_pending_count ?? 0} (sin pérdida final)
+                            </p>
+                        </div>
+                    </div>
+                </div>
+
+                {/* TARJETAS DE KPIS ESTIMADOS */}
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-                    {/* 1. Venta Neta Efectiva */}
                     <StatCard
-                        title="Venta Neta Real"
+                        title="Venta Neta Activa"
                         value={formatMoney(metrics.total_sales_net)}
                         subtitle={
                             Number(metrics.cancelled_returned_count || 0) > 0
-                                ? `${metrics.delivered_orders_count} efectivas · ${metrics.cancelled_returned_count} devueltas (-${formatMoney(metrics.total_returns_amount)})`
-                                : `${metrics.delivered_orders_count} órdenes entregadas (Bruta: ${formatMoney(metrics.total_sales_gross)})`
+                                ? `${metrics.delivered_orders_count} activas · ${metrics.cancelled_returned_count} dev./canc. pendientes (${formatMoney(metrics.total_returns_amount)})`
+                                : `${metrics.delivered_orders_count} órdenes activas (Bruta: ${formatMoney(metrics.total_sales_gross)})`
                         }
                         badge="Ingreso Base"
                         badgeColor="bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300"
                     />
 
-                    {/* 2. Comisiones y Envíos ML */}
                     <StatCard
                         title="Comisión + Envíos ML"
                         value={`-${formatMoney(Number(metrics.total_meli_fees || 0) + Number(metrics.total_shipping_fees || 0))}`}
                         subtitle={`Venta: ${formatMoney(metrics.total_meli_fees)} | Envío: ${formatMoney(metrics.total_shipping_fees)}`}
-                        badge="Tarifas ML"
+                        badge="Gasto Plataforma"
                         badgeColor="bg-yellow-100 text-yellow-800 dark:bg-yellow-950 dark:text-yellow-300"
                     />
 
-                    {/* 3. Impuestos Retenidos ML (IVA + ISR) */}
                     <StatCard
-                        title="Impuestos ML (IVA + ISR)"
+                        title="Retenciones ML (Flujo)"
                         value={`-${formatMoney(metrics.total_taxes_fees)}`}
-                        subtitle={`IVA 8%: ${formatMoney(metrics.total_iva_fees)} | ISR 2.5%: ${formatMoney(metrics.total_isr_fees)}`}
-                        badge="Retención SAT"
+                        subtitle={`IVA: ${formatMoney(metrics.total_iva_fees)} | ISR: ${formatMoney(metrics.total_isr_fees)} (Acreditable SAT)`}
+                        badge="Flujo · No Gasto"
                         badgeColor="bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300"
                         accentBorder="border-purple-200/80 dark:border-purple-900/60"
                     />
 
-                    {/* 4. Total a Recibir en ML */}
-                    <StatCard
-                        title="Total a Recibir en ML"
-                        value={formatMoney(metrics.total_meli_net_received)}
-                        subtitle={`Lo que ML deposita (${formatPercent(metrics.meli_net_received_pct)})`}
-                        badge="Recibes en ML"
-                        badgeColor="bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300"
-                        accentBorder="border-sky-200/80 dark:border-sky-900/60"
-                    />
-
-                    {/* 5. Costo de Mercancía */}
                     <StatCard
                         title="Costo de Compra"
                         value={`-${formatMoney(metrics.total_product_cost)}`}
-                        subtitle={`${formatPercent(costBreakdown.costPct)} de la venta neta`}
+                        subtitle={`${formatPercent(costBreakdown.costPct)} de venta activa · ${dq.cost_unknown_count ?? 0} sin costo`}
                         badge="Syscom / Llantas"
                         badgeColor="bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300"
                     />
 
-                    {/* 6. Utilidad Real Neta (Destacada) */}
                     <StatCard
-                        title="Ganancia Real Neta"
+                        title="Utilidad Operativa Est."
+                        value={formatMoney(metrics.total_operating_profit_estimated)}
+                        subtitle={`Antes de retenciones SAT · Margen: ${formatPercent(metrics.operating_margin_pct)}`}
+                        badge="Económica Est."
+                        badgeColor="bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300"
+                        accentBorder="border-sky-200/80 dark:border-sky-900/60"
+                    />
+
+                    <StatCard
+                        title="Flujo Neto Estimado"
                         value={formatMoney(metrics.total_net_profit)}
-                        subtitle={`Margen neto libre: ${formatPercent(metrics.profit_margin_pct)}`}
-                        badge="100% Libre"
+                        subtitle={`Tras retenciones ML · Margen: ${formatPercent(metrics.profit_margin_pct)} (Sin conciliar)`}
+                        badge="Estimado"
                         badgeColor="bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
                         isHighlight={true}
                         highlightBg="bg-linear-to-br from-emerald-500/10 via-emerald-500/5 to-white dark:from-emerald-950/40 dark:via-emerald-900/10 dark:bg-neutral-900 border-emerald-500/50"
                     />
                 </div>
 
-                {/* BARRA DE DISTRIBUCIÓN DE CADA PESO VENDIDO */}
-                <div className="rounded-2xl border border-slate-200/90 bg-white p-5 shadow-2xs dark:border-neutral-800 dark:bg-neutral-900">
-                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                        <div>
-                            <h3 className="text-sm font-bold text-slate-800 dark:text-white">
-                                Desglose de cada $1.00 de Venta Neta ({formatMoney(metrics.total_sales_net)})
-                            </h3>
-                            <p className="text-xs text-slate-500 dark:text-neutral-400">
-                                Transparencia total: hacia dónde se va el dinero antes de calcular ganancias y comisiones.
-                            </p>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-4 text-xs font-medium">
-                            <span className="flex items-center gap-1.5">
-                                <span className="h-3 w-3 rounded-xs bg-amber-500" />
-                                <span>Costo Mercancía ({formatPercent(costBreakdown.costPct)})</span>
-                            </span>
-                            <span className="flex items-center gap-1.5">
-                                <span className="h-3 w-3 rounded-xs bg-yellow-400" />
-                                <span>Tarifas ML & Envíos ({formatPercent(costBreakdown.feesPct)})</span>
-                            </span>
-                            <span className="flex items-center gap-1.5">
-                                <span className="h-3 w-3 rounded-xs bg-purple-500" />
-                                <span>Impuestos ML ({formatPercent(costBreakdown.taxesPct)})</span>
-                            </span>
-                            <span className="flex items-center gap-1.5 font-bold text-emerald-700 dark:text-emerald-400">
-                                <span className="h-3 w-3 rounded-xs bg-emerald-500" />
-                                <span>Ganancia Libre ({formatPercent(costBreakdown.profitPct)})</span>
-                            </span>
-                        </div>
-                    </div>
-
-                    <div className="mt-3 flex h-4 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-neutral-800">
-                        <div
-                            className="bg-amber-500 transition-all duration-500"
-                            style={{ width: `${Math.min(100, costBreakdown.costPct)}%` }}
-                            title={`Costo Mercancía: ${formatPercent(costBreakdown.costPct)}`}
-                        />
-                        <div
-                            className="bg-yellow-400 transition-all duration-500"
-                            style={{ width: `${Math.min(Math.max(0, 100 - costBreakdown.costPct), costBreakdown.feesPct)}%` }}
-                            title={`Tarifas ML & Envíos: ${formatPercent(costBreakdown.feesPct)}`}
-                        />
-                        <div
-                            className="bg-purple-500 transition-all duration-500"
-                            style={{ width: `${Math.min(Math.max(0, 100 - costBreakdown.costPct - costBreakdown.feesPct), costBreakdown.taxesPct)}%` }}
-                            title={`Impuestos ML (IVA + ISR): ${formatPercent(costBreakdown.taxesPct)}`}
-                        />
-                        <div
-                            className="bg-emerald-500 transition-all duration-500"
-                            style={{ width: `${Math.max(0, costBreakdown.profitPct)}%` }}
-                            title={`Ganancia Neta Libre: ${formatPercent(costBreakdown.profitPct)}`}
-                        />
-                    </div>
-                </div>
-
-                {/* SECCIÓN DEL SIMULADOR INTERACTIVO DE COMISIONES (PROPUESTA AL JEFE) */}
+                {/* SIMULADOR REFERENCIAL DE COMISIONES */}
                 <div className="rounded-3xl border-2 border-indigo-500/30 bg-gradient-to-b from-indigo-500/5 via-white to-white p-6 shadow-sm dark:from-indigo-950/20 dark:via-neutral-900 dark:to-neutral-900">
                     <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                         <div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                                 <span className="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-bold text-white uppercase tracking-wider">
-                                    Herramienta de Negociación
+                                    Simulador Referencial · Solo Estimación
                                 </span>
                                 <h2 className="text-xl font-black text-slate-900 dark:text-white">
-                                    Simulador Interactivo de Propuesta de Comisión
+                                    Simulador de Comisiones (Cierres y Pagos Deshabilitados)
                                 </h2>
                             </div>
                             <p className="mt-1 text-xs text-slate-600 dark:text-neutral-400">
-                                Ajusta el porcentaje para demostrar a tu jefe cómo ambos ganan: la empresa cubre todos sus gastos y asegura un retorno libre, mientras tú recibes una comisión justa y motivadora.
+                                Herramienta exploratoria sobre cifras estimadas. No genera cierres mensuales ni autoriza pagos hasta contar con conciliación financiera completa de devoluciones.
                             </p>
                         </div>
 
-                        {/* Switch de Base de Cálculo: Sobre Ganancia vs Sobre Ventas */}
                         <div className="flex items-center rounded-xl bg-slate-100 p-1 dark:bg-neutral-800">
                             <button
                                 type="button"
@@ -477,7 +628,7 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                         : 'text-slate-600 hover:text-slate-900 dark:text-neutral-400 dark:hover:text-white'
                                 }`}
                             >
-                                Sobre Ganancia Neta Real (Recomendado)
+                                Sobre Flujo Neto Estimado
                             </button>
                             <button
                                 type="button"
@@ -493,19 +644,17 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                         </div>
                     </div>
 
-                    {/* Selector de Porcentaje: Slider + Botones Rápidos */}
                     <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-12">
                         <div className="space-y-4 lg:col-span-6">
                             <div className="flex items-center justify-between">
                                 <label className="text-sm font-bold text-slate-800 dark:text-neutral-200">
-                                    Porcentaje de Comisión: <span className="text-lg text-indigo-600 dark:text-indigo-400">{commissionPct}%</span>
+                                    Porcentaje Simulado: <span className="text-lg text-indigo-600 dark:text-indigo-400">{commissionPct}%</span>
                                 </label>
                                 <span className="text-xs text-slate-500 dark:text-neutral-400">
-                                    Base calculada: <strong className="text-slate-800 dark:text-white">{formatMoney(currentBaseAmount)}</strong>
+                                    Base estimada: <strong className="text-slate-800 dark:text-white">{formatMoney(currentBaseAmount)}</strong>
                                 </span>
                             </div>
 
-                            {/* Range Slider */}
                             <input
                                 type="range"
                                 min="1"
@@ -516,7 +665,6 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                 className="h-2.5 w-full cursor-pointer appearance-none rounded-lg bg-indigo-200 accent-indigo-600 dark:bg-neutral-700"
                             />
 
-                            {/* Botones de selección rápida */}
                             <div className="flex flex-wrap items-center gap-2">
                                 {[3, 5, 8, 10, 12, 15, 20].map((rate) => (
                                     <button
@@ -533,116 +681,32 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                     </button>
                                 ))}
                             </div>
-
-                            <p className="text-xs leading-relaxed text-slate-500 dark:text-neutral-400">
-                                {commissionBase === 'profit' ? (
-                                    <>
-                                        💡 <strong>Por qué sobre Ganancia Neta:</strong> Es la opción más segura y convincente para el jefe, porque solo cobras si el negocio realmente ganó dinero tras pagar el producto a Syscom/proveedores, las comisiones de ML y restar devoluciones.
-                                    </>
-                                ) : (
-                                    <>
-                                        💡 <strong>Por qué sobre Venta Neta:</strong> Es el esquema tradicional de retail. En ventas por e-commerce, un porcentaje habitual sobre ventas suele situarse entre <strong>3% y 7%</strong> para mantener la rentabilidad del negocio.
-                                    </>
-                                )}
-                            </p>
                         </div>
 
-                        {/* Resultado Visual de la Repartición: Jefe vs Usuario */}
                         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:col-span-6">
-                            {/* Tu Comisión */}
                             <div className="rounded-2xl border border-indigo-200 bg-indigo-50/70 p-4 dark:border-indigo-900/60 dark:bg-indigo-950/30">
                                 <span className="text-xs font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-400">
-                                    Tu Comisión Estimada ({commissionPct}%)
+                                    Comisión Simulada ({commissionPct}%)
                                 </span>
                                 <p className="mt-2 text-2xl font-black text-indigo-950 dark:text-indigo-200 sm:text-3xl">
                                     {formatMoney(simulatedUserCommission)}
                                 </p>
                                 <p className="mt-1 text-xs text-indigo-700/80 dark:text-indigo-400/80">
-                                    Calculado sobre {commissionBase === 'profit' ? 'ganancia libre' : 'venta neta'}
+                                    Referencia sobre {commissionBase === 'profit' ? 'flujo neto estimado' : 'venta neta'}
                                 </p>
                             </div>
 
-                            {/* Ganancia Libre para el Jefe / Empresa */}
                             <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4 dark:border-emerald-900/60 dark:bg-emerald-950/30">
                                 <span className="text-xs font-bold uppercase tracking-wider text-emerald-800 dark:text-emerald-400">
-                                    Remanente Libre para el Jefe ({formatPercent(simulatedCompanySharePct)})
+                                    Remanente Estimado ({formatPercent(simulatedCompanySharePct)})
                                 </span>
                                 <p className="mt-2 text-2xl font-black text-emerald-950 dark:text-emerald-200 sm:text-3xl">
                                     {formatMoney(simulatedCompanyProfit)}
                                 </p>
                                 <p className="mt-1 text-xs text-emerald-700/80 dark:text-emerald-400/80">
-                                    Utilidad 100% limpia que le queda a la empresa
+                                    Sujeto a conciliación final y devoluciones
                                 </p>
                             </div>
-                        </div>
-                    </div>
-
-                    {/* MATRIZ DE ESCENARIOS COMPARATIVOS */}
-                    <div className="mt-6 overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-neutral-800 dark:bg-neutral-900">
-                        <div className="border-b border-slate-200 bg-slate-50 px-4 py-3 dark:border-neutral-800 dark:bg-neutral-800/50">
-                            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-neutral-300">
-                                Tabla Comparativa de Escenarios de Negociación
-                            </h4>
-                        </div>
-                        <div className="overflow-x-auto">
-                            <table className="w-full text-left text-xs">
-                                <thead>
-                                    <tr className="border-b border-slate-200 bg-slate-50/70 text-slate-600 dark:border-neutral-800 dark:bg-neutral-800/30 dark:text-neutral-400">
-                                        <th className="py-2.5 px-4 font-semibold">Tasa %</th>
-                                        <th className="py-2.5 px-4 font-semibold">Comisión sobre Ganancia</th>
-                                        <th className="py-2.5 px-4 font-semibold">Queda al Jefe (vía Ganancia)</th>
-                                        <th className="py-2.5 px-4 font-semibold">Comisión sobre Ventas</th>
-                                        <th className="py-2.5 px-4 font-semibold">Queda al Jefe (vía Ventas)</th>
-                                        <th className="py-2.5 px-4 font-semibold text-right">Acción</th>
-                                    </tr>
-                                </thead>
-                                <tbody className="divide-y divide-slate-100 dark:divide-neutral-800">
-                                    {(metrics.scenarios || []).map((sc) => {
-                                        const isSelected = commissionPct === sc.rate_pct
-                                        return (
-                                            <tr
-                                                key={sc.rate_pct}
-                                                className={`transition hover:bg-slate-50/80 dark:hover:bg-neutral-800/40 ${
-                                                    isSelected ? 'bg-indigo-50/80 font-semibold dark:bg-indigo-950/40' : ''
-                                                }`}
-                                            >
-                                                <td className="py-2.5 px-4">
-                                                    <span className={`rounded-md px-2 py-0.5 font-bold ${
-                                                        isSelected ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-800 dark:bg-neutral-800 dark:text-neutral-200'
-                                                    }`}>
-                                                        {sc.rate_pct}%
-                                                    </span>
-                                                </td>
-                                                <td className="py-2.5 px-4 font-bold text-slate-900 dark:text-white">
-                                                    {formatMoney(sc.on_profit.user_commission)}
-                                                </td>
-                                                <td className="py-2.5 px-4 font-medium text-emerald-700 dark:text-emerald-400">
-                                                    {formatMoney(sc.on_profit.company_net)}
-                                                </td>
-                                                <td className="py-2.5 px-4 font-bold text-slate-900 dark:text-white">
-                                                    {formatMoney(sc.on_sales.user_commission)}
-                                                </td>
-                                                <td className="py-2.5 px-4 font-medium text-emerald-700 dark:text-emerald-400">
-                                                    {formatMoney(sc.on_sales.company_net)}
-                                                </td>
-                                                <td className="py-2.5 px-4 text-right">
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => setCommissionPct(sc.rate_pct)}
-                                                        className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
-                                                            isSelected
-                                                                ? 'bg-indigo-600 text-white'
-                                                                : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-neutral-800 dark:text-neutral-300 dark:hover:bg-neutral-700'
-                                                        }`}
-                                                    >
-                                                        {isSelected ? 'Seleccionado' : 'Simular'}
-                                                    </button>
-                                                </td>
-                                            </tr>
-                                        )
-                                    })}
-                                </tbody>
-                            </table>
                         </div>
                     </div>
                 </div>
@@ -655,7 +719,7 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                 Auditoría Detallada de Órdenes ({orders.total} órdenes encontradas)
                             </h3>
                             <p className="text-xs text-slate-500 dark:text-neutral-400">
-                                Desglose exacto igual a Mercado Libre: Venta Bruta, Cargo por Venta + Envío, Impuestos retenidos (IVA 8% + ISR 2.5%), Total a recibir en ML, Costo de Compra y Ganancia Neta Real.
+                                Desglose transparente por orden con origen de costo, estado de envío, perfil fiscal y estado de conciliación.
                             </p>
                         </div>
 
@@ -668,36 +732,23 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                         <table className="w-full text-left text-xs">
                             <thead>
                                 <tr className="border-b border-slate-200 bg-slate-50 font-semibold text-slate-600 dark:border-neutral-800 dark:bg-neutral-800/40 dark:text-neutral-300">
-                                    <th className="py-3 px-3">Orden / Venta ML</th>
+                                    <th className="py-3 px-3">Orden / Cuenta ML</th>
                                     <th className="py-3 px-3">Canal</th>
                                     <th className="py-3 px-3">Producto / SKU</th>
                                     <th className="py-3 px-3">Estado</th>
                                     <th className="py-3 px-3 text-right">Venta Bruta</th>
                                     <th className="py-3 px-3 text-right">Cargo Venta + Envío</th>
-                                    <th className="py-3 px-3 text-right">Impuestos ML</th>
-                                    <th className="py-3 px-3 text-right font-bold text-sky-700 dark:text-sky-400">Recibes en ML</th>
+                                    <th className="py-3 px-3 text-right">Retenciones ML</th>
                                     <th className="py-3 px-3 text-right">Costo Compra</th>
-                                    <th className="py-3 px-3 text-right font-bold text-slate-900 dark:text-white">Ganancia Neta</th>
-                                    <th className="py-3 px-3 text-right">Margen</th>
+                                    <th className="py-3 px-3 text-right">Utilidad Op. Est.</th>
+                                    <th className="py-3 px-3 text-right font-bold text-slate-900 dark:text-white">Flujo Neto Est.</th>
                                 </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100 dark:divide-neutral-800">
                                 {(!orders.data || orders.data.length === 0) && (
                                     <tr>
-                                        <td colSpan={11} className="py-12 text-center text-slate-500 dark:text-neutral-400">
-                                            <div className="mx-auto flex max-w-sm flex-col items-center">
-                                                <div className="rounded-full bg-slate-100 p-3 dark:bg-neutral-800">
-                                                    <svg className="h-6 w-6 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                                                    </svg>
-                                                </div>
-                                                <p className="mt-3 text-sm font-semibold text-slate-800 dark:text-neutral-200">
-                                                    Sin órdenes de SYSCOM ni Llantas en este periodo
-                                                </p>
-                                                <p className="mt-1 text-xs text-slate-500 dark:text-neutral-400">
-                                                    Prueba seleccionando otro rango de fechas o eliminando filtros. El catálogo general de belleza ha sido excluido automáticamente.
-                                                </p>
-                                            </div>
+                                        <td colSpan={10} className="py-12 text-center text-slate-500 dark:text-neutral-400">
+                                            Sin órdenes de SYSCOM ni Llantas en este periodo y filtro.
                                         </td>
                                     </tr>
                                 )}
@@ -709,15 +760,19 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                         <tr
                                             key={order.id}
                                             className={`transition hover:bg-slate-50/80 dark:hover:bg-neutral-800/40 ${
-                                                isCancelled ? 'bg-rose-50/30 opacity-80 dark:bg-rose-950/10' : ''
+                                                isCancelled ? 'bg-rose-50/30 dark:bg-rose-950/10' : ''
                                             }`}
                                         >
-                                            {/* Orden / Fecha */}
                                             <td className="py-3 px-3">
                                                 <p className="font-bold text-slate-900 dark:text-white">#{order.order_id}</p>
+                                                {order.account_nickname && (
+                                                    <p className="text-[10px] font-semibold text-slate-600 dark:text-neutral-300">
+                                                        {order.account_nickname}
+                                                    </p>
+                                                )}
                                                 {hasDistinctPack && (
                                                     <p className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400">
-                                                        Venta: #{packOrDisplayId}
+                                                        Pack: #{packOrDisplayId}
                                                     </p>
                                                 )}
                                                 {order.shipping_id && (
@@ -728,7 +783,6 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                                 <p className="text-[11px] text-slate-500 dark:text-neutral-400">{order.created_at}</p>
                                             </td>
 
-                                            {/* Canal */}
                                             <td className="py-3 px-3">
                                                 <span className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-bold ${
                                                     order.channel === 'syscom'
@@ -746,100 +800,129 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                                 )}
                                             </td>
 
-                                            {/* Producto / SKU */}
                                             <td className="py-3 px-3 max-w-xs">
                                                 <p className="truncate font-medium text-slate-800 dark:text-neutral-200" title={order.title}>
                                                     {order.title}
                                                 </p>
                                                 <p className="text-[11px] text-slate-500 dark:text-neutral-400 font-mono">
                                                     SKU: {order.sku} · Cant: {order.quantity}
+                                                    {Number(order.physical_units || 0) > Number(order.quantity || 0) && (
+                                                        <span> ({order.physical_units} pzas)</span>
+                                                    )}
                                                 </p>
                                             </td>
 
-                                            {/* Estado */}
-                                            <td className="py-3 px-3">
+                                            <td className="py-3 px-3 space-y-1">
                                                 {isCancelled ? (
-                                                    <div>
-                                                        <span className="inline-flex rounded-md bg-rose-100 px-2 py-0.5 text-[11px] font-bold text-rose-700 dark:bg-rose-950 dark:text-rose-300">
-                                                            Cancelada / Devuelta
-                                                        </span>
+                                                    <div className="space-y-1">
+                                                        <StatusPill label="Cancelada / Devuelta" tone="rose" />
+                                                        {renderReturnStatusBadge(order)}
+                                                        <div>{renderReconciliationBadge(order)}</div>
+                                                        {order.has_cross_month_adjustments && (
+                                                            <div><StatusPill label="Ajuste otro mes" tone="purple" /></div>
+                                                        )}
                                                         {order.cancellation_reason && (
-                                                            <p className="mt-0.5 text-[10px] text-rose-600 dark:text-rose-400">
+                                                            <p className="text-[10px] text-rose-600 dark:text-rose-400">
                                                                 {order.cancellation_reason}
                                                             </p>
                                                         )}
                                                     </div>
                                                 ) : (
-                                                    <span className="inline-flex rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                                                        {order.shipping_status !== '—' ? order.shipping_status : 'Entregada'}
-                                                    </span>
-                                                )}
-                                            </td>
-
-                                            {/* Venta Bruta */}
-                                            <td className={`py-3 px-3 text-right font-medium ${isCancelled ? 'line-through text-slate-400' : 'text-slate-800 dark:text-neutral-200'}`}>
-                                                {formatMoney(order.gross_sale)}
-                                            </td>
-
-                                            {/* Cargo Venta + Envío ML */}
-                                            <td className="py-3 px-3 text-right text-slate-600 dark:text-neutral-400">
-                                                {isCancelled ? '—' : (
-                                                    <div>
-                                                        <p className="font-medium text-rose-600/90 dark:text-rose-400/90">
-                                                            -{formatMoney(Number(order.meli_fee || 0) + Number(order.shipping_fee || 0))}
-                                                        </p>
-                                                        <p className="text-[10px] text-slate-400">
-                                                            Venta: -{formatMoney(order.meli_fee)}
-                                                        </p>
-                                                        {Number(order.shipping_fee || 0) > 0 && (
-                                                            <p className="text-[10px] text-slate-400">
-                                                                Envío: -{formatMoney(order.shipping_fee)}
-                                                            </p>
+                                                    <div className="space-y-1">
+                                                        <StatusPill label={order.shipping_status !== '—' ? order.shipping_status : 'Activa'} tone="emerald" />
+                                                        {renderReturnStatusBadge(order)}
+                                                        <div>{renderReconciliationBadge(order)}</div>
+                                                        {order.has_cross_month_adjustments && (
+                                                            <div><StatusPill label="Ajuste otro mes" tone="purple" /></div>
                                                         )}
                                                     </div>
                                                 )}
                                             </td>
 
-                                            {/* Impuestos ML (IVA + ISR) */}
+                                            <td className={`py-3 px-3 text-right font-medium ${isCancelled ? 'line-through text-slate-400' : 'text-slate-800 dark:text-neutral-200'}`}>
+                                                {formatMoney(order.gross_sale)}
+                                            </td>
+
                                             <td className="py-3 px-3 text-right text-slate-600 dark:text-neutral-400">
-                                                {isCancelled ? '—' : (
+                                                <div className="space-y-0.5">
+                                                    {order.commission_original !== null ? (
+                                                        <p className="text-[10px] text-slate-500">
+                                                            Com: -{formatMoney(order.commission_original)}
+                                                            {order.commission_bonus > 0 && ` / +${formatMoney(order.commission_bonus)}`}
+                                                            {' '}→ <strong>{formatMoney(order.commission_net)}</strong>
+                                                        </p>
+                                                    ) : (
+                                                        <p className="text-[10px] text-slate-500">
+                                                            Venta: {isCancelled ? 'Pendiente' : `-${formatMoney(order.meli_fee)}`}
+                                                        </p>
+                                                    )}
+                                                    <p className="text-[10px] text-slate-500">
+                                                        Envío ida: {order.shipping_outbound !== null
+                                                            ? `-${formatMoney(order.shipping_outbound)}`
+                                                            : (order.shipping_fee !== null ? `-${formatMoney(order.shipping_fee)}` : 'Desconocido')}
+                                                        {order.shipping_bonus > 0 && ` / Bonif +${formatMoney(order.shipping_bonus)}`}
+                                                        {order.shipping_is_prorated && (
+                                                            <span> (1/{order.shipping_shared_orders_count})</span>
+                                                        )}
+                                                    </p>
+                                                    {(order.shipping_return_informed !== null || order.shipping_return_reconciled !== null) && (
+                                                        <p className="text-[10px] text-amber-700 dark:text-amber-400">
+                                                            Dev. inf: {order.shipping_return_informed !== null ? formatMoney(order.shipping_return_informed) : '—'}
+                                                            {' · '}Conc: {order.shipping_return_reconciled !== null ? formatMoney(order.shipping_return_reconciled) : 'No conc.'}
+                                                        </p>
+                                                    )}
                                                     <div>
-                                                        <p className="font-medium text-purple-700 dark:text-purple-400">
-                                                            -{formatMoney(order.taxes_fee)}
-                                                        </p>
-                                                        <p className="text-[10px] text-slate-400">
-                                                            IVA: -{formatMoney(order.iva_fee)}
-                                                        </p>
-                                                        <p className="text-[10px] text-slate-400">
-                                                            ISR: -{formatMoney(order.isr_fee)}
-                                                        </p>
+                                                        {renderFeeSourceBadge(order)}
                                                     </div>
-                                                )}
+                                                    <div>{renderShippingBadge(order)}</div>
+                                                </div>
                                             </td>
 
-                                            {/* Total a Recibir en ML */}
-                                            <td className="py-3 px-3 text-right">
-                                                {isCancelled ? '—' : (
-                                                    <div>
-                                                        <p className="font-bold text-sky-700 dark:text-sky-400">
-                                                            {formatMoney(order.meli_net_received)}
-                                                        </p>
+                                            <td className="py-3 px-3 text-right text-slate-600 dark:text-neutral-400">
+                                                <div className="space-y-0.5">
+                                                    <p className="font-medium text-purple-700 dark:text-purple-400">
+                                                        {order.taxes_fee !== null ? `-${formatMoney(order.taxes_fee)}` : (isCancelled ? 'Pendiente' : 'Desconocido')}
+                                                    </p>
+                                                    {(order.tax_iva_original !== null || order.tax_isr_original !== null) ? (
+                                                        <div className="text-[10px] text-slate-400 space-y-0.5">
+                                                            <p>IVA: {formatMoney(order.tax_iva_original ?? 0)} / Reemb: {formatMoney(order.tax_iva_refunded ?? 0)}</p>
+                                                            <p>ISR: {formatMoney(order.tax_isr_original ?? 0)} / Reemb: {formatMoney(order.tax_isr_refunded ?? 0)}</p>
+                                                        </div>
+                                                    ) : (order.taxes_fee !== null && !isCancelled && (
                                                         <p className="text-[10px] text-slate-400">
-                                                            {formatPercent(order.meli_net_received_pct)} de venta
+                                                            IVA {formatMoney(order.iva_fee)} · ISR {formatMoney(order.isr_fee)}
                                                         </p>
-                                                    </div>
-                                                )}
+                                                    ))}
+                                                    <div>{renderTaxBadge(order)}</div>
+                                                </div>
                                             </td>
 
-                                            {/* Costo Compra */}
                                             <td className="py-3 px-3 text-right font-medium text-slate-700 dark:text-neutral-300">
-                                                {isCancelled ? '—' : `-${formatMoney(order.product_cost)}`}
+                                                {isCancelled && order.cost_status !== 'cancelled_with_original_cost' ? 'Pendiente' : (
+                                                    <div className="space-y-0.5">
+                                                        <p>{order.product_cost !== null ? `-${formatMoney(order.product_cost)}` : 'No identificado'}</p>
+                                                        <div>{renderCostBadge(order)}</div>
+                                                    </div>
+                                                )}
                                             </td>
 
-                                            {/* Ganancia Neta */}
+                                            <td className="py-3 px-3 text-right font-bold">
+                                                {isCancelled ? (
+                                                    <StatusPill label="Pendiente" tone="amber" />
+                                                ) : order.operating_profit_estimated === null ? (
+                                                    <StatusPill label="Incompleto" tone="slate" />
+                                                ) : (
+                                                    <span className={order.operating_profit_estimated >= 0 ? 'text-sky-700 dark:text-sky-400' : 'text-rose-600 dark:text-rose-400'}>
+                                                        {order.operating_profit_estimated >= 0 ? '+' : ''}{formatMoney(order.operating_profit_estimated)}
+                                                    </span>
+                                                )}
+                                            </td>
+
                                             <td className="py-3 px-3 text-right font-black">
                                                 {isCancelled ? (
-                                                    <span className="text-slate-400">$0.00</span>
+                                                    <StatusPill label="Pendiente conciliar" tone="rose" />
+                                                ) : order.net_profit === null ? (
+                                                    <StatusPill label="Incompleto" tone="amber" />
                                                 ) : order.net_profit >= 0 ? (
                                                     <span className="text-emerald-600 dark:text-emerald-400">
                                                         +{formatMoney(order.net_profit)}
@@ -850,11 +933,6 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                                     </span>
                                                 )}
                                             </td>
-
-                                            {/* Margen */}
-                                            <td className="py-3 px-3 text-right font-medium text-slate-600 dark:text-neutral-400">
-                                                {isCancelled ? '—' : formatPercent(order.profit_margin_pct)}
-                                            </td>
                                         </tr>
                                     )
                                 })}
@@ -862,9 +940,577 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                         </table>
                     </div>
 
-                    {/* Paginación */}
                     <div className="mt-5 flex items-center justify-between border-t border-slate-100 pt-4 dark:border-neutral-800 print:hidden">
                         <Pagination links={orders.links} />
+                    </div>
+                </div>
+
+                {/* CONCILIACIÓN ECONÓMICA CONSOLIDADA (PASO 3.3 — SYSCOM VS LLANTAS) */}
+                {metrics.consolidated?.all && (
+                    <div className="rounded-2xl border border-indigo-200/80 bg-white p-6 shadow-xs dark:border-indigo-900/50 dark:bg-neutral-900">
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-slate-100 pb-4 dark:border-neutral-800">
+                            <div>
+                                <h2 className="text-lg font-black text-slate-900 dark:text-white">
+                                    Conciliación Económica Consolidada (Syscom &amp; Llantas)
+                                </h2>
+                                <p className="text-xs text-slate-500 dark:text-neutral-400">
+                                    Cobertura conciliada: <strong>{metrics.consolidated.all.reconciled_orders_count} / {metrics.consolidated.all.total_orders_count}</strong> órdenes ({metrics.consolidated.all.coverage_pct}%).
+                                    Las órdenes incompletas se mantienen visibles con sus motivos pendientes.
+                                </p>
+                            </div>
+                            <span className={`inline-flex items-center rounded-full px-3 py-1 text-xs font-bold ${
+                                metrics.consolidated.all.has_incomplete_orders
+                                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                                    : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                            }`}>
+                                {metrics.consolidated.all.pending_orders_count} pendientes de conciliación
+                            </span>
+                        </div>
+
+                        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Ventas Originales</p>
+                                <p className="mt-1 text-lg font-black text-slate-900 dark:text-white">{formatMoney(metrics.consolidated.all.original_sales)}</p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Reembolsos Confirmados</p>
+                                <p className="mt-1 text-lg font-black text-rose-600 dark:text-rose-400">
+                                    {metrics.consolidated.all.confirmed_refunds !== null ? formatMoney(metrics.consolidated.all.confirmed_refunds) : 'Sin confirmar'}
+                                </p>
+                                <p className="text-[10px] text-slate-400">Cob: {metrics.consolidated.all.confirmed_refunds_coverage}/{metrics.consolidated.all.total_orders_count}</p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Utilidad Conciliada</p>
+                                <p className="mt-1 text-lg font-black text-emerald-600 dark:text-emerald-400">
+                                    {metrics.consolidated.all.reconciled_profit !== null ? formatMoney(metrics.consolidated.all.reconciled_profit) : 'Pendiente'}
+                                </p>
+                                <p className="text-[10px] text-slate-400">Cob: {metrics.consolidated.all.reconciled_profit_coverage}/{metrics.consolidated.all.total_orders_count}</p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Pérdidas Definitivas</p>
+                                <p className="mt-1 text-lg font-black text-rose-600 dark:text-rose-400">{formatMoney(metrics.consolidated.all.definitive_losses)}</p>
+                                <p className="text-[10px] text-slate-400">{metrics.consolidated.all.definitive_losses_count} órdenes</p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Capital Comprometido</p>
+                                <p className="mt-1 text-lg font-black text-amber-600 dark:text-amber-400">
+                                    {metrics.consolidated.all.committed_capital !== null ? formatMoney(metrics.consolidated.all.committed_capital) : 'Desconocido'}
+                                </p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Activo Recuperable</p>
+                                <p className="mt-1 text-lg font-black text-emerald-700 dark:text-emerald-400">
+                                    {metrics.consolidated.all.recoverable_merchandise_value !== null ? formatMoney(metrics.consolidated.all.recoverable_merchandise_value) : 'Pendiente'}
+                                </p>
+                                <p className="text-[10px] text-slate-400">Mercancía (no efectivo)</p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Recup. Prov. Pendientes</p>
+                                <p className="mt-1 text-lg font-black text-amber-600 dark:text-amber-400">
+                                    {metrics.consolidated.all.provider_recoveries_pending !== null ? formatMoney(metrics.consolidated.all.provider_recoveries_pending) : 'Desconocido'}
+                                </p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Recup. Prov. Aplicadas</p>
+                                <p className="mt-1 text-lg font-black text-sky-600 dark:text-sky-400">{formatMoney(metrics.consolidated.all.provider_recoveries_applied)}</p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Flujo Efectivo Conciliado</p>
+                                <p className="mt-1 text-lg font-black text-indigo-600 dark:text-indigo-400">
+                                    {metrics.consolidated.all.reconciled_cashflow !== null ? formatMoney(metrics.consolidated.all.reconciled_cashflow) : 'Pendiente'}
+                                </p>
+                                <p className="text-[10px] text-slate-400">Cob: {metrics.consolidated.all.reconciled_cashflow_coverage}/{metrics.consolidated.all.total_orders_count}</p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                                <p className="text-[10px] font-bold uppercase text-slate-500">Syscom vs Llantas (Conc.)</p>
+                                <p className="mt-1 text-xs font-bold text-amber-700 dark:text-amber-400">
+                                    SYSCOM: {metrics.consolidated.syscom?.reconciled_orders_count ?? 0}/{metrics.consolidated.syscom?.total_orders_count ?? 0}
+                                </p>
+                                <p className="text-xs font-bold text-blue-700 dark:text-blue-400">
+                                    Llantas: {metrics.consolidated.llantas?.reconciled_orders_count ?? 0}/{metrics.consolidated.llantas?.total_orders_count ?? 0}
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+                )}
+
+                {/* SECCIÓN DEVOLUCIONES (SYSCOM & LLANTAS) */}
+                <div id="devoluciones" className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs dark:border-neutral-800 dark:bg-neutral-900">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-slate-100 pb-4 dark:border-neutral-800">
+                        <div>
+                            <h2 className="text-lg font-black text-slate-900 dark:text-white">Devoluciones (Syscom &amp; Llantas)</h2>
+                            <p className="text-xs text-slate-500 dark:text-neutral-400">
+                                Expedientes internos vinculados al ledger financiero de Mercado Libre. Sin modificación automática de existencias ni publicaciones.
+                            </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <select
+                                value={returnStatus}
+                                onChange={(e) => {
+                                    const val = e.target.value
+                                    setReturnStatus(val)
+                                    router.get('/rentabilidad-comisiones', {
+                                        period, from, to, channel, status, account_id: accountId, search,
+                                        return_status: val, return_search: returnSearch, tab: 'devoluciones',
+                                    }, { preserveState: true, preserveScroll: true })
+                                }}
+                                className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs dark:border-neutral-700 dark:bg-neutral-800"
+                            >
+                                <option value="all">Todos los estados</option>
+                                {Object.entries(returnsSection.status_labels || {}).map(([k, lbl]) => (
+                                    <option key={k} value={k}>{lbl}</option>
+                                ))}
+                            </select>
+                            <input
+                                type="text"
+                                placeholder="Buscar orden, SKU o reclamo..."
+                                value={returnSearch}
+                                onChange={(e) => setReturnSearch(e.target.value)}
+                                onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                        router.get('/rentabilidad-comisiones', {
+                                            period, from, to, channel, status, account_id: accountId, search,
+                                            return_status: returnStatus, return_search: returnSearch, tab: 'devoluciones',
+                                        }, { preserveState: true, preserveScroll: true })
+                                    }
+                                }}
+                                className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs dark:border-neutral-700 dark:bg-neutral-800"
+                            />
+                        </div>
+                    </div>
+
+                    {/* KPIs de Devoluciones */}
+                    <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-5">
+                        <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                            <p className="text-[10px] font-bold uppercase text-slate-500">Devoluciones Pendientes</p>
+                            <p className="mt-1 text-xl font-black text-amber-600 dark:text-amber-400">{returnsSection.kpis?.pending_count ?? 0}</p>
+                        </div>
+                        <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                            <p className="text-[10px] font-bold uppercase text-slate-500">Pérdidas Definitivas</p>
+                            <p className="mt-1 text-xl font-black text-rose-600 dark:text-rose-400">{formatMoney(returnsSection.kpis?.definitive_loss_total ?? 0)}</p>
+                        </div>
+                        <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                            <p className="text-[10px] font-bold uppercase text-slate-500">Capital Recuperable</p>
+                            <p className="mt-1 text-xl font-black text-emerald-600 dark:text-emerald-400">{formatMoney(returnsSection.kpis?.recoverable_capital_total ?? 0)}</p>
+                        </div>
+                        <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                            <p className="text-[10px] font-bold uppercase text-slate-500">Reembolsos Pend. Proveedor</p>
+                            <p className="mt-1 text-xl font-black text-sky-600 dark:text-sky-400">{formatMoney(returnsSection.kpis?.pending_provider_refunds_total ?? 0)}</p>
+                        </div>
+                        <div className="rounded-xl border border-slate-200 p-3 dark:border-neutral-800">
+                            <p className="text-[10px] font-bold uppercase text-slate-500">Costo Logístico Dev.</p>
+                            <p className="mt-1 text-xl font-black text-slate-800 dark:text-neutral-200">{formatMoney(returnsSection.kpis?.return_logistic_cost_total ?? 0)}</p>
+                        </div>
+                    </div>
+
+                    {/* Listado de Expedientes */}
+                    <div className="mt-4 overflow-x-auto">
+                        <table className="w-full text-left text-xs">
+                            <thead>
+                                <tr className="border-b border-slate-200 text-[11px] font-bold uppercase text-slate-500 dark:border-neutral-800">
+                                    <th className="py-2.5 px-2">Expediente / Orden</th>
+                                    <th className="py-2.5 px-2">Canal / SKU</th>
+                                    <th className="py-2.5 px-2">Estados</th>
+                                    <th className="py-2.5 px-2 text-right">Físico Rec./Afec.</th>
+                                    <th className="py-2.5 px-2 text-right">Recup. Prov.</th>
+                                    <th className="py-2.5 px-2 text-right">Val. Recup. Merc.</th>
+                                    <th className="py-2.5 px-2 text-right">Pérdida Def.</th>
+                                    <th className="py-2.5 px-2 text-right">Acción</th>
+                                </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-neutral-800">
+                                {(!returnsSection.cases || returnsSection.cases.length === 0) && (
+                                    <tr>
+                                        <td colSpan={8} className="py-8 text-center text-slate-500">
+                                            Sin expedientes de devolución registrados para los filtros actuales.
+                                        </td>
+                                    </tr>
+                                )}
+                                {(returnsSection.cases || []).map((rc) => (
+                                    <tr key={rc.id} className="hover:bg-slate-50/80 dark:hover:bg-neutral-800/40">
+                                        <td className="py-2.5 px-2">
+                                            <p className="font-bold text-slate-900 dark:text-white">Exp. #{rc.id} · Ord. #{rc.order_id}</p>
+                                            <p className="text-[10px] text-slate-500">{rc.account_nickname}{rc.claim_id ? ` · Claim #${rc.claim_id}` : ''}</p>
+                                        </td>
+                                        <td className="py-2.5 px-2">
+                                            <StatusPill label={rc.channel_label} tone={rc.channel === 'syscom' ? 'amber' : 'sky'} />
+                                            <p className="mt-0.5 font-mono text-[10px] text-slate-500">{rc.sku}</p>
+                                        </td>
+                                        <td className="py-2.5 px-2 space-y-0.5">
+                                            <div><StatusPill label={rc.status_label} tone={rc.status === 'conciliado' ? 'emerald' : 'amber'} /></div>
+                                            <p className="text-[10px] text-slate-500">ML: {rc.ml_financial_status}</p>
+                                        </td>
+                                        <td className="py-2.5 px-2 text-right font-mono">
+                                            {rc.total_physical_received} / {rc.total_physical_affected}
+                                        </td>
+                                        <td className="py-2.5 px-2 text-right font-semibold text-sky-700 dark:text-sky-400">
+                                            {formatMoney(rc.economics?.received_provider_recoveries ?? 0)}
+                                        </td>
+                                        <td className="py-2.5 px-2 text-right font-semibold text-emerald-700 dark:text-emerald-400">
+                                            {rc.economics?.recoverable_merchandise_value !== null
+                                                ? formatMoney(rc.economics.recoverable_merchandise_value)
+                                                : 'Pendiente'}
+                                        </td>
+                                        <td className="py-2.5 px-2 text-right font-black text-rose-600 dark:text-rose-400">
+                                            {rc.economics?.definitive_loss !== null
+                                                ? formatMoney(rc.economics.definitive_loss)
+                                                : 'Pendiente'}
+                                        </td>
+                                        <td className="py-2.5 px-2 text-right">
+                                            <Link
+                                                href={`/rentabilidad-comisiones/devoluciones/${rc.id}`}
+                                                className="inline-flex items-center rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-slate-800 dark:bg-indigo-600"
+                                            >
+                                                Ver detalle
+                                            </Link>
+                                        </td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                {/* CONCILIACIÓN MERCADO PAGO (IMPORTACIÓN DE REPORTES OFICIALES CSV) */}
+                <div id="mercado-pago" className="rounded-2xl border border-sky-200/80 bg-white p-6 shadow-xs dark:border-sky-900/50 dark:bg-neutral-900">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-slate-100 pb-4 dark:border-neutral-800">
+                        <div>
+                            <h2 className="text-lg font-black text-slate-900 dark:text-white">Conciliación Mercado Pago (Reportes Oficiales CSV)</h2>
+                            <p className="text-xs text-slate-500 dark:text-neutral-400">
+                                Soporta Reporte de Liberaciones y Todas las Transacciones (México, MXN). Previsualización sin escrituras financieras y confirmación explícita anti-doble-conteo.
+                            </p>
+                        </div>
+                    </div>
+
+                    <form
+                        onSubmit={(e) => {
+                            e.preventDefault()
+                            if (!mpAccountId || !mpFile) return
+                            setMpUploading(true)
+                            router.post('/rentabilidad-comisiones/mercado-pago/preview', {
+                                meli_account_id: mpAccountId,
+                                report_file: mpFile,
+                            }, {
+                                forceFormData: true,
+                                preserveScroll: true,
+                                onFinish: () => setMpUploading(false),
+                            })
+                        }}
+                        className="mt-4 flex flex-wrap items-end gap-3 text-xs"
+                    >
+                        <div>
+                            <label className="block font-semibold text-slate-600 dark:text-neutral-300">Cuenta Mercado Libre</label>
+                            <select
+                                value={mpAccountId}
+                                onChange={(e) => setMpAccountId(e.target.value)}
+                                className="mt-1 rounded-lg border border-slate-300 px-3 py-2 dark:border-neutral-700 dark:bg-neutral-800"
+                            >
+                                {(accounts || []).map((acc) => (
+                                    <option key={acc.id} value={acc.id}>{acc.nickname}</option>
+                                ))}
+                            </select>
+                        </div>
+                        <div className="flex-1 min-w-[220px]">
+                            <label className="block font-semibold text-slate-600 dark:text-neutral-300">Archivo CSV oficial (.csv)</label>
+                            <input
+                                type="file"
+                                accept=".csv,.txt"
+                                onChange={(e) => setMpFile(e.target.files?.[0] || null)}
+                                className="mt-1 block w-full rounded-lg border border-slate-300 px-2.5 py-1.5 dark:border-neutral-700 dark:bg-neutral-800"
+                            />
+                        </div>
+                        <button
+                            type="submit"
+                            disabled={mpUploading || !mpFile || !mpAccountId}
+                            className="rounded-lg bg-sky-600 px-4 py-2 font-bold text-white hover:bg-sky-700 disabled:opacity-50"
+                        >
+                            {mpUploading ? 'Analizando...' : 'Previsualizar CSV'}
+                        </button>
+                    </form>
+
+                    {mercadoPagoSection?.activeImport && (
+                        <div className="mt-5 rounded-xl border border-slate-200 p-4 dark:border-neutral-800 space-y-4">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="text-xs">
+                                    <p className="font-bold text-slate-900 dark:text-white">
+                                        Importación #{mercadoPagoSection.activeImport.id} · {mercadoPagoSection.activeImport.original_filename}
+                                    </p>
+                                    <p className="text-slate-500">
+                                        Tipo: <strong>{mercadoPagoSection.activeImport.report_type}</strong> · Periodo: <strong>{mercadoPagoSection.activeImport.period_from || '—'} a {mercadoPagoSection.activeImport.period_to || '—'}</strong> · Moneda: <strong>{mercadoPagoSection.activeImport.currency_id || '—'}</strong> · Estado: <strong>{mercadoPagoSection.activeImport.status}</strong>
+                                    </p>
+                                </div>
+                                {mercadoPagoSection.activeImport.status === 'previewed' && (
+                                    <button
+                                        type="button"
+                                        onClick={() => router.post(`/rentabilidad-comisiones/mercado-pago/${mercadoPagoSection.activeImport.id}/confirm`, {}, { preserveScroll: true })}
+                                        className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+                                    >
+                                        Confirmar importación
+                                    </button>
+                                )}
+                            </div>
+
+                            <div className="grid grid-cols-3 gap-2 sm:grid-cols-6 text-xs">
+                                <div className="rounded-lg bg-slate-50 p-2 dark:bg-neutral-800"><p className="text-[10px] text-slate-500">Total</p><p className="font-black">{mercadoPagoSection.activeImport.total_rows}</p></div>
+                                <div className="rounded-lg bg-emerald-50 p-2 dark:bg-emerald-950/30"><p className="text-[10px] text-emerald-700">Conciliadas</p><p className="font-black text-emerald-700">{mercadoPagoSection.activeImport.matched_rows}</p></div>
+                                <div className="rounded-lg bg-slate-50 p-2 dark:bg-neutral-800"><p className="text-[10px] text-slate-500">Duplicadas</p><p className="font-black">{mercadoPagoSection.activeImport.duplicate_rows}</p></div>
+                                <div className="rounded-lg bg-amber-50 p-2 dark:bg-amber-950/30"><p className="text-[10px] text-amber-700">Sin orden</p><p className="font-black text-amber-700">{mercadoPagoSection.activeImport.unmatched_rows}</p></div>
+                                <div className="rounded-lg bg-purple-50 p-2 dark:bg-purple-950/30"><p className="text-[10px] text-purple-700">Ambiguas</p><p className="font-black text-purple-700">{mercadoPagoSection.activeImport.ambiguous_rows}</p></div>
+                                <div className="rounded-lg bg-rose-50 p-2 dark:bg-rose-950/30"><p className="text-[10px] text-rose-700">Rechazadas</p><p className="font-black text-rose-700">{mercadoPagoSection.activeImport.rejected_rows}</p></div>
+                            </div>
+
+                            {mercadoPagoSection.activeImport.summary_meta?.fatal_error && (
+                                <p className="rounded-lg bg-rose-50 p-2 text-xs font-semibold text-rose-700">
+                                    {mercadoPagoSection.activeImport.summary_meta.fatal_error}
+                                </p>
+                            )}
+
+                            <div className="overflow-x-auto">
+                                <table className="w-full text-left text-xs">
+                                    <thead>
+                                        <tr className="border-b border-slate-200 text-[10px] font-bold uppercase text-slate-500 dark:border-neutral-800">
+                                            <th className="py-2 px-2">Fila</th>
+                                            <th className="py-2 px-2">SOURCE_ID / Orden</th>
+                                            <th className="py-2 px-2">Categoría</th>
+                                            <th className="py-2 px-2">Alcance</th>
+                                            <th className="py-2 px-2">Estado</th>
+                                            <th className="py-2 px-2 text-right">Neto</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100 dark:divide-neutral-800">
+                                        {(mercadoPagoSection.activeImport.rows || []).map((r) => (
+                                            <tr key={r.id}>
+                                                <td className="py-1.5 px-2 font-mono">{r.row_number}</td>
+                                                <td className="py-1.5 px-2 font-mono">{r.source_id || '—'} {r.order_id ? `→ #${r.order_id}` : ''}</td>
+                                                <td className="py-1.5 px-2">{r.movement_category || '—'}</td>
+                                                <td className="py-1.5 px-2">
+                                                    <StatusPill
+                                                        label={r.recognition_scope === 'economic_and_cash' ? 'Económico + Efectivo' : (r.recognition_scope === 'cash_only' ? 'Solo Efectivo' : 'No económico')}
+                                                        tone={r.recognition_scope === 'economic_and_cash' ? 'purple' : (r.recognition_scope === 'cash_only' ? 'sky' : 'slate')}
+                                                    />
+                                                </td>
+                                                <td className="py-1.5 px-2">
+                                                    <StatusPill label={r.row_status} tone={r.row_status === 'matched' ? 'emerald' : (r.row_status === 'rejected' ? 'rose' : 'amber')} />
+                                                    {r.validation_error && <p className="text-[10px] text-rose-600">{r.validation_error}</p>}
+                                                </td>
+                                                <td className="py-1.5 px-2 text-right font-bold">{formatMoney(r.net_amount)}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Historial de importaciones */}
+                    {(mercadoPagoSection?.history || []).length > 0 && (
+                        <div className="mt-5">
+                            <h3 className="text-xs font-bold uppercase text-slate-500">Historial de importaciones</h3>
+                            <div className="mt-2 overflow-x-auto">
+                                <table className="w-full text-left text-xs">
+                                    <thead>
+                                        <tr className="border-b border-slate-200 text-[10px] uppercase text-slate-500 dark:border-neutral-800">
+                                            <th className="py-2 px-2">ID / Archivo</th>
+                                            <th className="py-2 px-2">Cuenta / Tipo</th>
+                                            <th className="py-2 px-2">Estado</th>
+                                            <th className="py-2 px-2 text-right">Eventos / Vínculos</th>
+                                            <th className="py-2 px-2 text-right">Acción</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100 dark:divide-neutral-800">
+                                        {mercadoPagoSection.history.map((h) => (
+                                            <tr key={h.id}>
+                                                <td className="py-2 px-2 font-medium">#{h.id} · {h.original_filename} <span className="text-[10px] text-slate-400">({h.file_sha256})</span></td>
+                                                <td className="py-2 px-2">{h.account_nickname} · {h.report_type}</td>
+                                                <td className="py-2 px-2"><StatusPill label={h.status} tone={h.status === 'confirmed' ? 'emerald' : (h.status === 'failed' ? 'rose' : 'amber')} /></td>
+                                                <td className="py-2 px-2 text-right font-mono">{h.events_created} ev / {h.links_created} lnk</td>
+                                                <td className="py-2 px-2 text-right">
+                                                    <Link href={`/rentabilidad-comisiones?tab=mercado_pago&mp_import_id=${h.id}`} className="text-sky-600 hover:underline font-semibold">
+                                                        Ver
+                                                    </Link>
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    )}
+                </div>
+
+                {/* CIERRES MENSUALES Y COMISIONES AUDITABLES (PASO 4) */}
+                <div id="cierres-comisiones" className="rounded-2xl border border-emerald-200/80 bg-white p-6 shadow-xs dark:border-emerald-900/50 dark:bg-neutral-900">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-slate-100 pb-4 dark:border-neutral-800">
+                        <div>
+                            <h2 className="text-lg font-black text-slate-900 dark:text-white">Cierres Mensuales y Comisiones</h2>
+                            <p className="text-xs text-slate-500 dark:text-neutral-400">
+                                Liquidaciones oficiales basadas en reglas expresamente autorizadas y snapshots inmutables. Sin transferencias bancarias automáticas.
+                            </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <input
+                                type="month"
+                                value={closePeriod}
+                                onChange={(e) => {
+                                    const val = e.target.value
+                                    setClosePeriod(val)
+                                    router.get('/rentabilidad-comisiones', {
+                                        period, from, to, channel, status, account_id: accountId, search,
+                                        close_period: val, tab: 'cierres',
+                                    }, { preserveState: true, preserveScroll: true })
+                                }}
+                                className="rounded-lg border border-slate-300 px-2.5 py-1.5 dark:border-neutral-700 dark:bg-neutral-800"
+                            />
+                            <button
+                                type="button"
+                                onClick={() => router.post('/rentabilidad-comisiones/cierres/generar', {
+                                    period_ym: closePeriod,
+                                    channel: 'syscom',
+                                    meli_account_id: accountId !== 'all' ? accountId : null,
+                                }, { preserveScroll: true })}
+                                className="rounded-lg bg-amber-600 px-3 py-1.5 font-bold text-white hover:bg-amber-700"
+                            >
+                                Generar borrador SYSCOM
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => router.post('/rentabilidad-comisiones/cierres/generar', {
+                                    period_ym: closePeriod,
+                                    channel: 'llantas',
+                                    meli_account_id: accountId !== 'all' ? accountId : null,
+                                }, { preserveScroll: true })}
+                                className="rounded-lg bg-blue-600 px-3 py-1.5 font-bold text-white hover:bg-blue-700"
+                            >
+                                Generar borrador Llantas
+                            </button>
+                        </div>
+                    </div>
+
+                    {/* Simulador independiente por canal (NO modifica reglas contractuales ni crea cierres) */}
+                    <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-neutral-800 dark:bg-neutral-800/40">
+                        <p className="text-xs font-bold uppercase text-slate-600 dark:text-neutral-300">
+                            Simulador independiente por canal (solo referencial · no modifica reglas ni crea cierres)
+                        </p>
+                        <div className="mt-2 grid grid-cols-1 gap-4 sm:grid-cols-2 text-xs">
+                            <div className="flex items-center justify-between gap-3 rounded-lg bg-white p-3 dark:bg-neutral-900">
+                                <div>
+                                    <p className="font-bold text-amber-700 dark:text-amber-400">SYSCOM</p>
+                                    <p className="text-[11px] text-slate-500">
+                                        Utilidad conciliada: {formatMoney(metrics.consolidated?.syscom?.reconciled_profit ?? 0)}
+                                    </p>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                    <input
+                                        type="number"
+                                        min={0}
+                                        max={100}
+                                        step="0.5"
+                                        value={simSyscomPct}
+                                        onChange={(e) => setSimSyscomPct(Number(e.target.value))}
+                                        className="w-16 rounded border border-slate-300 px-2 py-1 text-right dark:border-neutral-700 dark:bg-neutral-800"
+                                    />
+                                    <span>% →</span>
+                                    <strong className="text-emerald-700 dark:text-emerald-400">
+                                        {formatMoney(Math.max(0, Number(metrics.consolidated?.syscom?.reconciled_profit ?? 0)) * (simSyscomPct / 100))}
+                                    </strong>
+                                </div>
+                            </div>
+                            <div className="flex items-center justify-between gap-3 rounded-lg bg-white p-3 dark:bg-neutral-900">
+                                <div>
+                                    <p className="font-bold text-blue-700 dark:text-blue-400">Llantas</p>
+                                    <p className="text-[11px] text-slate-500">
+                                        Utilidad conciliada: {formatMoney(metrics.consolidated?.llantas?.reconciled_profit ?? 0)}
+                                    </p>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                    <input
+                                        type="number"
+                                        min={0}
+                                        max={100}
+                                        step="0.5"
+                                        value={simLlantasPct}
+                                        onChange={(e) => setSimLlantasPct(Number(e.target.value))}
+                                        className="w-16 rounded border border-slate-300 px-2 py-1 text-right dark:border-neutral-700 dark:bg-neutral-800"
+                                    />
+                                    <span>% →</span>
+                                    <strong className="text-emerald-700 dark:text-emerald-400">
+                                        {formatMoney(Math.max(0, Number(metrics.consolidated?.llantas?.reconciled_profit ?? 0)) * (simLlantasPct / 100))}
+                                    </strong>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Listado de cierres del mes */}
+                    <div className="mt-4 overflow-x-auto">
+                        <table className="w-full text-left text-xs">
+                            <thead>
+                                <tr className="border-b border-slate-200 text-[10px] font-bold uppercase text-slate-500 dark:border-neutral-800">
+                                    <th className="py-2 px-2">Periodo / Canal</th>
+                                    <th className="py-2 px-2">Estado / Cobertura</th>
+                                    <th className="py-2 px-2 text-right">Utilidad Conc.</th>
+                                    <th className="py-2 px-2 text-right">Base Elegible</th>
+                                    <th className="py-2 px-2 text-right">% / Com. Calc.</th>
+                                    <th className="py-2 px-2 text-right">Ajustes Ant.</th>
+                                    <th className="py-2 px-2 text-right">Autorizada / Pagada</th>
+                                    <th className="py-2 px-2 text-right">Acciones</th>
+                                </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-neutral-800">
+                                {(monthlyClosesSection?.closes || []).length === 0 && (
+                                    <tr>
+                                        <td colSpan={8} className="py-6 text-center text-slate-500">
+                                            Sin cierres mensuales generados para {closePeriod}.
+                                        </td>
+                                    </tr>
+                                )}
+                                {(monthlyClosesSection?.closes || []).map((c) => (
+                                    <tr key={c.id}>
+                                        <td className="py-2 px-2">
+                                            <p className="font-bold text-slate-900 dark:text-white">#{c.id} · {c.period_ym} · {c.channel.toUpperCase()}</p>
+                                            <p className="text-[10px] text-slate-500">{c.account_nickname} · {c.beneficiary_name}</p>
+                                        </td>
+                                        <td className="py-2 px-2">
+                                            <StatusPill label={c.status} tone={c.status === 'liquidado' || c.status === 'aprobado' ? 'emerald' : (c.status === 'anulado' ? 'rose' : 'amber')} />
+                                            <p className="text-[10px] text-slate-500">{c.included_orders_count}/{c.total_orders_count} ({c.coverage_pct}%)</p>
+                                        </td>
+                                        <td className="py-2 px-2 text-right font-semibold">{formatMoney(c.reconciled_profit)}</td>
+                                        <td className="py-2 px-2 text-right font-semibold">{formatMoney(c.eligible_base)}</td>
+                                        <td className="py-2 px-2 text-right">{c.rate_pct}% · {formatMoney(c.calculated_commission)}</td>
+                                        <td className="py-2 px-2 text-right">{formatMoney(c.prior_period_adjustments)}</td>
+                                        <td className="py-2 px-2 text-right font-bold">
+                                            {formatMoney(c.authorized_commission)} / <span className="text-emerald-600">{formatMoney(c.paid_commission)}</span>
+                                        </td>
+                                        <td className="py-2 px-2 text-right space-x-2">
+                                            {c.status === 'listo_revision' && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => router.post(`/rentabilidad-comisiones/cierres/${c.id}/aprobar`, {}, { preserveScroll: true })}
+                                                    className="rounded bg-emerald-600 px-2 py-1 text-[10px] font-bold text-white"
+                                                >
+                                                    Aprobar
+                                                </button>
+                                            )}
+                                            {c.status === 'aprobado' && !c.settlement_id && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => router.post(`/rentabilidad-comisiones/cierres/${c.id}/liquidar`, {}, { preserveScroll: true })}
+                                                    className="rounded bg-indigo-600 px-2 py-1 text-[10px] font-bold text-white"
+                                                >
+                                                    Autorizar Liq.
+                                                </button>
+                                            )}
+                                            <a
+                                                href={`/rentabilidad-comisiones/cierres/${c.id}/export-csv`}
+                                                className="inline-block rounded bg-slate-800 px-2 py-1 text-[10px] font-bold text-white"
+                                            >
+                                                CSV
+                                            </a>
+                                        </td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
                     </div>
                 </div>
             </div>
