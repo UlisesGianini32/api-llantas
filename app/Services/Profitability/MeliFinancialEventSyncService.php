@@ -582,6 +582,7 @@ class MeliFinancialEventSyncService
             ->where('order_id', $orderId)
             ->where('source', FinancialSourceEvent::SOURCE_ML_BILLING)
             ->where('movement_type', 'TAX_REFUND')
+            ->where('reconciliation_status', '!=', 'superseded_by_repair')
             ->get(['amount_cents', 'revision_number', 'payload']);
 
         $state = [];

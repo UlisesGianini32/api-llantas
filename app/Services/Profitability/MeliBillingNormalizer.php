@@ -96,17 +96,31 @@ class MeliBillingNormalizer
 
     /**
      * Construye la clave determinística base para una retención fiscal (incluso sin tax_id).
+     * Para impuestos desconocidos (`other`) sin `tax_id`, agrega un discriminador determinístico
+     * para evitar colisiones silenciosas bajo `other:default`.
      */
-    public function taxBaseIdentity(int $accountId, string $orderId, string $paymentId, string $concept, string $entity, ?string $taxId = null): string
-    {
+    public function taxBaseIdentity(
+        int $accountId,
+        string $orderId,
+        string $paymentId,
+        string $concept,
+        string $entity,
+        ?string $taxId = null,
+        ?string $unknownDiscriminator = null,
+    ): string {
         $cleanTaxId = trim((string) $taxId);
         if ($cleanTaxId !== '') {
             return "tax:{$accountId}:{$orderId}:{$paymentId}:id:{$cleanTaxId}";
         }
 
         $cleanEntity = $entity !== '' ? $entity : 'default';
+        $base = "tax:{$accountId}:{$orderId}:{$paymentId}:{$concept}:{$cleanEntity}";
 
-        return "tax:{$accountId}:{$orderId}:{$paymentId}:{$concept}:{$cleanEntity}";
+        if ($unknownDiscriminator !== null && trim($unknownDiscriminator) !== '') {
+            return $base.':'.trim($unknownDiscriminator);
+        }
+
+        return $base;
     }
 
     /**
@@ -142,11 +156,11 @@ class MeliBillingNormalizer
             if (array_is_list($row['charge_info'])) {
                 foreach ($row['charge_info'] as $item) {
                     if (is_array($item)) {
-                        $items[] = $item;
+                        $items[] = $this->unwrapDetailChargeItem($item);
                     }
                 }
             } elseif ($row['charge_info'] !== []) {
-                $items[] = $row['charge_info'];
+                $items[] = $this->unwrapDetailChargeItem($row['charge_info']);
             }
         }
 
@@ -154,17 +168,47 @@ class MeliBillingNormalizer
             if (isset($row[$key]) && is_array($row[$key]) && array_is_list($row[$key])) {
                 foreach ($row[$key] as $item) {
                     if (is_array($item)) {
-                        $items[] = $item;
+                        $items[] = $this->unwrapDetailChargeItem($item);
                     }
                 }
             }
         }
 
         if ($items === [] && (isset($row['detail_type']) || isset($row['detail_sub_type']))) {
-            $items[] = $row;
+            $items[] = $this->unwrapDetailChargeItem($row);
         }
 
         return $items;
+    }
+
+    /**
+     * Desenvuelve un elemento de `details[]` que en la API real de Billing ML
+     * anida `charge_info`, `sales_info`, `discount_info` y `shipping_info`.
+     *
+     * @param  array<string, mixed>  $item
+     * @return array<string, mixed>
+     */
+    private function unwrapDetailChargeItem(array $item): array
+    {
+        $chargeInfo = is_array($item['charge_info'] ?? null) ? $item['charge_info'] : [];
+        $salesInfo = is_array($item['sales_info'] ?? null) ? $item['sales_info'] : [];
+        $discountInfo = is_array($item['discount_info'] ?? null) ? $item['discount_info'] : [];
+
+        if ($chargeInfo === [] && $salesInfo === [] && $discountInfo === []) {
+            return $item;
+        }
+
+        return array_merge($chargeInfo, [
+            'detail_id' => $item['detail_id'] ?? $chargeInfo['detail_id'] ?? $item['id'] ?? $chargeInfo['id'] ?? null,
+            'detail_type' => $item['detail_type'] ?? $chargeInfo['detail_type'] ?? $item['type'] ?? $chargeInfo['type'] ?? null,
+            'detail_sub_type' => $item['detail_sub_type'] ?? $chargeInfo['detail_sub_type'] ?? $item['sub_type'] ?? $chargeInfo['sub_type'] ?? null,
+            'detail_amount' => $item['detail_amount'] ?? $item['amount'] ?? $chargeInfo['detail_amount'] ?? $chargeInfo['amount'] ?? null,
+            'currency_id' => $item['currency_id'] ?? $chargeInfo['currency_id'] ?? $salesInfo['currency_id'] ?? null,
+            'creation_date_time' => $item['creation_date_time'] ?? $item['date'] ?? $chargeInfo['creation_date_time'] ?? $salesInfo['sale_date_time'] ?? $item['date_created'] ?? null,
+            'concept_type' => $item['concept_type'] ?? $chargeInfo['concept_type'] ?? $chargeInfo['transaction_detail'] ?? null,
+            'status' => $item['status'] ?? $chargeInfo['status'] ?? null,
+            '_discount_info' => $discountInfo,
+        ]);
     }
 
     /**
@@ -216,8 +260,11 @@ class MeliBillingNormalizer
         $rawAmountCents = $this->toCents((float) $rawAmount);
         $classification = $this->classifyChargeCode($detailType, $detailSubType, $rawAmountCents);
 
-        $eventDate = $this->parseDate($charge['creation_date_time'] ?? $charge['date_created'] ?? null);
+        $eventDate = $this->parseDate($charge['creation_date_time'] ?? $charge['date'] ?? $charge['date_created'] ?? null);
         $accountingPeriod = $eventDate?->format('Y-m');
+        $effectiveDiscountInfo = is_array($charge['_discount_info'] ?? null) && $charge['_discount_info'] !== []
+            ? $charge['_discount_info']
+            : $discountInfo;
 
         [$currencyId, $currencySource] = $this->resolveCurrency(
             $this->firstNonEmptyString([$charge['currency_id'] ?? null, $rowCurrencyFallback]),
@@ -255,8 +302,8 @@ class MeliBillingNormalizer
             'detail_sub_type' => $detailSubType !== '' ? $detailSubType : null,
             'concept_type' => isset($charge['concept_type']) ? (string) $charge['concept_type'] : null,
             'detail_amount' => round((float) $rawAmount, 2),
-            'discount_amount_observed' => isset($discountInfo['discount_amount']) && is_numeric($discountInfo['discount_amount'])
-                ? round((float) $discountInfo['discount_amount'], 2)
+            'discount_amount_observed' => isset($effectiveDiscountInfo['discount_amount']) && is_numeric($effectiveDiscountInfo['discount_amount'])
+                ? round((float) $effectiveDiscountInfo['discount_amount'], 2)
                 : null,
             'creation_date_time' => $eventDate?->toIso8601String(),
             'status' => isset($charge['status']) ? (string) $charge['status'] : null,
@@ -377,8 +424,9 @@ class MeliBillingNormalizer
         $paymentCurrency = $this->firstNonEmptyString([$payment['currency_id'] ?? null, $rowCurrencyFallback]);
 
         $events = [];
+        $seenBaseIdentities = [];
 
-        foreach ($taxRows as $tax) {
+        foreach ($taxRows as $taxIndex => $tax) {
             if (! is_array($tax)) {
                 continue;
             }
@@ -400,6 +448,22 @@ class MeliBillingNormalizer
                 $account,
             );
 
+            $sanitizedTaxEvidence = $this->sanitizeTaxEvidence($tax);
+            $originalAmount = $tax['original_amount'] ?? $tax['amount'] ?? null;
+            $refundedAmount = $tax['refunded_amount'] ?? null;
+
+            $unknownDiscriminator = null;
+            if ($taxId === '' && $concept === 'other') {
+                $fpSeed = implode('|', [
+                    (string) ($sanitizedTaxEvidence['mov_detail'] ?? $sanitizedTaxEvidence['mov_detail_code'] ?? ''),
+                    (string) ($sanitizedTaxEvidence['mov_financial_entity'] ?? $sanitizedTaxEvidence['mov_financial_entity_code'] ?? ''),
+                    (string) ($sanitizedTaxEvidence['tax_type'] ?? $sanitizedTaxEvidence['type'] ?? ''),
+                    (string) ($sanitizedTaxEvidence['tax_status'] ?? ''),
+                    is_numeric($originalAmount) ? (string) $this->toCents((float) $originalAmount) : 'noamt',
+                ]);
+                $unknownDiscriminator = 'u'.substr(hash('sha256', $fpSeed), 0, 12);
+            }
+
             $baseIdentity = $this->taxBaseIdentity(
                 accountId: (int) $account->id,
                 orderId: (string) $order->order_id,
@@ -407,13 +471,20 @@ class MeliBillingNormalizer
                 concept: $concept,
                 entity: $entity,
                 taxId: $taxId !== '' ? $taxId : null,
+                unknownDiscriminator: $unknownDiscriminator,
             );
 
-            $originalAmount = $tax['original_amount'] ?? $tax['amount'] ?? null;
-            $refundedAmount = $tax['refunded_amount'] ?? null;
+            // Evitar colisión silenciosa si existen múltiples filas fiscales idénticas sin tax_id en el mismo pago
+            if (isset($seenBaseIdentities[$baseIdentity]) && $taxId === '') {
+                $seenBaseIdentities[$baseIdentity]++;
+                $baseIdentity .= ':dup'.$seenBaseIdentities[$baseIdentity];
+            } else {
+                $seenBaseIdentities[$baseIdentity] = 1;
+            }
 
             $taxEventDate = $this->parseDate($tax['date_created'] ?? null) ?? $paymentDate;
-            $refundEventDate = $this->parseDate($tax['date_last_updated'] ?? $tax['refund_date'] ?? null) ?? $observedAt;
+            // PASO 5.5.2 (Tarea 9): NO atribuir la fecha de observación como fecha efectiva confirmada de devolución fiscal.
+            $refundEventDate = $this->parseDate($tax['date_last_updated'] ?? $tax['refund_date'] ?? null);
 
             if (is_numeric($originalAmount) && (float) $originalAmount > 0) {
                 $origCents = $this->toCents((float) $originalAmount);
@@ -456,6 +527,8 @@ class MeliBillingNormalizer
                         'entity' => $entity !== '' ? $entity : null,
                         'original_amount' => round((float) $originalAmount, 2),
                         'refunded_amount_snapshot' => is_numeric($refundedAmount) ? round((float) $refundedAmount, 2) : 0.0,
+                        'event_date_confirmed' => $taxEventDate !== null,
+                        'raw_tax_evidence' => $sanitizedTaxEvidence !== [] ? $sanitizedTaxEvidence : null,
                     ], static fn ($v) => $v !== null),
                 ];
             }
@@ -495,7 +568,7 @@ class MeliBillingNormalizer
                         'currency_id' => $currencyId,
                         'currency_source' => $currencySource,
                         'event_date' => $refundEventDate,
-                        'accounting_period' => $refundEventDate->format('Y-m'),
+                        'accounting_period' => $refundEventDate?->format('Y-m'),
                         'observed_at' => $observedAt,
                         'reconciliation_status' => $reconciliationStatus,
                         'revision_number' => $nextRevision,
@@ -507,6 +580,8 @@ class MeliBillingNormalizer
                             'previous_refunded_cents' => (int) $currentState['refunded_cents'],
                             'cumulative_refunded_cents' => $targetRefundedCents,
                             'delta_refunded_cents' => $deltaCents,
+                            'event_date_confirmed' => $refundEventDate !== null,
+                            'raw_tax_evidence' => $sanitizedTaxEvidence !== [] ? $sanitizedTaxEvidence : null,
                         ], static fn ($v) => $v !== null),
                     ];
 
@@ -522,30 +597,52 @@ class MeliBillingNormalizer
     }
 
     /**
+     * Clasifica el concepto fiscal (iva, isr, other) exclusivamente por evidencia real de ML
+     * (incluyendo campos reales `mov_financial_entity` y `mov_detail`, además de formatos normalizados
+     * y objetos anidados). Jamás infiere por importes.
+     *
      * @param  array<string, mixed>  $tax
      */
-    private function normalizeTaxConcept(array $tax): string
+    public function normalizeTaxConcept(array $tax): string
     {
         $candidates = [
+            $tax['mov_financial_entity'] ?? null,
+            $tax['mov_financial_entity_code'] ?? null,
+            $tax['mov_detail'] ?? null,
+            $tax['mov_detail_code'] ?? null,
             $tax['concept'] ?? null,
             $tax['tax_type'] ?? null,
-            $tax['mov_financial_entity_code'] ?? null,
-            $tax['mov_detail_code'] ?? null,
             $tax['type'] ?? null,
             $tax['name'] ?? null,
             $tax['description'] ?? null,
         ];
 
-        $haystack = mb_strtolower(trim(implode(' ', array_filter(array_map(
-            static fn ($v) => is_scalar($v) ? (string) $v : '',
-            $candidates
-        )))));
+        $tokens = [];
+        foreach ($candidates as $candidate) {
+            if (is_scalar($candidate)) {
+                $s = trim((string) $candidate);
+                if ($s !== '') {
+                    $tokens[] = $s;
+                }
+            } elseif (is_array($candidate)) {
+                foreach (['code', 'id', 'name', 'type', 'value'] as $nestedKey) {
+                    if (isset($candidate[$nestedKey]) && is_scalar($candidate[$nestedKey])) {
+                        $s = trim((string) $candidate[$nestedKey]);
+                        if ($s !== '') {
+                            $tokens[] = $s;
+                        }
+                    }
+                }
+            }
+        }
 
-        if (str_contains($haystack, 'iva') || str_contains($haystack, 'vat')) {
+        $haystack = mb_strtolower(trim(implode(' ', $tokens)));
+
+        if ($haystack !== '' && preg_match('/\b(iva|vat)\b|(?:^|[_\-\s])(iva|vat)(?:$|[_\-\s])/u', $haystack)) {
             return 'iva';
         }
 
-        if (str_contains($haystack, 'isr') || str_contains($haystack, 'income_tax') || str_contains($haystack, 'renta')) {
+        if ($haystack !== '' && preg_match('/\b(isr|income_tax|renta)\b|(?:^|[_\-\s])(isr|income_tax|renta)(?:$|[_\-\s])/u', $haystack)) {
             return 'isr';
         }
 
@@ -555,11 +652,81 @@ class MeliBillingNormalizer
     /**
      * @param  array<string, mixed>  $tax
      */
-    private function normalizeTaxEntity(array $tax): string
+    public function normalizeTaxEntity(array $tax): string
     {
-        $raw = trim((string) ($tax['entity'] ?? $tax['authority'] ?? $tax['jurisdiction'] ?? ''));
+        $rawCandidate = $tax['entity']
+            ?? $tax['authority']
+            ?? $tax['jurisdiction']
+            ?? $tax['mov_financial_entity']
+            ?? $tax['mov_financial_entity_code']
+            ?? null;
+
+        if (is_array($rawCandidate)) {
+            $rawCandidate = $rawCandidate['code'] ?? $rawCandidate['name'] ?? $rawCandidate['id'] ?? '';
+        }
+
+        $raw = is_scalar($rawCandidate) ? trim((string) $rawCandidate) : '';
 
         return $raw !== '' ? mb_strtolower(preg_replace('/[^a-zA-Z0-9_-]+/', '_', $raw) ?? 'default') : 'default';
+    }
+
+    /**
+     * Preserva únicamente evidencia fiscal permitida (allowlist sin PII ni credenciales).
+     *
+     * @param  array<string, mixed>  $tax
+     * @return array<string, mixed>
+     */
+    public function sanitizeTaxEvidence(array $tax): array
+    {
+        $allowedKeys = [
+            'tax_id',
+            'id',
+            'mov_detail',
+            'mov_detail_code',
+            'mov_financial_entity',
+            'mov_financial_entity_code',
+            'tax_status',
+            'concept',
+            'tax_type',
+            'type',
+            'entity',
+            'authority',
+            'jurisdiction',
+            'currency_id',
+            'original_amount',
+            'refunded_amount',
+            'date_created',
+            'date_last_updated',
+            'refund_date',
+        ];
+
+        $out = [];
+        foreach ($allowedKeys as $key) {
+            if (! array_key_exists($key, $tax) || $tax[$key] === null) {
+                continue;
+            }
+            $val = $tax[$key];
+            if (is_numeric($val) && in_array($key, ['original_amount', 'refunded_amount'], true)) {
+                $out[$key] = round((float) $val, 2);
+            } elseif (is_scalar($val)) {
+                $str = trim((string) $val);
+                if ($str !== '') {
+                    $out[$key] = mb_substr($str, 0, 120);
+                }
+            } elseif (is_array($val)) {
+                $nested = [];
+                foreach (['code', 'id', 'name', 'type'] as $nk) {
+                    if (isset($val[$nk]) && is_scalar($val[$nk]) && trim((string) $val[$nk]) !== '') {
+                        $nested[$nk] = mb_substr(trim((string) $val[$nk]), 0, 120);
+                    }
+                }
+                if ($nested !== []) {
+                    $out[$key] = $nested;
+                }
+            }
+        }
+
+        return $out;
     }
 
     /**

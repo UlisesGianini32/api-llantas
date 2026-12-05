@@ -32,6 +32,7 @@ class MeliOrderReconciliationCalculator
                 $q->where('meli_order_id', $order->id)
                     ->orWhere('order_id', (string) $order->order_id);
             })
+            ->where('reconciliation_status', '!=', 'superseded_by_repair')
             ->orderBy('id')
             ->get();
 
