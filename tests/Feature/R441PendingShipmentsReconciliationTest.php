@@ -806,4 +806,346 @@ class R441PendingShipmentsReconciliationTest extends TestCase
         $this->assertSame('success', $snapshot['meli_orders_sync']['pending_shipments_status']);
         $this->assertSame(1, $snapshot['meli_orders_sync']['pending_shipments_transitioned']);
     }
+
+    // P1-T01: Presupuesto restante de una sola solicitud con respuesta HTTP 429 (no reintenta ni excede presupuesto).
+    public function test_p1_01_single_remaining_http_budget_with_429_does_not_retry_or_exceed_budget(): void
+    {
+        MeliOrder::query()->create([
+            'meli_account_id' => $this->primaryAccount->id,
+            'order_id' => 'P1-429-1',
+            'status' => 'paid',
+            'shipping_id' => '48790000001',
+            'shipping_status' => 'pending',
+            'shipping_substatus' => 'buffered',
+        ]);
+
+        Http::fake([
+            'https://api.mercadolibre.com/shipments/48790000001' => Http::response(
+                ['message' => 'too_many_requests'],
+                429,
+                ['Retry-After' => '5']
+            ),
+        ]);
+
+        $this->artisan('ams:refresh-pending-shipments --max=10 --max-http=1')
+            ->assertExitCode(1);
+
+        // Estrictamente 1 solicitud HTTP: no reintentó el 429 al agotarse el presupuesto.
+        $this->assertCount(1, Http::recorded());
+        Sleep::assertNeverSlept();
+    }
+
+    // P1-T02: Presupuesto agotado por renovación OAuth (contabiliza OAuth y detiene sin exceder).
+    public function test_p1_02_oauth_refresh_is_counted_in_http_budget_and_stops_when_exhausted(): void
+    {
+        $this->primaryAccount->update([
+            'expires_at' => now()->subMinutes(1), // Fuerza renovación proactiva OAuth
+        ]);
+
+        MeliOrder::query()->create([
+            'meli_account_id' => $this->primaryAccount->id,
+            'order_id' => 'P1-OAUTH-1',
+            'status' => 'paid',
+            'shipping_id' => '48790000002',
+            'shipping_status' => 'pending',
+            'shipping_substatus' => 'buffered',
+        ]);
+
+        Http::fake(function (Request $request) {
+            if (str_contains($request->url(), '/oauth/token')) {
+                return Http::response([
+                    'access_token' => 'primary-secret-token-refreshed',
+                    'refresh_token' => 'primary-secret-refresh-2',
+                    'expires_in' => 21600,
+                ], 200);
+            }
+
+            return Http::response($this->makeShipment('48790000002', 'ready_to_ship', 'ready_to_print'), 200);
+        });
+
+        // Presupuesto total = 1: el POST /oauth/token consume esa solicitud y NO se ejecuta GET /shipments.
+        $this->artisan('ams:refresh-pending-shipments --max=10 --max-http=1')
+            ->assertExitCode(1);
+
+        $this->assertCount(1, Http::recorded());
+        $this->assertStringContainsString('/oauth/token', Http::recorded()[0][0]->url());
+    }
+
+    // P1-T03: Checkpoint pendiente NO se descarta después de 12 ciclos; aplica backoff y alerta.
+    public function test_p1_03_pending_checkpoint_survives_after_12_cycles_with_backoff(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-12-08 18:00:00', 'UTC'));
+        $store = app(MeliOrderSyncCheckpointStore::class);
+
+        $store->savePending(
+            accountId: $this->primaryAccount->id,
+            mode: 'recovery',
+            businessDate: '2026-12-08',
+            windowFromUtc: '2026-12-07T07:00:00+00:00',
+            windowToUtc: '2026-12-08T18:00:00+00:00',
+            resumeToUtc: '2026-12-08T12:00:00+00:00',
+            failedOrderIds: ['999001'],
+            previousCycles: 12,
+        );
+
+        $cp = $store->get($this->primaryAccount->id, 'recovery');
+        $this->assertNotNull($cp, 'El checkpoint pendiente NO debe eliminarse tras 12 ciclos.');
+        $this->assertSame(13, $cp['cycles']);
+        $this->assertGreaterThanOrEqual(1, $cp['stagnant_cycles']);
+        $this->assertTrue($store->isInBackoff($cp));
+    }
+
+    // P1-T04: Checkpoint pendiente durante cambio de día comercial se promueve de today -> recovery sin perderse.
+    public function test_p1_04_pending_today_checkpoint_is_promoted_to_recovery_on_day_rollover(): void
+    {
+        $store = app(MeliOrderSyncCheckpointStore::class);
+        $store->savePending(
+            accountId: $this->primaryAccount->id,
+            mode: 'today',
+            businessDate: '2026-12-08',
+            windowFromUtc: '2026-12-08T07:00:00+00:00',
+            windowToUtc: '2026-12-09T06:50:00+00:00',
+            resumeToUtc: '2026-12-09T04:00:00+00:00',
+            failedOrderIds: ['888001', '888002'],
+            previousCycles: 1,
+        );
+
+        // Cambia el día comercial a 2026-12-09 (08:00 UTC = 01:00 Hermosillo del 9 dic)
+        Carbon::setTestNow(Carbon::parse('2026-12-09 08:00:00', 'UTC'));
+
+        Http::fake([
+            'https://api.mercadolibre.com/orders/search*' => Http::response([
+                'results' => [],
+                'paging' => ['total' => 0, 'offset' => 0, 'limit' => 50],
+            ], 200),
+        ]);
+
+        $this->artisan("meli:sync-orders --account_id={$this->primaryAccount->id} --today")
+            ->assertExitCode(0);
+
+        $this->assertFalse($store->hasPending($this->primaryAccount->id, 'today'));
+        $promoted = $store->get($this->primaryAccount->id, 'recovery');
+        $this->assertNotNull($promoted, 'El progreso pendiente del día anterior debió promoverse a recovery.');
+        $this->assertSame(['888001', '888002'], $promoted['failed_order_ids']);
+    }
+
+    // P1-T05: Más de 25 órdenes fallidas se preservan (hasta 100) y el overflow se contabiliza explícitamente.
+    public function test_p1_05_more_than_25_failed_orders_are_preserved_and_overflow_tracked(): void
+    {
+        $store = app(MeliOrderSyncCheckpointStore::class);
+        $ids = array_map(static fn (int $i): string => (string) (700000 + $i), range(1, 110));
+
+        $store->savePending(
+            accountId: $this->primaryAccount->id,
+            mode: 'recovery',
+            businessDate: '2026-12-08',
+            windowFromUtc: '2026-12-07T07:00:00+00:00',
+            windowToUtc: '2026-12-08T18:00:00+00:00',
+            resumeToUtc: '2026-12-08T12:00:00+00:00',
+            failedOrderIds: $ids,
+        );
+
+        $cp = $store->get($this->primaryAccount->id, 'recovery');
+        $this->assertCount(100, $cp['failed_order_ids']);
+        $this->assertSame(10, $cp['failed_order_overflow_count']);
+    }
+
+    // P1-T06: Varias órdenes con timestamp idéntico avanzan sin pérdidas ni bucles infinitos.
+    public function test_p1_06_multiple_orders_with_identical_timestamp_complete_without_infinite_loop(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-12-08 18:00:00', 'UTC'));
+        config()->set('services.meli.orders_sync_max_requests', 4); // 1 search + 3 shipments
+
+        $sameTs = '2026-12-08T17:30:00.000-00:00';
+        $orders = [];
+        for ($i = 1; $i <= 6; $i++) {
+            $orders[] = $this->makeOrder((string) (940000 + $i), (string) (640000 + $i), '139184271', $sameTs, $sameTs);
+        }
+
+        Http::fake(function (Request $request) use ($orders) {
+            if (str_contains($request->url(), '/orders/search')) {
+                return Http::response([
+                    'results' => $orders,
+                    'paging' => ['total' => count($orders), 'offset' => 0, 'limit' => 50],
+                ], 200);
+            }
+            if (preg_match('#/shipments/(\d+)#', $request->url(), $m)) {
+                return Http::response($this->makeShipment($m[1], 'ready_to_ship', 'ready_to_print'), 200);
+            }
+
+            return Http::response([], 404);
+        });
+
+        // Corrida 1: guarda las primeras 3 y registra processed_ids_at_cursor
+        $this->artisan("meli:sync-orders --account_id={$this->primaryAccount->id} --days=2 --recovery")
+            ->assertExitCode(1);
+
+        $this->assertSame(3, MeliOrder::query()->count());
+        $cp = app(MeliOrderSyncCheckpointStore::class)->get($this->primaryAccount->id, 'recovery');
+        $this->assertCount(3, $cp['processed_ids_at_cursor']);
+
+        // Corrida 2: omite las 3 ya procesadas con 0 HTTP extra y completa las otras 3 con el mismo timestamp
+        $this->artisan("meli:sync-orders --account_id={$this->primaryAccount->id} --days=2 --recovery")
+            ->assertExitCode(0);
+
+        $this->assertSame(6, MeliOrder::query()->count());
+        $this->assertFalse(app(MeliOrderSyncCheckpointStore::class)->hasPending($this->primaryAccount->id, 'recovery'));
+    }
+
+    // P1-T07: Reintento con backoff vencido obtiene cuota reservada aunque entren continuamente nuevos candidatos.
+    public function test_p1_07_due_retry_gets_reserved_quota_despite_continuous_new_candidates(): void
+    {
+        MeliOrder::query()->create([
+            'meli_account_id' => $this->primaryAccount->id,
+            'order_id' => 'RETRY-DUE-1',
+            'status' => 'paid',
+            'shipping_id' => '48791000001',
+            'shipping_status' => 'pending',
+            'shipping_substatus' => 'buffered',
+        ]);
+
+        for ($i = 1; $i <= 20; $i++) {
+            MeliOrder::query()->create([
+                'meli_account_id' => $this->primaryAccount->id,
+                'order_id' => 'NEW-FLOOD-'.$i,
+                'status' => 'paid',
+                'shipping_id' => (string) (48791000100 + $i),
+                'shipping_status' => 'pending',
+                'shipping_substatus' => 'buffered',
+            ]);
+        }
+
+        // Registrar RETRY-DUE-1 con fallo y backoff ya vencido
+        $rotationStore = app(PendingShipmentsRotationStore::class);
+        $state = [];
+        $rotationStore->recordFailure($state, $this->primaryAccount->id, '48791000001', time() - 7200);
+        $rotationStore->save($state);
+
+        $consulted = [];
+        Http::fake(function (Request $request) use (&$consulted) {
+            if (preg_match('#/shipments/(\d+)#', $request->url(), $m)) {
+                $consulted[] = $m[1];
+
+                return Http::response($this->makeShipment($m[1], 'ready_to_ship', 'ready_to_print'), 200);
+            }
+
+            return Http::response([], 404);
+        });
+
+        $this->artisan('ams:refresh-pending-shipments --max=5')->assertExitCode(0);
+
+        $this->assertContains('48791000001', $consulted, 'El reintento con backoff vencido debió ejecutarse mediante cuota reservada.');
+    }
+
+    // P1-T08: Más de 5,000 entradas en rotación se compactan preservando errores activos.
+    public function test_p1_08_rotation_store_compacts_above_5000_entries_preserving_active_errors(): void
+    {
+        $store = app(PendingShipmentsRotationStore::class);
+        $state = [];
+
+        for ($i = 1; $i <= 5050; $i++) {
+            $store->recordSuccess($state, $this->primaryAccount->id, (string) (5000000 + $i), 1700000000 + $i);
+        }
+
+        // Agregar entrada con error activo
+        $store->recordFailure($state, $this->secondaryAccount->id, '999999999', 1699999999);
+        $store->save($state);
+
+        $persisted = $store->all();
+        $this->assertCount(PendingShipmentsRotationStore::MAX_ENTRIES, $persisted);
+        $errorKey = PendingShipmentsRotationStore::compositeKey($this->secondaryAccount->id, '999999999');
+        $this->assertArrayHasKey($errorKey, $persisted, 'Las entradas con error activo deben preservarse al compactar >5,000.');
+    }
+
+    // P1-T09: Respuesta de /shipments con ID distinto al solicitado es rechazada sin alterar BD (P1-05).
+    public function test_p1_09_mismatched_shipment_id_response_is_rejected_without_mutating_db(): void
+    {
+        MeliOrder::query()->create([
+            'meli_account_id' => $this->primaryAccount->id,
+            'order_id' => 'MISMATCH-SHIP-1',
+            'status' => 'paid',
+            'shipping_id' => '48792000001',
+            'shipping_status' => 'pending',
+            'shipping_substatus' => 'buffered',
+        ]);
+
+        Http::fake([
+            'https://api.mercadolibre.com/shipments/48792000001' => Http::response(
+                $this->makeShipment('99999999999', 'ready_to_ship', 'ready_to_print'),
+                200
+            ),
+        ]);
+
+        $this->artisan('ams:refresh-pending-shipments')->assertExitCode(1);
+
+        $this->assertSame('buffered', MeliOrder::where('order_id', 'MISMATCH-SHIP-1')->value('shipping_substatus'));
+    }
+
+    // P1-T10: Excepción inesperada durante reconciliación de una cuenta no impide procesar la otra (P1-05).
+    public function test_p1_10_unexpected_exception_in_one_account_does_not_block_other_account(): void
+    {
+        MeliOrder::query()->create([
+            'meli_account_id' => $this->primaryAccount->id,
+            'order_id' => 'BOOM-P1',
+            'status' => 'paid',
+            'shipping_id' => '48793000001',
+            'shipping_status' => 'pending',
+            'shipping_substatus' => 'buffered',
+        ]);
+        MeliOrder::query()->create([
+            'meli_account_id' => $this->secondaryAccount->id,
+            'order_id' => 'OK-S2',
+            'status' => 'paid',
+            'shipping_id' => '48793000002',
+            'shipping_status' => 'pending',
+            'shipping_substatus' => 'buffered',
+        ]);
+
+        Http::fake(function (Request $request) {
+            if (str_contains($request->url(), '/shipments/48793000001')) {
+                throw new \RuntimeException('Unexpected runtime crash');
+            }
+            if (str_contains($request->url(), '/shipments/48793000002')) {
+                return Http::response($this->makeShipment('48793000002', 'ready_to_ship', 'ready_to_print'), 200);
+            }
+
+            return Http::response([], 404);
+        });
+
+        $this->artisan('ams:refresh-pending-shipments')->assertExitCode(1);
+
+        $this->assertSame('buffered', MeliOrder::where('order_id', 'BOOM-P1')->value('shipping_substatus'));
+        $this->assertSame('ready_to_print', MeliOrder::where('order_id', 'OK-S2')->value('shipping_substatus'));
+    }
+
+    // P1-T11: Presupuesto agotado se reporta explícitamente como partial (nunca success).
+    public function test_p1_11_exhausted_http_budget_is_reported_as_partial_not_success(): void
+    {
+        for ($i = 1; $i <= 5; $i++) {
+            MeliOrder::query()->create([
+                'meli_account_id' => $this->primaryAccount->id,
+                'order_id' => 'BUDGET-'.$i,
+                'status' => 'paid',
+                'shipping_id' => (string) (48794000000 + $i),
+                'shipping_status' => 'pending',
+                'shipping_substatus' => 'buffered',
+            ]);
+        }
+
+        Http::fake(function (Request $request) {
+            if (preg_match('#/shipments/(\d+)#', $request->url(), $m)) {
+                return Http::response($this->makeShipment($m[1], 'ready_to_ship', 'ready_to_print'), 200);
+            }
+
+            return Http::response([], 404);
+        });
+
+        $this->artisan('ams:refresh-pending-shipments --max=5 --max-http=2')
+            ->assertExitCode(1);
+
+        $this->assertCount(2, Http::recorded());
+        $state = app(MeliOrderSyncHealthStore::class)->getPendingShipmentsState();
+        $this->assertSame('partial', $state['status']);
+        $this->assertSame(2, $state['consulted']);
+    }
 }
