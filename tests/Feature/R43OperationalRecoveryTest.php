@@ -496,7 +496,7 @@ class R43OperationalRecoveryTest extends TestCase
             'meli:sync-orders --all-accounts --today',
             'syscom:sync-orders-from-ml --max=50',
             'syscom:cancel-orders-from-ml --max=50',
-            'ams:refresh-ready-to-print --max=300',
+            'ams:refresh-ready-to-print --max=150',
             'system:heartbeat',
         ] as $essential) {
             $this->assertStringContainsString($essential, $joined, "Falta tarea esencial: {$essential}");
