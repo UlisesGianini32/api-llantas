@@ -8,18 +8,24 @@ use Illuminate\Support\Facades\Cache;
 
 /**
  * Mantiene el estado persistente y acotado de rotación para `ams:refresh-pending-shipments`
- * usando claves compuestas `"{meli_account_id}:{shipping_id}"`.
+ * usando claves compuestas `"{meli_account_id}:{shipping_id}"` más cursores keyset por cuenta.
  *
- * Garantías:
+ * Garantías (R4.4.1 — P1-03 & P1-04):
+ * - Reserva cuota explícita por corrida para reintentos cuyo backoff venció (`retryDue`),
+ *   evitando inanición aunque entren continuamente nuevos candidatos.
  * - Nunca marca como revisado exitosamente un envío cuya consulta falló.
- * - Aplica backoff temporal acotado a envíos con error persistente para que no bloqueen el avance.
- * - Mantiene almacenamiento estrictamente acotado (máx. 5,000 entradas, TTL 7 días).
+ * - Cursores keyset por cuenta (`account_cursors`) permiten paginación acotada en BD sin cargar
+ *   todos los candidatos en RAM y garantizan rotación completa incluso con > 5,000 candidatos.
+ * - Al superar 5,000 entradas en caché, desaloja primero las entradas exitosas más antiguas
+ *   preservando registros con errores/backoff activos.
  */
 class PendingShipmentsRotationStore
 {
     public const CACHE_KEY = 'meli:pending_shipments:rotation';
 
-    private const MAX_ENTRIES = 5000;
+    public const CURSORS_CACHE_KEY = 'meli:pending_shipments:cursors';
+
+    public const MAX_ENTRIES = 5000;
 
     private const TTL_SECONDS = 604800; // 7 días
 
@@ -39,6 +45,32 @@ class PendingShipmentsRotationStore
             return is_array($raw) ? $raw : [];
         } catch (\Throwable) {
             return [];
+        }
+    }
+
+    /**
+     * @return array<int, int> Mapa account_id => last_min_order_id
+     */
+    public function getAccountCursors(): array
+    {
+        try {
+            $raw = Cache::get(self::CURSORS_CACHE_KEY, []);
+
+            return is_array($raw) ? $raw : [];
+        } catch (\Throwable) {
+            return [];
+        }
+    }
+
+    /**
+     * @param  array<int, int>  $cursors
+     */
+    public function saveAccountCursors(array $cursors): void
+    {
+        try {
+            Cache::put(self::CURSORS_CACHE_KEY, $cursors, self::TTL_SECONDS);
+        } catch (\Throwable) {
+            // Best-effort.
         }
     }
 
@@ -86,12 +118,22 @@ class PendingShipmentsRotationStore
     }
 
     /**
+     * Persiste el estado respetando MAX_ENTRIES (5,000).
+     * Al compactar, preserva primero entradas con errores/backoff activos y desaloja
+     * las entradas exitosas más antiguas.
+     *
      * @param  array<string, array<string, mixed>>  $state
      */
     public function save(array $state): void
     {
         if (count($state) > self::MAX_ENTRIES) {
             uasort($state, static function (array $a, array $b): int {
+                $errA = ((int) ($a['consecutive_errors'] ?? 0)) > 0 ? 1 : 0;
+                $errB = ((int) ($b['consecutive_errors'] ?? 0)) > 0 ? 1 : 0;
+                if ($errA !== $errB) {
+                    return $errB <=> $errA; // Preservar entradas con errores activos primero
+                }
+
                 $tsA = max((int) ($a['last_success_at'] ?? 0), (int) ($a['last_error_at'] ?? 0));
                 $tsB = max((int) ($b['last_success_at'] ?? 0), (int) ($b['last_error_at'] ?? 0));
 
@@ -109,18 +151,58 @@ class PendingShipmentsRotationStore
     }
 
     /**
-     * Ordena los `shipping_id` de una cuenta para rotación justa sin inanición:
-     * 1. Nunca revisados exitosamente (sin backoff activo), del pedido más antiguo al más reciente.
-     * 2. Revisados exitosamente antes (sin backoff activo), del `last_success_at` más viejo al más reciente.
-     * 3. Envíos con backoff vencido (`backoff_until <= now`) se reintentan al final de los elegibles.
-     * 4. Envíos en backoff activo (`backoff_until > now`) se omiten temporalmente para no bloquear el lote.
+     * Devuelve los `shipping_id` de una cuenta con backoff vencido (elegibles para reintento garantizado).
+     *
+     * @param  array<string, array<string, mixed>>  $state
+     * @return list<string>
+     */
+    public function dueRetryShippingIdsForAccount(int $accountId, array $state, ?int $now = null): array
+    {
+        $ts = $now ?? time();
+        $prefix = $accountId.':';
+        $due = [];
+
+        foreach ($state as $key => $entry) {
+            if (! str_starts_with($key, $prefix) || ! is_array($entry)) {
+                continue;
+            }
+
+            $errors = (int) ($entry['consecutive_errors'] ?? 0);
+            $backoffUntil = isset($entry['backoff_until']) ? (int) $entry['backoff_until'] : null;
+
+            if ($errors > 0 && ($backoffUntil === null || $backoffUntil <= $ts)) {
+                $shippingId = substr($key, strlen($prefix));
+                if ($shippingId !== '') {
+                    $due[] = ['shipping_id' => $shippingId, 'sort' => $backoffUntil ?? 0];
+                }
+            }
+        }
+
+        usort($due, static fn (array $a, array $b): int => $a['sort'] <=> $b['sort']);
+
+        return array_values(array_map(static fn (array $item): string => $item['shipping_id'], $due));
+    }
+
+    /**
+     * Ordena los `shipping_id` de una cuenta con cuota reservada para `retryDue` (P1-03):
+     * 1. Hasta `$retryQuota` reintentos con backoff vencido (`retryDue`), garantizando que nunca
+     *    sufran inanición aunque lleguen continuamente nuevos candidatos.
+     * 2. Nunca revisados exitosamente (`neverChecked`), del pedido más antiguo al más reciente.
+     * 3. Revisados exitosamente antes (`previouslyChecked`), del `last_success_at` más antiguo al más reciente.
+     * 4. Resto de `retryDue` excedentes a la cuota reservada.
+     * 5. Envíos en backoff activo (`backoff_until > now`) se omiten temporalmente.
      *
      * @param  list<array{shipping_id: string, min_order_id: int}>  $candidates
      * @param  array<string, array<string, mixed>>  $state
      * @return list<string>
      */
-    public function prioritizeAccountCandidates(int $accountId, array $candidates, array $state, ?int $now = null): array
-    {
+    public function prioritizeAccountCandidates(
+        int $accountId,
+        array $candidates,
+        array $state,
+        ?int $now = null,
+        int $retryQuota = 2
+    ): array {
         $ts = $now ?? time();
         $neverChecked = [];
         $previouslyChecked = [];
@@ -139,7 +221,6 @@ class PendingShipmentsRotationStore
 
             $backoffUntil = isset($entry['backoff_until']) ? (int) $entry['backoff_until'] : null;
             if ($backoffUntil !== null && $backoffUntil > $ts) {
-                // Enfriamiento temporal por fallo previo: no bloquea otros envíos.
                 continue;
             }
 
@@ -159,9 +240,12 @@ class PendingShipmentsRotationStore
         usort($previouslyChecked, static fn (array $a, array $b): int => $a['sort'] <=> $b['sort']);
         usort($retryDue, static fn (array $a, array $b): int => $a['sort'] <=> $b['sort']);
 
+        $reservedRetries = $retryQuota > 0 ? array_slice($retryDue, 0, $retryQuota) : [];
+        $overflowRetries = $retryQuota > 0 ? array_slice($retryDue, $retryQuota) : $retryDue;
+
         return array_values(array_map(
             static fn (array $item): string => $item['shipping_id'],
-            array_merge($neverChecked, $previouslyChecked, $retryDue)
+            array_merge($reservedRetries, $neverChecked, $previouslyChecked, $overflowRetries)
         ));
     }
 }

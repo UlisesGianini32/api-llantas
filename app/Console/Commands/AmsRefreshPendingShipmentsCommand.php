@@ -6,10 +6,10 @@ namespace App\Console\Commands;
 
 use App\Models\MeliAccount;
 use App\Services\MeliOrderSyncService;
-use App\Services\MercadoLibre\MeliAccountApiClient;
 use App\Services\MercadoLibre\MeliOrderSyncHealthStore;
 use App\Services\MercadoLibre\PendingShipmentsRotationStore;
 use Illuminate\Console\Command;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -18,9 +18,11 @@ use Illuminate\Support\Str;
 /**
  * R4.4.1 — Reconciliación automática de envíos pendientes (pending/buffered y predespacho).
  *
- * Consulta GET /shipments/{id} de forma secuencial, multicuenta y con rotación justa
- * persistente para detectar cuándo Mercado Libre libera la etiqueta (`ready_to_print`)
- * de pedidos pagados de cualquier antigüedad sin modificar estados artificialmente.
+ * - Selección acotada por paginación keyset (`MIN(id) > cursor`) reutilizando
+ *   `meli_orders_account_status_index(meli_account_id, status)` sin cargar todo el universo en RAM.
+ * - Rotación justa multicuenta con cuota reservada para reintentos con backoff vencido (`retryDue`).
+ * - Presupuesto estricto propagado hasta HTTP/OAuth y límite global de duración (< lock TTL).
+ * - Aislamiento de excepciones inesperadas por envío y por cuenta.
  */
 class AmsRefreshPendingShipmentsCommand extends Command
 {
@@ -67,13 +69,13 @@ class AmsRefreshPendingShipmentsCommand extends Command
     protected $signature = 'ams:refresh-pending-shipments
                             {--account_id= : ID de una cuenta ML específica (opcional)}
                             {--max= : Tope global de shipping_ids a consultar (default config scheduler.pending_shipments_max)}
-                            {--max-http= : Presupuesto máximo de solicitudes HTTP incluyendo reintentos}';
+                            {--max-http= : Presupuesto máximo de solicitudes HTTP incluyendo reintentos y OAuth}
+                            {--max-seconds= : Límite máximo de duración en segundos}';
 
-    protected $description = 'Reconcilia envíos pendientes (pending/buffered y predespacho) contra Mercado Libre con rotación justa multicuenta.';
+    protected $description = 'Reconcilia envíos pendientes (pending/buffered y predespacho) contra Mercado Libre con rotación justa multicuenta y paginación acotada.';
 
     public function handle(
         MeliOrderSyncService $sync,
-        MeliAccountApiClient $apiClient,
         PendingShipmentsRotationStore $rotationStore,
         MeliOrderSyncHealthStore $healthStore
     ): int {
@@ -92,14 +94,21 @@ class AmsRefreshPendingShipmentsCommand extends Command
             $rawAccountId = $this->option('account_id');
             $rawMax = $this->option('max');
             $rawMaxHttp = $this->option('max-http');
+            $rawMaxSeconds = $this->option('max-seconds');
 
             $maxShipments = ($rawMax !== null && trim((string) $rawMax) !== '')
                 ? max(1, min(150, (int) $rawMax))
                 : max(1, (int) config('scheduler.pending_shipments_max', 30));
 
             $maxHttp = ($rawMaxHttp !== null && trim((string) $rawMaxHttp) !== '')
-                ? max(5, min(300, (int) $rawMaxHttp))
-                : max(5, (int) config('scheduler.pending_shipments_max_http_requests', 60));
+                ? max(1, min(300, (int) $rawMaxHttp))
+                : max(1, (int) config('scheduler.pending_shipments_max_http_requests', 60));
+
+            $maxSeconds = ($rawMaxSeconds !== null && trim((string) $rawMaxSeconds) !== '')
+                ? max(5, min(150, (int) $rawMaxSeconds))
+                : max(15, min(150, (int) config('scheduler.pending_shipments_max_seconds', 90)));
+
+            $deadline = $startedAt + $maxSeconds;
 
             $accounts = MeliAccount::query()
                 ->with('user')
@@ -116,36 +125,65 @@ class AmsRefreshPendingShipmentsCommand extends Command
             }
 
             $rotationState = $rotationStore->all();
+            $accountCursors = $rotationStore->getAccountCursors();
+            $scanLimitPerAccount = max(60, min(200, $maxShipments * 3));
+            $retryQuotaPerAccount = max(1, min(3, intdiv($maxShipments, 5)));
+
             $prioritizedByAccount = [];
-            $totalCandidatesByAccount = [];
+            $candidateMinOrderIdMap = [];
+            $windowReachedEndByAccount = [];
+            $windowCountByAccount = [];
 
             foreach ($accounts as $accountId => $account) {
-                $candidates = $this->fetchPendingCandidatesForAccount((int) $accountId);
-                $totalCandidatesByAccount[(int) $accountId] = count($candidates);
+                $cursorId = (int) ($accountCursors[(int) $accountId] ?? 0);
+                $window = $this->fetchBoundedCandidatesForAccount(
+                    (int) $accountId,
+                    $cursorId,
+                    $scanLimitPerAccount,
+                    $rotationStore->dueRetryShippingIdsForAccount((int) $accountId, $rotationState)
+                );
+
+                $candidates = $window['candidates'];
+                $windowReachedEndByAccount[(int) $accountId] = $window['reached_end'];
+                $windowCountByAccount[(int) $accountId] = count($candidates);
+
+                foreach ($candidates as $c) {
+                    $candidateMinOrderIdMap[(int) $accountId][$c['shipping_id']] = $c['min_order_id'];
+                }
 
                 if ($candidates === []) {
+                    $accountCursors[(int) $accountId] = 0;
+
                     continue;
                 }
 
-                $ordered = $rotationStore->prioritizeAccountCandidates((int) $accountId, $candidates, $rotationState);
+                $ordered = $rotationStore->prioritizeAccountCandidates(
+                    accountId: (int) $accountId,
+                    candidates: $candidates,
+                    state: $rotationState,
+                    retryQuota: $retryQuotaPerAccount,
+                );
+
                 if ($ordered !== []) {
                     $prioritizedByAccount[(int) $accountId] = $ordered;
                 }
             }
 
-            $totalCandidates = array_sum($totalCandidatesByAccount);
+            $totalScannedCandidates = array_sum($windowCountByAccount);
 
             if ($prioritizedByAccount === []) {
+                $rotationStore->saveAccountCursors($accountCursors);
                 $durationMs = (int) round((microtime(true) - $startedAt) * 1000);
                 $healthStore->recordPendingShipmentsRun([
                     'status' => MeliOrderSyncHealthStore::STATUS_SUCCESS,
-                    'candidates' => $totalCandidates,
+                    'candidates' => $totalScannedCandidates,
                     'consulted' => 0,
                     'updated' => 0,
                     'transitioned_to_ready_to_print' => 0,
                     'errors' => 0,
                     'http_requests' => 0,
-                    'remaining_pending' => $totalCandidates,
+                    'budget_exhausted' => false,
+                    'remaining_pending' => $totalScannedCandidates,
                     'duration_ms' => $durationMs,
                 ]);
                 $this->info('No hay envíos pendientes elegibles por reconciliar en este ciclo.');
@@ -154,6 +192,7 @@ class AmsRefreshPendingShipmentsCommand extends Command
             }
 
             $selectedByAccount = $this->selectRoundRobinBatch($prioritizedByAccount, $maxShipments);
+            $totalSelected = array_sum(array_map('count', $selectedByAccount));
 
             $delayUs = max(0, (int) config('ams_colecta.refresh_shipments_delay_micros', 80000));
             $totalConsulted = 0;
@@ -165,116 +204,171 @@ class AmsRefreshPendingShipmentsCommand extends Command
             $budgetExhausted = false;
 
             foreach ($selectedByAccount as $accountId => $shippingIds) {
-                if ($totalHttpUsed >= $maxHttp) {
+                if ($totalHttpUsed >= $maxHttp || microtime(true) >= $deadline) {
                     $budgetExhausted = true;
                     break;
                 }
 
-                /** @var MeliAccount|null $account */
-                $account = $accounts->get($accountId);
-                if (! $account || (! filled($account->access_token) && ! filled($account->refresh_token))) {
-                    $totalErrors++;
-                    Log::channel('meli_orders')->warning('ams:refresh-pending-shipments cuenta sin credenciales', [
-                        'run_id' => $runId,
-                        'meli_account_id' => $accountId,
-                    ]);
+                try {
+                    /** @var MeliAccount|null $account */
+                    $account = $accounts->get($accountId);
+                    if (! $account || (! filled($account->access_token) && ! filled($account->refresh_token))) {
+                        $totalErrors++;
+                        Log::channel('meli_orders')->warning('ams:refresh-pending-shipments cuenta sin credenciales', [
+                            'run_id' => $runId,
+                            'meli_account_id' => $accountId,
+                        ]);
 
-                    continue;
-                }
-
-                $apiUser = $sync->makeApiUserForAccount($account);
-                if (! $apiUser) {
-                    $totalErrors++;
-
-                    continue;
-                }
-
-                $accConsulted = 0;
-                $accUpdated = 0;
-                $accTransitioned = 0;
-                $accErrors = 0;
-                $accHttp = 0;
-                $accRateLimited = false;
-
-                foreach ($shippingIds as $shippingId) {
-                    if ($totalHttpUsed >= $maxHttp) {
-                        $budgetExhausted = true;
-                        break;
+                        continue;
                     }
 
-                    $report = $sync->refreshSingleShipmentWithReport(
-                        user: $apiUser,
-                        shippingId: $shippingId,
-                        expectedMeliAccountId: (int) $account->id,
-                        maxAttempts: 2,
-                    );
-
-                    $accConsulted++;
-                    $totalConsulted++;
-                    $accHttp += $report['http_requests'];
-                    $totalHttpUsed += $report['http_requests'];
-
-                    if ($report['ok']) {
-                        $rotationStore->recordSuccess($rotationState, (int) $account->id, $shippingId);
-                        if ($report['touched_rows'] > 0) {
-                            $accUpdated += $report['touched_rows'];
-                            $totalUpdated += $report['touched_rows'];
-                        }
-                        if ($report['transitioned_to_ready_to_print']) {
-                            $accTransitioned++;
-                            $totalTransitioned++;
-                        }
-                    } else {
-                        $rotationStore->recordFailure($rotationState, (int) $account->id, $shippingId);
-                        $accErrors++;
+                    $apiUser = $sync->makeApiUserForAccount($account);
+                    if (! $apiUser) {
                         $totalErrors++;
 
-                        if ($report['rate_limited']) {
-                            $accRateLimited = true;
-                            $rateLimitedAny = true;
-                            Log::channel('meli_orders')->warning('ams:refresh-pending-shipments interrumpido por 429 persistente', [
+                        continue;
+                    }
+
+                    $accConsulted = 0;
+                    $accUpdated = 0;
+                    $accTransitioned = 0;
+                    $accErrors = 0;
+                    $accHttp = 0;
+                    $accRateLimited = false;
+                    $maxProcessedMinOrderId = (int) ($accountCursors[$accountId] ?? 0);
+
+                    foreach ($shippingIds as $shippingId) {
+                        $remainingHttp = $maxHttp - $totalHttpUsed;
+                        if ($remainingHttp <= 0 || microtime(true) >= $deadline) {
+                            $budgetExhausted = true;
+                            break;
+                        }
+
+                        try {
+                            $report = $sync->refreshSingleShipmentWithReport(
+                                user: $apiUser,
+                                shippingId: $shippingId,
+                                expectedMeliAccountId: (int) $account->id,
+                                maxAttempts: 2,
+                                remainingHttpBudget: $remainingHttp,
+                                deadlineMonotonic: $deadline,
+                            );
+                        } catch (\Throwable $shipmentException) {
+                            $rotationStore->recordFailure($rotationState, (int) $account->id, $shippingId);
+                            $accConsulted++;
+                            $totalConsulted++;
+                            $accErrors++;
+                            $totalErrors++;
+                            Log::channel('meli_orders')->error('ams:refresh-pending-shipments excepción inesperada en envío', [
                                 'run_id' => $runId,
                                 'meli_account_id' => $account->id,
                                 'shipping_id' => $shippingId,
-                                'http_requests' => $accHttp,
+                                'error' => $healthStore->sanitize($shipmentException->getMessage()),
                             ]);
+
+                            continue;
+                        }
+
+                        $accConsulted++;
+                        $totalConsulted++;
+                        $accHttp += $report['http_requests'];
+                        $totalHttpUsed += $report['http_requests'];
+
+                        $minId = (int) ($candidateMinOrderIdMap[$accountId][$shippingId] ?? 0);
+                        if ($minId > $maxProcessedMinOrderId) {
+                            $maxProcessedMinOrderId = $minId;
+                        }
+
+                        if (! empty($report['budget_exhausted'])) {
+                            $budgetExhausted = true;
+                        }
+
+                        if ($report['ok']) {
+                            $rotationStore->recordSuccess($rotationState, (int) $account->id, $shippingId);
+                            if ($report['touched_rows'] > 0) {
+                                $accUpdated += $report['touched_rows'];
+                                $totalUpdated += $report['touched_rows'];
+                            }
+                            if ($report['transitioned_to_ready_to_print']) {
+                                $accTransitioned++;
+                                $totalTransitioned++;
+                            }
+                        } else {
+                            // No marcar como exitoso; registrar fallo/backoff salvo que solo se haya agotado el presupuesto sin intentar.
+                            if ($report['http_requests'] > 0 || empty($report['budget_exhausted'])) {
+                                $rotationStore->recordFailure($rotationState, (int) $account->id, $shippingId);
+                                $accErrors++;
+                                $totalErrors++;
+                            }
+
+                            if ($report['rate_limited']) {
+                                $accRateLimited = true;
+                                $rateLimitedAny = true;
+                                Log::channel('meli_orders')->warning('ams:refresh-pending-shipments interrumpido por 429 persistente', [
+                                    'run_id' => $runId,
+                                    'meli_account_id' => $account->id,
+                                    'shipping_id' => $shippingId,
+                                    'http_requests' => $accHttp,
+                                ]);
+                                break;
+                            }
+                        }
+
+                        if ($budgetExhausted) {
                             break;
+                        }
+
+                        if ($delayUs > 0 && (microtime(true) + ($delayUs / 1_000_000)) < $deadline) {
+                            usleep($delayUs);
                         }
                     }
 
-                    if ($delayUs > 0) {
-                        usleep($delayUs);
-                    }
-                }
+                    // Actualizar cursor keyset de la cuenta (envuelve a 0 al llegar al final de la ventana).
+                    $accountCursors[$accountId] = (! empty($windowReachedEndByAccount[$accountId]) && $accConsulted >= count($shippingIds))
+                        ? 0
+                        : $maxProcessedMinOrderId;
 
-                Log::channel('meli_orders')->info('ams:refresh-pending-shipments resultado por cuenta', [
-                    'run_id' => $runId,
-                    'meli_account_id' => $account->id,
-                    'meli_user_id' => (string) $account->meli_user_id,
-                    'candidates' => $totalCandidatesByAccount[$accountId] ?? 0,
-                    'consulted' => $accConsulted,
-                    'updated_rows' => $accUpdated,
-                    'transitioned_to_ready_to_print' => $accTransitioned,
-                    'errors' => $accErrors,
-                    'http_requests' => $accHttp,
-                    'rate_limited' => $accRateLimited,
-                ]);
+                    Log::channel('meli_orders')->info('ams:refresh-pending-shipments resultado por cuenta', [
+                        'run_id' => $runId,
+                        'meli_account_id' => $account->id,
+                        'meli_user_id' => (string) $account->meli_user_id,
+                        'candidates_in_window' => $windowCountByAccount[$accountId] ?? 0,
+                        'consulted' => $accConsulted,
+                        'updated_rows' => $accUpdated,
+                        'transitioned_to_ready_to_print' => $accTransitioned,
+                        'errors' => $accErrors,
+                        'http_requests' => $accHttp,
+                        'rate_limited' => $accRateLimited,
+                        'next_cursor_id' => $accountCursors[$accountId],
+                    ]);
+                } catch (\Throwable $accountException) {
+                    $totalErrors++;
+                    Log::channel('meli_orders')->error('ams:refresh-pending-shipments excepción inesperada en cuenta', [
+                        'run_id' => $runId,
+                        'meli_account_id' => $accountId,
+                        'error' => $healthStore->sanitize($accountException->getMessage()),
+                    ]);
+                }
             }
 
             $rotationStore->save($rotationState);
+            $rotationStore->saveAccountCursors($accountCursors);
 
             $durationMs = (int) round((microtime(true) - $startedAt) * 1000);
-            $remainingPending = max(0, $totalCandidates - $totalTransitioned);
+            $remainingPending = max(0, $totalScannedCandidates - $totalTransitioned);
+
+            // Diferenciar explícitamente ejecución completa vs presupuesto agotado / parcial / fallida.
             $status = match (true) {
-                $totalErrors === 0 && ! $rateLimitedAny => MeliOrderSyncHealthStore::STATUS_SUCCESS,
-                $totalConsulted > $totalErrors => MeliOrderSyncHealthStore::STATUS_PARTIAL,
+                $totalErrors === 0 && ! $rateLimitedAny && ! $budgetExhausted => MeliOrderSyncHealthStore::STATUS_SUCCESS,
+                ($totalConsulted > $totalErrors) || ($totalConsulted > 0 && $budgetExhausted) => MeliOrderSyncHealthStore::STATUS_PARTIAL,
                 default => MeliOrderSyncHealthStore::STATUS_FAILED,
             };
 
             $summary = [
                 'run_id' => $runId,
                 'status' => $status,
-                'candidates' => $totalCandidates,
+                'candidates' => $totalScannedCandidates,
+                'selected' => $totalSelected,
                 'consulted' => $totalConsulted,
                 'updated' => $totalUpdated,
                 'transitioned_to_ready_to_print' => $totalTransitioned,
@@ -292,15 +386,17 @@ class AmsRefreshPendingShipmentsCommand extends Command
             Log::channel('meli_orders')->info('ams:refresh-pending-shipments resumen de corrida', $summary);
 
             $this->info(sprintf(
-                'Reconciliación envíos pendientes [%s]: candidatos=%d, consultados=%d, actualizados=%d, liberados_ready_to_print=%d, errores=%d, http=%d/%d, duración=%d ms.',
+                'Reconciliación envíos pendientes [%s]: candidatos_ventana=%d, consultados=%d/%d, actualizados=%d, liberados_ready_to_print=%d, errores=%d, http=%d/%d%s, duración=%d ms.',
                 $status,
-                $totalCandidates,
+                $totalScannedCandidates,
                 $totalConsulted,
+                $totalSelected,
                 $totalUpdated,
                 $totalTransitioned,
                 $totalErrors,
                 $totalHttpUsed,
                 $maxHttp,
+                $budgetExhausted ? ' [PRESUPUESTO AGOTADO]' : '',
                 $durationMs
             ));
 
@@ -317,12 +413,95 @@ class AmsRefreshPendingShipmentsCommand extends Command
     }
 
     /**
-     * Consulta candidatos pendientes de despacho para una cuenta usando índices existentes
-     * (`meli_orders_account_status_index`) y evitando escaneos JSON sobre órdenes terminales.
+     * Paginación keyset acotada por cuenta (`HAVING MIN(id) > $cursorId LIMIT $scanLimit`)
+     * + inyección acotada de `dueRetryShippingIds` verificados aún pendientes en BD.
      *
-     * @return list<array{shipping_id: string, min_order_id: int}>
+     * Nunca carga todo el universo de `meli_orders` en memoria.
+     *
+     * @param  list<string>  $dueRetryShippingIds
+     * @return array{candidates: list<array{shipping_id: string, min_order_id: int}>, reached_end: bool}
      */
-    private function fetchPendingCandidatesForAccount(int $accountId): array
+    private function fetchBoundedCandidatesForAccount(
+        int $accountId,
+        int $cursorId,
+        int $scanLimit,
+        array $dueRetryShippingIds = []
+    ): array {
+        $seen = [];
+        $candidates = [];
+        $reachedEnd = false;
+
+        // 1) Inyectar hasta 10 reintentos con backoff vencido (verificando que sigan pendientes en BD)
+        $dueSlice = array_slice($dueRetryShippingIds, 0, 10);
+        if ($dueSlice !== []) {
+            $dueRows = $this->basePendingCandidatesQuery($accountId)
+                ->whereIn('shipping_id', $dueSlice)
+                ->groupBy('shipping_id')
+                ->orderBy('min_order_id')
+                ->limit(10)
+                ->get();
+
+            foreach ($dueRows as $row) {
+                $sid = trim((string) ($row->shipping_id ?? ''));
+                if ($sid !== '' && ! isset($seen[$sid])) {
+                    $seen[$sid] = true;
+                    $candidates[] = ['shipping_id' => $sid, 'min_order_id' => (int) ($row->min_order_id ?? 0)];
+                }
+            }
+        }
+
+        // 2) Escaneo keyset acotado desde cursor > $cursorId
+        $remaining = max(1, $scanLimit - count($candidates));
+        $forwardQuery = $this->basePendingCandidatesQuery($accountId)
+            ->groupBy('shipping_id')
+            ->orderBy('min_order_id')
+            ->limit($remaining);
+
+        if ($cursorId > 0) {
+            $forwardQuery->havingRaw('MIN(id) > ?', [$cursorId]);
+        }
+
+        $forwardRows = $forwardQuery->get();
+        foreach ($forwardRows as $row) {
+            $sid = trim((string) ($row->shipping_id ?? ''));
+            if ($sid !== '' && ! isset($seen[$sid])) {
+                $seen[$sid] = true;
+                $candidates[] = ['shipping_id' => $sid, 'min_order_id' => (int) ($row->min_order_id ?? 0)];
+            }
+        }
+
+        if ($forwardRows->count() < $remaining) {
+            $reachedEnd = true;
+
+            // 3) Si el cursor estaba avanzado y llegamos al final, envolver desde el inicio con límite acotado
+            if ($cursorId > 0) {
+                $wrapLimit = max(0, $scanLimit - count($candidates));
+                if ($wrapLimit > 0) {
+                    $wrapRows = $this->basePendingCandidatesQuery($accountId)
+                        ->groupBy('shipping_id')
+                        ->havingRaw('MIN(id) <= ?', [$cursorId])
+                        ->orderBy('min_order_id')
+                        ->limit($wrapLimit)
+                        ->get();
+
+                    foreach ($wrapRows as $row) {
+                        $sid = trim((string) ($row->shipping_id ?? ''));
+                        if ($sid !== '' && ! isset($seen[$sid])) {
+                            $seen[$sid] = true;
+                            $candidates[] = ['shipping_id' => $sid, 'min_order_id' => (int) ($row->min_order_id ?? 0)];
+                        }
+                    }
+                }
+            }
+        }
+
+        return [
+            'candidates' => $candidates,
+            'reached_end' => $reachedEnd,
+        ];
+    }
+
+    private function basePendingCandidatesQuery(int $accountId): Builder
     {
         $isSqlite = DB::connection()->getDriverName() === 'sqlite';
 
@@ -340,7 +519,7 @@ class AmsRefreshPendingShipmentsCommand extends Command
         $terminalSubstatusesSql = "'".implode("','", self::TERMINAL_SUBSTATUSES)."'";
         $preLabelSubstatusesSql = "'".implode("','", self::READY_TO_SHIP_PRE_LABEL_SUBSTATUSES)."'";
 
-        $rows = DB::table('meli_orders')
+        return DB::table('meli_orders')
             ->select(
                 'shipping_id',
                 DB::raw('MIN(id) as min_order_id')
@@ -365,7 +544,6 @@ class AmsRefreshPendingShipmentsCommand extends Command
                 $terminalSubstatusesSql,
                 $preLabelSubstatusesSql
             ): void {
-                // 1. Estado normalizado pending / handling (no terminal)
                 $q->where(function ($pending) use ($terminalSubstatusesSql): void {
                     $pending->whereIn('shipping_status', ['pending', 'handling', 'PENDING', 'HANDLING'])
                         ->where(function ($sub) use ($terminalSubstatusesSql): void {
@@ -374,7 +552,6 @@ class AmsRefreshPendingShipmentsCommand extends Command
                                 ->orWhereRaw("LOWER(TRIM(shipping_substatus)) NOT IN ({$terminalSubstatusesSql})");
                         });
                 })
-                // 2. Estado normalizado ready_to_ship en subestado previo a etiqueta disponible (buffered, invoice_pending, etc.)
                 ->orWhere(function ($preLabel) use ($preLabelSubstatusesSql): void {
                     $preLabel->whereIn('shipping_status', ['ready_to_ship', 'READY_TO_SHIP'])
                         ->where(function ($sub) use ($preLabelSubstatusesSql): void {
@@ -383,7 +560,6 @@ class AmsRefreshPendingShipmentsCommand extends Command
                                 ->orWhereRaw("LOWER(TRIM(shipping_substatus)) IN ({$preLabelSubstatusesSql})");
                         });
                 })
-                // 3. Fallback JSON SOLO cuando la columna normalizada shipping_status está vacía/nula
                 ->orWhere(function ($legacyNull) use (
                     $jsonShipRawStatus,
                     $jsonRawShipStatus,
@@ -401,7 +577,6 @@ class AmsRefreshPendingShipmentsCommand extends Command
                         $jsonShipRawStatus,
                         $jsonRawShipStatus,
                         $jsonShipRawSubstatus,
-                        $terminalSubstatusesSql,
                         $preLabelSubstatusesSql
                     ): void {
                         $jsonMatch->whereRaw("COALESCE(NULLIF({$jsonShipRawStatus}, ''), {$jsonRawShipStatus}) IN ('pending', 'handling')")
@@ -409,28 +584,10 @@ class AmsRefreshPendingShipmentsCommand extends Command
                     })
                     ->whereRaw("({$jsonShipRawSubstatus} = '' OR {$jsonShipRawSubstatus} NOT IN ({$terminalSubstatusesSql}))");
                 });
-            })
-            ->groupBy('shipping_id')
-            ->orderBy('min_order_id')
-            ->get();
-
-        $candidates = [];
-        foreach ($rows as $row) {
-            $sid = trim((string) ($row->shipping_id ?? ''));
-            if ($sid !== '') {
-                $candidates[] = [
-                    'shipping_id' => $sid,
-                    'min_order_id' => (int) ($row->min_order_id ?? 0),
-                ];
-            }
-        }
-
-        return $candidates;
+            });
     }
 
     /**
-     * Reparto equitativo round-robin entre cuentas hasta el tope `$max`.
-     *
      * @param  array<int, list<string>>  $prioritizedByAccount
      * @return array<int, list<string>>
      */

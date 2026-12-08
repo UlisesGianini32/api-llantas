@@ -97,5 +97,6 @@ return [
         ? (int) env('SCHEDULER_PENDING_SHIPMENTS_INTERVAL_MINUTES', 10)
         : 10,
     'pending_shipments_max' => max(1, min(150, (int) env('SCHEDULER_PENDING_SHIPMENTS_MAX', 30))),
-    'pending_shipments_max_http_requests' => max(5, min(300, (int) env('SCHEDULER_PENDING_SHIPMENTS_MAX_HTTP_REQUESTS', 60))),
+    'pending_shipments_max_http_requests' => max(1, min(300, (int) env('SCHEDULER_PENDING_SHIPMENTS_MAX_HTTP_REQUESTS', 60))),
+    'pending_shipments_max_seconds' => max(15, min(150, (int) env('SCHEDULER_PENDING_SHIPMENTS_MAX_SECONDS', 90))),
 ];

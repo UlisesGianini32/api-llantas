@@ -32,9 +32,20 @@ class MeliOrderSyncService
 
     private ?int $lastHttpStatus = null;
 
+    private bool $lastBudgetExhausted = false;
+
+    private ?int $activeBudgetCeiling = null;
+
+    private ?float $activeDeadlineMonotonic = null;
+
     public function getHttpRequestCount(): int
     {
         return $this->httpRequestCounter;
+    }
+
+    public function wasLastBudgetExhausted(): bool
+    {
+        return $this->lastBudgetExhausted;
     }
 
     public function __construct(
@@ -179,12 +190,21 @@ class MeliOrderSyncService
         }
 
         $maxPages = max(1, (int) ($options['max_pages'] ?? config('services.meli.orders_sync_max_pages', 20)));
-        $maxRequests = max(5, (int) ($options['max_requests'] ?? config('services.meli.orders_sync_max_requests', 150)));
-        $maxSeconds = max(10, (int) ($options['max_seconds'] ?? config('services.meli.orders_sync_max_seconds', 120)));
+        $maxRequests = max(1, (int) ($options['max_requests'] ?? config('services.meli.orders_sync_max_requests', 150)));
+        $maxSeconds = max(1, (int) ($options['max_seconds'] ?? config('services.meli.orders_sync_max_seconds', 120)));
         $skipUnchanged = (bool) ($options['skip_unchanged'] ?? true);
+        $skipOrderIds = array_fill_keys(
+            array_map(static fn (mixed $id): string => trim((string) $id), (array) ($options['skip_order_ids'] ?? [])),
+            true
+        );
 
         $startedAt = microtime(true);
+        $deadline = $startedAt + $maxSeconds;
         $requestBaseline = $this->httpRequestCounter;
+        $previousCeiling = $this->activeBudgetCeiling;
+        $previousDeadline = $this->activeDeadlineMonotonic;
+        $this->activeBudgetCeiling = $requestBaseline + $maxRequests;
+        $this->activeDeadlineMonotonic = $deadline;
 
         $offset = 0;
         $limit = 50;
@@ -196,139 +216,191 @@ class MeliOrderSyncService
         $failedCount = 0;
         $failedOrderIds = [];
         $lastProcessedTimestampUtc = null;
+        $processedIdsAtCursor = [];
         $truncated = false;
 
         $fromParam = "order.{$dateField}.from";
         $toParam = "order.{$dateField}.to";
 
-        do {
-            if ($pages >= $maxPages || $offset >= 10000) {
-                $truncated = true;
-                Log::channel('meli_orders')->warning('ML orders search alcanzado límite de paginación', [
-                    'meli_account_id' => $meliAccountId,
-                    'seller_id' => $sellerId,
-                    'date' => $labelDate,
-                    'date_field' => $dateField,
-                    'pages' => $pages,
-                    'offset' => $offset,
-                    'max_pages' => $maxPages,
-                ]);
-                break;
-            }
-
-            if (($this->httpRequestCounter - $requestBaseline) >= $maxRequests
-                || (microtime(true) - $startedAt) >= $maxSeconds) {
-                $truncated = true;
-                Log::channel('meli_orders')->warning('ML orders search alcanzado presupuesto de ejecución', [
-                    'meli_account_id' => $meliAccountId,
-                    'seller_id' => $sellerId,
-                    'date' => $labelDate,
-                    'http_requests' => $this->httpRequestCounter - $requestBaseline,
-                    'elapsed_seconds' => round(microtime(true) - $startedAt, 2),
-                ]);
-                break;
-            }
-
-            $response = $this->sendMeliGet(
-                user: $user,
-                url: 'https://api.mercadolibre.com/orders/search',
-                query: [
-                    'seller' => $sellerId,
-                    'sort' => 'date_desc',
-                    'offset' => $offset,
-                    'limit' => $limit,
-                    $fromParam => $apiFrom,
-                    $toParam => $apiTo,
-                ],
-                meliAccountId: $meliAccountId,
-                timeout: 45,
-                throwOnConnectionError: true,
-            );
-
-            if (! $response || ! $response->successful()) {
-                $status = $response?->status() ?? 0;
-                $errorCode = $this->extractSanitizedResponseError($response);
-
-                Log::channel('meli_orders')->error('ML orders search failed', [
-                    'status' => $status,
-                    'meli_error_code' => $errorCode,
-                    'seller_id' => $sellerId,
-                    'meli_account_id' => $meliAccountId,
-                    'date' => $labelDate,
-                    'date_field' => $dateField,
-                    'offset' => $offset,
-                ]);
-
-                throw new \RuntimeException(
-                    "Falló la consulta de órdenes a Mercado Libre (HTTP {$status}): {$errorCode}"
-                );
-            }
-
-            $pages++;
-            $data = $response->json();
-
-            $results = is_array($data['results'] ?? null)
-                ? $data['results']
-                : [];
-
-            $pagingTotal = (int) data_get($data, 'paging.total', 0);
-
-            if ($results === []) {
-                break;
-            }
-
-            foreach ($results as $orderData) {
-                if (! is_array($orderData)) {
-                    continue;
-                }
-
-                $foundCount++;
-
-                if (($this->httpRequestCounter - $requestBaseline) >= $maxRequests
-                    || (microtime(true) - $startedAt) >= $maxSeconds) {
+        try {
+            do {
+                if ($pages >= $maxPages || $offset >= 10000) {
                     $truncated = true;
+                    Log::channel('meli_orders')->warning('ML orders search alcanzado límite de paginación', [
+                        'meli_account_id' => $meliAccountId,
+                        'seller_id' => $sellerId,
+                        'date' => $labelDate,
+                        'date_field' => $dateField,
+                        'pages' => $pages,
+                        'offset' => $offset,
+                        'max_pages' => $maxPages,
+                    ]);
                     break;
                 }
 
-                if ($skipUnchanged && $this->isUnchangedOrderNoOp($orderData, $meliAccountId)) {
-                    $skippedCount++;
-                    $lastProcessedTimestampUtc = $this->extractOrderCursorTimestampUtc($orderData, $dateField) ?? $lastProcessedTimestampUtc;
-
-                    continue;
-                }
-
-                try {
-                    $this->lastStoreOutcome = 'saved';
-                    $savedItems = $this->storeOrder($user, $orderData);
-
-                    if ($this->lastStoreOutcome === 'skipped') {
-                        $skippedCount++;
-                    } else {
-                        $savedCount++;
-                        $totalSyncedItems += $savedItems;
-                    }
-                    $lastProcessedTimestampUtc = $this->extractOrderCursorTimestampUtc($orderData, $dateField) ?? $lastProcessedTimestampUtc;
-                } catch (\Throwable $exception) {
-                    $failedCount++;
-                    $failedId = trim((string) ($orderData['id'] ?? ''));
-                    if ($failedId !== '' && ctype_digit($failedId) && count($failedOrderIds) < 25) {
-                        $failedOrderIds[] = $failedId;
-                    }
-                    $lastProcessedTimestampUtc = $this->extractOrderCursorTimestampUtc($orderData, $dateField) ?? $lastProcessedTimestampUtc;
-                    Log::channel('meli_orders')->warning('ML order sync failed for one order', [
-                        'order_id' => $orderData['id'] ?? null,
+                $remainingHttp = $maxRequests - ($this->httpRequestCounter - $requestBaseline);
+                if ($remainingHttp <= 0 || microtime(true) >= $deadline) {
+                    $truncated = true;
+                    Log::channel('meli_orders')->warning('ML orders search alcanzado presupuesto de ejecución', [
                         'meli_account_id' => $meliAccountId,
-                        'error' => $this->sanitizeMeliErrorCode($exception->getMessage()),
+                        'seller_id' => $sellerId,
+                        'date' => $labelDate,
+                        'http_requests' => $this->httpRequestCounter - $requestBaseline,
+                        'elapsed_seconds' => round(microtime(true) - $startedAt, 2),
                     ]);
+                    break;
                 }
-            }
 
-            if ($truncated) {
-                break;
-            }
+                $response = $this->sendMeliGet(
+                    user: $user,
+                    url: 'https://api.mercadolibre.com/orders/search',
+                    query: [
+                        'seller' => $sellerId,
+                        'sort' => 'date_desc',
+                        'offset' => $offset,
+                        'limit' => $limit,
+                        $fromParam => $apiFrom,
+                        $toParam => $apiTo,
+                    ],
+                    meliAccountId: $meliAccountId,
+                    timeout: 45,
+                    throwOnConnectionError: true,
+                    remainingHttpBudget: $remainingHttp,
+                    deadlineMonotonic: $deadline,
+                );
 
-            $offset += $limit;
-        } while ($offset < $pagingTotal);
+                if (! $response || ! $response->successful()) {
+                    if ($this->lastBudgetExhausted && $pages > 0) {
+                        $truncated = true;
+                        break;
+                    }
+
+                    $status = $response?->status() ?? 0;
+                    $errorCode = $this->extractSanitizedResponseError($response);
+
+                    Log::channel('meli_orders')->error('ML orders search failed', [
+                        'status' => $status,
+                        'meli_error_code' => $errorCode,
+                        'seller_id' => $sellerId,
+                        'meli_account_id' => $meliAccountId,
+                        'date' => $labelDate,
+                        'date_field' => $dateField,
+                        'offset' => $offset,
+                    ]);
+
+                    throw new \RuntimeException(
+                        "Falló la consulta de órdenes a Mercado Libre (HTTP {$status}): {$errorCode}"
+                    );
+                }
+
+                $pages++;
+                $data = $response->json();
+
+                $results = is_array($data['results'] ?? null)
+                    ? $data['results']
+                    : [];
+
+                $pagingTotal = (int) data_get($data, 'paging.total', 0);
+
+                if ($results === []) {
+                    break;
+                }
+
+                foreach ($results as $orderData) {
+                    if (! is_array($orderData)) {
+                        continue;
+                    }
+
+                    $foundCount++;
+                    $currentOrderId = trim((string) ($orderData['id'] ?? ''));
+
+                    if ($currentOrderId !== '' && isset($skipOrderIds[$currentOrderId])) {
+                        $skippedCount++;
+                        $orderTs = $this->extractOrderCursorTimestampUtc($orderData, $dateField);
+                        if ($orderTs !== null) {
+                            if ($orderTs !== $lastProcessedTimestampUtc) {
+                                $lastProcessedTimestampUtc = $orderTs;
+                                $processedIdsAtCursor = [$currentOrderId];
+                            } elseif (count($processedIdsAtCursor) < 200) {
+                                $processedIdsAtCursor[] = $currentOrderId;
+                            }
+                        }
+
+                        continue;
+                    }
+
+                    if (($this->httpRequestCounter - $requestBaseline) >= $maxRequests
+                        || microtime(true) >= $deadline) {
+                        $truncated = true;
+                        break;
+                    }
+
+                    if ($skipUnchanged && $this->isUnchangedOrderNoOp($orderData, $meliAccountId)) {
+                        $skippedCount++;
+                        $orderTs = $this->extractOrderCursorTimestampUtc($orderData, $dateField);
+                        if ($orderTs !== null) {
+                            if ($orderTs !== $lastProcessedTimestampUtc) {
+                                $lastProcessedTimestampUtc = $orderTs;
+                                $processedIdsAtCursor = $currentOrderId !== '' ? [$currentOrderId] : [];
+                            } elseif ($currentOrderId !== '' && count($processedIdsAtCursor) < 200) {
+                                $processedIdsAtCursor[] = $currentOrderId;
+                            }
+                        }
+
+                        continue;
+                    }
+
+                    try {
+                        $this->lastStoreOutcome = 'saved';
+                        $savedItems = $this->storeOrder($user, $orderData);
+
+                        if ($this->lastStoreOutcome === 'skipped') {
+                            $skippedCount++;
+                        } else {
+                            $savedCount++;
+                            $totalSyncedItems += $savedItems;
+                        }
+                        $orderTs = $this->extractOrderCursorTimestampUtc($orderData, $dateField);
+                        if ($orderTs !== null) {
+                            if ($orderTs !== $lastProcessedTimestampUtc) {
+                                $lastProcessedTimestampUtc = $orderTs;
+                                $processedIdsAtCursor = $currentOrderId !== '' ? [$currentOrderId] : [];
+                            } elseif ($currentOrderId !== '' && count($processedIdsAtCursor) < 200) {
+                                $processedIdsAtCursor[] = $currentOrderId;
+                            }
+                        }
+                    } catch (\Throwable $exception) {
+                        $failedCount++;
+                        if ($currentOrderId !== '' && ctype_digit($currentOrderId)) {
+                            $failedOrderIds[] = $currentOrderId;
+                        }
+                        $orderTs = $this->extractOrderCursorTimestampUtc($orderData, $dateField);
+                        if ($orderTs !== null) {
+                            if ($orderTs !== $lastProcessedTimestampUtc) {
+                                $lastProcessedTimestampUtc = $orderTs;
+                                $processedIdsAtCursor = $currentOrderId !== '' ? [$currentOrderId] : [];
+                            } elseif ($currentOrderId !== '' && count($processedIdsAtCursor) < 200) {
+                                $processedIdsAtCursor[] = $currentOrderId;
+                            }
+                        }
+                        Log::channel('meli_orders')->warning('ML order sync failed for one order', [
+                            'order_id' => $orderData['id'] ?? null,
+                            'meli_account_id' => $meliAccountId,
+                            'error' => $this->sanitizeMeliErrorCode($exception->getMessage()),
+                        ]);
+                    }
+                }
+
+                if ($truncated) {
+                    break;
+                }
+
+                $offset += $limit;
+            } while ($offset < $pagingTotal);
+        } finally {
+            $this->activeBudgetCeiling = $previousCeiling;
+            $this->activeDeadlineMonotonic = $previousDeadline;
+        }
 
         return [
             'found' => $foundCount,
@@ -339,6 +411,7 @@ class MeliOrderSyncService
             'failed' => $failedCount,
             'failed_order_ids' => array_values(array_unique($failedOrderIds)),
             'last_processed_timestamp_utc' => $lastProcessedTimestampUtc,
+            'processed_ids_at_cursor' => array_values(array_unique($processedIdsAtCursor)),
             'pages' => $pages,
             'http_requests' => $this->httpRequestCounter - $requestBaseline,
             'truncated' => $truncated,
@@ -1568,17 +1641,21 @@ class MeliOrderSyncService
         User $user,
         string $shippingId,
         int $expectedMeliAccountId,
-        ?int $maxAttempts = null
+        ?int $maxAttempts = null,
+        ?int $remainingHttpBudget = null,
+        ?float $deadlineMonotonic = null
     ): array {
         $shippingId = trim($shippingId);
         $requestBaseline = $this->httpRequestCounter;
         $this->lastHttpStatus = null;
+        $this->lastBudgetExhausted = false;
 
         if ($shippingId === '') {
             return [
                 'ok' => false,
                 'http_status' => 0,
                 'rate_limited' => false,
+                'budget_exhausted' => false,
                 'touched_rows' => 0,
                 'transitioned_to_ready_to_print' => false,
                 'new_status' => null,
@@ -1588,12 +1665,28 @@ class MeliOrderSyncService
             ];
         }
 
+        if ($remainingHttpBudget !== null && $remainingHttpBudget <= 0) {
+            return [
+                'ok' => false,
+                'http_status' => 0,
+                'rate_limited' => false,
+                'budget_exhausted' => true,
+                'touched_rows' => 0,
+                'transitioned_to_ready_to_print' => false,
+                'new_status' => null,
+                'new_substatus' => null,
+                'http_requests' => 0,
+                'error' => 'Presupuesto HTTP agotado',
+            ];
+        }
+
         $meliAccountId = $this->resolveMeliAccountId($user);
         if (! $meliAccountId || $meliAccountId !== $expectedMeliAccountId) {
             return [
                 'ok' => false,
                 'http_status' => 0,
                 'rate_limited' => false,
+                'budget_exhausted' => false,
                 'touched_rows' => 0,
                 'transitioned_to_ready_to_print' => false,
                 'new_status' => null,
@@ -1613,6 +1706,7 @@ class MeliOrderSyncService
                 'ok' => false,
                 'http_status' => 0,
                 'rate_limited' => false,
+                'budget_exhausted' => false,
                 'touched_rows' => 0,
                 'transitioned_to_ready_to_print' => false,
                 'new_status' => null,
@@ -1628,18 +1722,23 @@ class MeliOrderSyncService
             meliAccountId: $meliAccountId,
             timeout: 30,
             maxAttempts: $maxAttempts,
+            remainingHttpBudget: $remainingHttpBudget,
+            deadlineMonotonic: $deadlineMonotonic,
         );
 
         $httpUsed = $this->httpRequestCounter - $requestBaseline;
         $httpStatus = $response?->status() ?? ($this->lastHttpStatus ?? 0);
 
         if (! $response || ! $response->successful()) {
-            $errorCode = $this->extractSanitizedResponseError($response);
+            $errorCode = $this->lastBudgetExhausted && ! $response
+                ? 'budget_exhausted'
+                : $this->extractSanitizedResponseError($response);
 
             Log::channel('meli_orders')->warning('ML shipment lookup failed', [
                 'shipping_id' => $shippingId,
                 'status' => $httpStatus,
                 'meli_error_code' => $errorCode,
+                'budget_exhausted' => $this->lastBudgetExhausted,
                 'meli_account_id' => $meliAccountId,
                 'meli_user_id' => $user->meli_id,
             ]);
@@ -1648,6 +1747,7 @@ class MeliOrderSyncService
                 'ok' => false,
                 'http_status' => $httpStatus,
                 'rate_limited' => $httpStatus === 429,
+                'budget_exhausted' => $this->lastBudgetExhausted,
                 'touched_rows' => 0,
                 'transitioned_to_ready_to_print' => false,
                 'new_status' => null,
@@ -1663,12 +1763,36 @@ class MeliOrderSyncService
                 'ok' => false,
                 'http_status' => $httpStatus,
                 'rate_limited' => false,
+                'budget_exhausted' => false,
                 'touched_rows' => 0,
                 'transitioned_to_ready_to_print' => false,
                 'new_status' => null,
                 'new_substatus' => null,
                 'http_requests' => $httpUsed,
                 'error' => 'Respuesta JSON inválida de /shipments',
+            ];
+        }
+
+        // P1-05: validar que la respuesta de Mercado Libre corresponda exactamente al shipping_id solicitado.
+        $remoteShipmentId = trim((string) ($shipment['id'] ?? ''));
+        if ($remoteShipmentId !== '' && $remoteShipmentId !== $shippingId) {
+            Log::channel('meli_orders')->warning('ML shipment response id mismatch', [
+                'requested_shipping_id' => $shippingId,
+                'remote_shipping_id' => $remoteShipmentId,
+                'meli_account_id' => $meliAccountId,
+            ]);
+
+            return [
+                'ok' => false,
+                'http_status' => $httpStatus,
+                'rate_limited' => false,
+                'budget_exhausted' => false,
+                'touched_rows' => 0,
+                'transitioned_to_ready_to_print' => false,
+                'new_status' => null,
+                'new_substatus' => null,
+                'http_requests' => $httpUsed,
+                'error' => 'Respuesta de /shipments no corresponde al shipping_id solicitado',
             ];
         }
 
@@ -1792,6 +1916,7 @@ class MeliOrderSyncService
             'ok' => true,
             'http_status' => $httpStatus,
             'rate_limited' => false,
+            'budget_exhausted' => $this->lastBudgetExhausted,
             'touched_rows' => $touched,
             'transitioned_to_ready_to_print' => $touched > 0 && ! $wasReadyToPrint && $isNowReadyToPrint,
             'new_status' => $attrs['shipping_status'] ?? null,
@@ -2029,17 +2154,52 @@ class MeliOrderSyncService
         ?int $meliAccountId = null,
         int $timeout = 30,
         ?int $maxAttempts = null,
-        bool $throwOnConnectionError = false
+        bool $throwOnConnectionError = false,
+        ?int $remainingHttpBudget = null,
+        ?float $deadlineMonotonic = null
     ): ?Response {
+        $this->lastBudgetExhausted = false;
         $resolvedAccountId = $meliAccountId ?? $this->resolveMeliAccountId($user);
         $maxAttempts = max(1, min(5, $maxAttempts ?? (int) config('services.meli.orders_sync_max_attempts', 3)));
 
-        // Renovación proactiva si el token ya venció o vence en <= 5 min.
+        $effectiveCeiling = $this->activeBudgetCeiling;
+        if ($remainingHttpBudget !== null) {
+            $callCeiling = $this->httpRequestCounter + max(0, $remainingHttpBudget);
+            $effectiveCeiling = $effectiveCeiling !== null ? min($effectiveCeiling, $callCeiling) : $callCeiling;
+        }
+
+        $effectiveDeadline = $this->activeDeadlineMonotonic;
+        if ($deadlineMonotonic !== null) {
+            $effectiveDeadline = $effectiveDeadline !== null ? min($effectiveDeadline, $deadlineMonotonic) : $deadlineMonotonic;
+        }
+
+        $hasBudget = function (int $needed = 1) use ($effectiveCeiling, $effectiveDeadline): bool {
+            if ($effectiveCeiling !== null && ($this->httpRequestCounter + $needed) > $effectiveCeiling) {
+                $this->lastBudgetExhausted = true;
+
+                return false;
+            }
+            if ($effectiveDeadline !== null && microtime(true) >= $effectiveDeadline) {
+                $this->lastBudgetExhausted = true;
+
+                return false;
+            }
+
+            return true;
+        };
+
+        // Renovación proactiva si el token ya venció o vence en <= 5 min (contabilizada en el presupuesto HTTP).
         if ($resolvedAccountId !== null
             && filled($user->refresh_token)
             && $user->expires_at !== null
             && Carbon::parse($user->expires_at)->lessThanOrEqualTo(now()->addMinutes(5))) {
+            if (! $hasBudget(1)) {
+                return null;
+            }
             $this->refreshAccountTokenOnce($user, $resolvedAccountId);
+            if (! $hasBudget(1)) {
+                return null;
+            }
         }
 
         $token = trim((string) ($user->access_token ?? ''));
@@ -2052,21 +2212,36 @@ class MeliOrderSyncService
         $lastException = null;
 
         for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            if (! $hasBudget(1)) {
+                return $lastResponse;
+            }
+
             $this->httpRequestCounter++;
+            $effectiveTimeout = $timeout;
+            if ($effectiveDeadline !== null) {
+                $remainingSecs = max(1, (int) floor($effectiveDeadline - microtime(true)));
+                $effectiveTimeout = min($timeout, $remainingSecs);
+            }
 
             try {
                 $response = Http::withToken($token)
-                    ->timeout($timeout)
+                    ->timeout($effectiveTimeout)
                     ->acceptJson()
                     ->get($url, $query);
 
                 $lastResponse = $response;
+                $this->lastHttpStatus = $response->status();
                 $lastException = null;
             } catch (ConnectionException $exception) {
                 $lastException = $exception;
 
-                if ($attempt < $maxAttempts) {
-                    Sleep::sleep(min(8, 2 ** ($attempt - 1)));
+                if ($attempt < $maxAttempts && $hasBudget(1)) {
+                    $delay = min(8, 2 ** ($attempt - 1));
+                    if ($effectiveDeadline !== null && (microtime(true) + $delay) >= $effectiveDeadline) {
+                        $this->lastBudgetExhausted = true;
+                        break;
+                    }
+                    Sleep::sleep($delay);
 
                     continue;
                 }
@@ -2088,11 +2263,16 @@ class MeliOrderSyncService
 
             if ($response->status() === 401 && ! $refreshedAfterUnauthorized && $resolvedAccountId !== null) {
                 $refreshedAfterUnauthorized = true;
+                // Contabiliza el POST /oauth/token; si no hay presupuesto para refresh, no reintentar.
+                if (! $hasBudget(1)) {
+                    return $response;
+                }
+
                 $newToken = $this->refreshAccountTokenOnce($user, $resolvedAccountId);
 
-                if ($newToken !== null) {
+                if ($newToken !== null && $hasBudget(1)) {
                     $token = $newToken;
-                    $attempt--; // No consume el presupuesto de reintentos transitorios
+                    $attempt--;
 
                     continue;
                 }
@@ -2101,7 +2281,18 @@ class MeliOrderSyncService
             }
 
             if (($response->status() === 429 || $response->serverError()) && $attempt < $maxAttempts) {
-                Sleep::sleep($this->retryDelaySeconds($response, $attempt));
+                if (! $hasBudget(1)) {
+                    return $response;
+                }
+
+                $delay = $this->retryDelaySeconds($response, $attempt);
+                if ($effectiveDeadline !== null && (microtime(true) + $delay) >= $effectiveDeadline) {
+                    $this->lastBudgetExhausted = true;
+
+                    return $response;
+                }
+
+                Sleep::sleep($delay);
 
                 continue;
             }
@@ -2185,6 +2376,7 @@ class MeliOrderSyncService
         }
 
         try {
+            $this->httpRequestCounter++;
             $this->meliAccountApiClient->ensureFreshAccessToken($account, true);
         } catch (\Throwable $exception) {
             Log::warning('ML shipment token refresh failed', [
