@@ -73,6 +73,14 @@ return [
             'replace_placeholders' => true,
         ],
 
+        'meli_orders' => [
+            'driver' => 'daily',
+            'path' => storage_path('logs/meli-orders.log'),
+            'level' => env('MELI_ORDERS_LOG_LEVEL', 'info'),
+            'days' => max(1, min(30, (int) env('MELI_ORDERS_LOG_DAYS', 7))),
+            'replace_placeholders' => true,
+        ],
+
         'slack' => [
             'driver' => 'slack',
             'url' => env('LOG_SLACK_WEBHOOK_URL'),

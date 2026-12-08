@@ -7,6 +7,7 @@ use App\Models\MeliOrder;
 use App\Models\User;
 use App\Services\MeliOrderSyncService;
 use App\Services\MercadoLibre\MeliAccountApiClient;
+use App\Services\MercadoLibre\MeliBusinessDayWindow;
 use App\Services\MercadoLibre\Orders\MeliOrderCancellationPolicy;
 use Carbon\Carbon;
 use Illuminate\Http\Client\ConnectionException;
@@ -275,8 +276,11 @@ class AmsSecondaryOrdersController extends AmsPedidosController
         $effectiveStatus = $this->sqlEffectiveShippingStatus();
         $effectiveSubstatus = $this->sqlEffectiveShippingSubstatus();
 
+        $dayWindow = MeliBusinessDayWindow::forBusinessDate($fechaSeleccionada, $this->colectaBusinessTimezone());
+
         return $this->basePedidosQuery(false)
-            ->whereDate('o.created_at', $fechaSeleccionada)
+            ->where('o.created_at', '>=', $dayWindow['start_utc']->format('Y-m-d H:i:s'))
+            ->where('o.created_at', '<', $dayWindow['end_exclusive_utc']->format('Y-m-d H:i:s'))
             ->where(function ($query) {
                 $query
                     ->whereRaw(

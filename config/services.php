@@ -89,13 +89,35 @@ return [
         'sync_skip_noop_puts' => filter_var(env('MELI_SYNC_SKIP_NOOP_PUTS', true), FILTER_VALIDATE_BOOLEAN),
 
         /**
-         * Webhook orders_v2: encola ProcessMeliOrderNotification. Por defecto false si ya usas MeliOrderSyncService.
+         * Webhook orders_v2: encola ProcessMeliOrderNotification en la cola prioritaria aislada.
+         * Por defecto false hasta activar explícitamente tras validación.
          * MELI_WEBHOOK_DISPATCH_ORDERS_V2 tiene prioridad; si no existe, se usa MELI_WEBHOOK_PROCESS_ORDERS.
          */
         'webhook_dispatch_orders_v2' => filter_var(
             env('MELI_WEBHOOK_DISPATCH_ORDERS_V2', env('MELI_WEBHOOK_PROCESS_ORDERS', false)),
             FILTER_VALIDATE_BOOLEAN
         ),
+        'webhook_dispatch_shipments' => filter_var(
+            env('MELI_WEBHOOK_DISPATCH_SHIPMENTS', false),
+            FILTER_VALIDATE_BOOLEAN
+        ),
+        'webhook_orders_queue' => trim((string) env('MELI_WEBHOOK_ORDERS_QUEUE', 'meli-orders-critical')) ?: 'meli-orders-critical',
+        'webhook_require_app_id' => filter_var(
+            env('MELI_WEBHOOK_REQUIRE_APP_ID', true),
+            FILTER_VALIDATE_BOOLEAN
+        ),
+        'webhook_dedup_ttl_seconds' => max(5, min(300, (int) env('MELI_WEBHOOK_DEDUP_TTL_SECONDS', 30))),
+        'webhook_orders_max_pending' => max(10, min(5000, (int) env('MELI_WEBHOOK_ORDERS_MAX_PENDING', 500))),
+
+        /**
+         * Límites operativos de sincronización de pedidos (R4.4).
+         */
+        'orders_sync_max_pages' => max(1, min(100, (int) env('MELI_ORDERS_SYNC_MAX_PAGES', 20))),
+        'orders_sync_max_requests' => max(5, min(500, (int) env('MELI_ORDERS_SYNC_MAX_REQUESTS', 150))),
+        'orders_sync_max_seconds' => max(15, min(300, (int) env('MELI_ORDERS_SYNC_MAX_SECONDS', 120))),
+        'orders_sync_max_attempts' => max(1, min(5, (int) env('MELI_ORDERS_SYNC_MAX_ATTEMPTS', 3))),
+        'orders_sync_overlap_minutes' => max(5, min(180, (int) env('MELI_ORDERS_SYNC_OVERLAP_MINUTES', 30))),
+        'orders_sync_alert_minutes' => max(5, min(120, (int) env('MELI_ORDERS_SYNC_ALERT_MINUTES', 15))),
 
         /**
          * Usuario de BD cuyas cuentas ML usa `meli:sync-orders` en el schedule (routes/console.php).

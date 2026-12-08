@@ -41,6 +41,11 @@ return [
             env('SCHEDULER_RUN_HISTORICAL_ORDERS_SYNC', ! $recoveryMode),
             FILTER_VALIDATE_BOOL
         ),
+        // Reconciliación incremental ligera ayer + hoy cada 30 min (independiente de barridos históricos 14/60d).
+        'recent_orders_recovery' => filter_var(
+            env('SCHEDULER_RUN_RECENT_ORDERS_RECOVERY', true),
+            FILTER_VALIDATE_BOOL
+        ),
         'syscom_stock_fast' => filter_var(
             env('SCHEDULER_RUN_SYSCOM_STOCK_FAST', ! $recoveryMode),
             FILTER_VALIDATE_BOOL
@@ -75,4 +80,10 @@ return [
 
     // Lote máximo para syscom:sync-orders-from-ml desde el scheduler (más acotado en recuperación).
     'syscom_orders_max' => max(1, (int) env('SCHEDULER_SYSCOM_ORDERS_MAX', $recoveryMode ? 50 : 100)),
+
+    // Frecuencia y lote de ams:refresh-ready-to-print (valores permitidos: 5, 10, 15, 30 minutos).
+    'ams_refresh_interval_minutes' => in_array((int) env('SCHEDULER_AMS_REFRESH_INTERVAL_MINUTES', 10), [5, 10, 15, 30], true)
+        ? (int) env('SCHEDULER_AMS_REFRESH_INTERVAL_MINUTES', 10)
+        : 10,
+    'ams_refresh_max' => max(1, min(500, (int) env('SCHEDULER_AMS_REFRESH_MAX', 150))),
 ];
