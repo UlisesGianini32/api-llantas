@@ -97,6 +97,9 @@ $runPhotoIndexReconcile = (bool) config('scheduler.tasks.photo_index_reconcile',
 $syscomOrdersMax = max(1, (int) config('scheduler.syscom_orders_max', $recoveryMode ? 50 : 100));
 $amsRefreshIntervalMinutes = (int) config('scheduler.ams_refresh_interval_minutes', 10);
 $amsRefreshMax = max(1, (int) config('scheduler.ams_refresh_max', 150));
+$runPendingShipmentsRefresh = (bool) config('scheduler.tasks.pending_shipments_refresh', true);
+$pendingShipmentsIntervalMinutes = (int) config('scheduler.pending_shipments_interval_minutes', 10);
+$pendingShipmentsMax = max(1, (int) config('scheduler.pending_shipments_max', 30));
 
 $guardHeavy = static function ($event, string $taskName) use ($globalLockEnabled, $globalLockTtl) {
     if ($globalLockEnabled) {
@@ -247,6 +250,19 @@ match ($amsRefreshIntervalMinutes) {
     default => $amsRefreshEvent->everyTenMinutes(),
 };
 $guardHeavy($amsRefreshEvent, 'ams:refresh-ready-to-print');
+
+// Reconcilia envíos pendientes (pending/buffered y predespacho) para detectar liberación de etiquetas — R4.4.1
+if ($runPendingShipmentsRefresh) {
+    $pendingShipmentsEvent = Schedule::command("ams:refresh-pending-shipments --max={$pendingShipmentsMax}")
+        ->withoutOverlapping(15);
+    match ($pendingShipmentsIntervalMinutes) {
+        5 => $pendingShipmentsEvent->everyFiveMinutes(),
+        15 => $pendingShipmentsEvent->everyFifteenMinutes(),
+        30 => $pendingShipmentsEvent->everyThirtyMinutes(),
+        default => $pendingShipmentsEvent->everyTenMinutes(),
+    };
+    $guardHeavy($pendingShipmentsEvent, 'ams:refresh-pending-shipments');
+}
 
 // Heartbeat del panel de salud — ESENCIAL (ligero, fuera del lock global)
 Schedule::command('system:heartbeat')

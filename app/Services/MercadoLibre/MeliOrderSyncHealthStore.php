@@ -26,6 +26,8 @@ class MeliOrderSyncHealthStore
 
     private const WEBHOOK_STATS_KEY = 'meli:orders_webhook:stats';
 
+    private const PENDING_SHIPMENTS_KEY = 'meli:pending_shipments:last_run';
+
     private const TTL_SECONDS = 604800; // 7 días
 
     /**
@@ -93,6 +95,7 @@ class MeliOrderSyncHealthStore
             'items_saved' => max(0, (int) ($payload['items_saved'] ?? 0)),
             'http_requests' => max(0, (int) ($payload['http_requests'] ?? 0)),
             'duration_ms' => max(0, (int) ($payload['duration_ms'] ?? 0)),
+            'pending_continuation' => (bool) ($payload['pending_continuation'] ?? false),
             'last_error' => $error,
         ];
 
@@ -180,6 +183,47 @@ class MeliOrderSyncHealthStore
     {
         try {
             $value = Cache::get(self::WEBHOOK_STATS_KEY);
+
+            return is_array($value) ? $value : null;
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    /**
+     * Registra el resumen de la última corrida de `ams:refresh-pending-shipments`.
+     *
+     * @param  array<string, mixed>  $summary
+     */
+    public function recordPendingShipmentsRun(array $summary): void
+    {
+        $state = [
+            'status' => (string) ($summary['status'] ?? self::STATUS_FAILED),
+            'candidates' => max(0, (int) ($summary['candidates'] ?? 0)),
+            'consulted' => max(0, (int) ($summary['consulted'] ?? 0)),
+            'updated' => max(0, (int) ($summary['updated'] ?? 0)),
+            'transitioned_to_ready_to_print' => max(0, (int) ($summary['transitioned_to_ready_to_print'] ?? 0)),
+            'errors' => max(0, (int) ($summary['errors'] ?? 0)),
+            'http_requests' => max(0, (int) ($summary['http_requests'] ?? 0)),
+            'remaining_pending' => max(0, (int) ($summary['remaining_pending'] ?? 0)),
+            'duration_ms' => max(0, (int) ($summary['duration_ms'] ?? 0)),
+            'last_run_at' => CarbonImmutable::now('UTC')->toIso8601String(),
+        ];
+
+        try {
+            Cache::put(self::PENDING_SHIPMENTS_KEY, $state, self::TTL_SECONDS);
+        } catch (\Throwable) {
+            // Best-effort.
+        }
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    public function getPendingShipmentsState(): ?array
+    {
+        try {
+            $value = Cache::get(self::PENDING_SHIPMENTS_KEY);
 
             return is_array($value) ? $value : null;
         } catch (\Throwable) {
