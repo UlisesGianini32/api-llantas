@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\System;
 
 use App\Models\MeliAccount;
+use App\Services\MercadoLibre\MeliOrderSyncCheckpointStore;
 use App\Services\MercadoLibre\MeliOrderSyncHealthStore;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Cache;
@@ -561,6 +562,8 @@ final class ServerHealthService
         }
 
         $webhookStats = $store->getWebhookStats();
+        $pendingShipmentsState = $store->getPendingShipmentsState();
+        $checkpointStore = app(MeliOrderSyncCheckpointStore::class);
 
         try {
             $dbAccounts = Schema::hasTable('meli_accounts')
@@ -599,8 +602,13 @@ final class ServerHealthService
         $hasUnknown = false;
         $maxDelayMinutes = null;
         $delayedAccounts = [];
+        $recoveryPendingAccounts = 0;
 
         foreach ($dbAccounts as $account) {
+            if ($checkpointStore->hasPending((int) $account->id, 'recovery')
+                || $checkpointStore->hasPending((int) $account->id, 'today')) {
+                $recoveryPendingAccounts++;
+            }
             $telemetry = $store->getAccountState((int) $account->id);
             $label = trim((string) ($account->nickname ?? '')) !== ''
                 ? (string) $account->nickname
@@ -729,6 +737,11 @@ final class ServerHealthService
             'webhook_deduplicated' => $webhookStats['deduplicated'] ?? 0,
             'webhook_dropped_backpressure' => $webhookStats['dropped_backpressure'] ?? 0,
             'webhook_failed' => $webhookStats['failed'] ?? 0,
+            'recovery_pending_accounts' => $recoveryPendingAccounts,
+            'pending_shipments_status' => $pendingShipmentsState['status'] ?? self::STATUS_UNKNOWN,
+            'pending_shipments_candidates' => $pendingShipmentsState['candidates'] ?? null,
+            'pending_shipments_transitioned' => $pendingShipmentsState['transitioned_to_ready_to_print'] ?? null,
+            'pending_shipments_last_run_at' => $pendingShipmentsState['last_run_at'] ?? null,
             'accounts' => $accountSummaries,
         ];
     }

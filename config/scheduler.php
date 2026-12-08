@@ -46,6 +46,11 @@ return [
             env('SCHEDULER_RUN_RECENT_ORDERS_RECOVERY', true),
             FILTER_VALIDATE_BOOL
         ),
+        // Reconciliación de envíos pendientes (pending/buffered y predespacho) cada 10 min (R4.4.1).
+        'pending_shipments_refresh' => filter_var(
+            env('SCHEDULER_RUN_PENDING_SHIPMENTS_REFRESH', true),
+            FILTER_VALIDATE_BOOL
+        ),
         'syscom_stock_fast' => filter_var(
             env('SCHEDULER_RUN_SYSCOM_STOCK_FAST', ! $recoveryMode),
             FILTER_VALIDATE_BOOL
@@ -86,4 +91,11 @@ return [
         ? (int) env('SCHEDULER_AMS_REFRESH_INTERVAL_MINUTES', 10)
         : 10,
     'ams_refresh_max' => max(1, min(500, (int) env('SCHEDULER_AMS_REFRESH_MAX', 150))),
+
+    // Frecuencia y presupuesto de ams:refresh-pending-shipments (R4.4.1).
+    'pending_shipments_interval_minutes' => in_array((int) env('SCHEDULER_PENDING_SHIPMENTS_INTERVAL_MINUTES', 10), [5, 10, 15, 30], true)
+        ? (int) env('SCHEDULER_PENDING_SHIPMENTS_INTERVAL_MINUTES', 10)
+        : 10,
+    'pending_shipments_max' => max(1, min(150, (int) env('SCHEDULER_PENDING_SHIPMENTS_MAX', 30))),
+    'pending_shipments_max_http_requests' => max(5, min(300, (int) env('SCHEDULER_PENDING_SHIPMENTS_MAX_HTTP_REQUESTS', 60))),
 ];

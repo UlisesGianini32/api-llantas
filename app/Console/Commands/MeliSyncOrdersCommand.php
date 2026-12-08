@@ -6,6 +6,7 @@ use App\Models\MeliAccount;
 use App\Models\User;
 use App\Services\MeliOrderSyncService;
 use App\Services\MercadoLibre\MeliBusinessDayWindow;
+use App\Services\MercadoLibre\MeliOrderSyncCheckpointStore;
 use App\Services\MercadoLibre\MeliOrderSyncHealthStore;
 use Carbon\CarbonImmutable;
 use Illuminate\Console\Command;
@@ -32,11 +33,12 @@ class MeliSyncOrdersCommand extends Command
                             {--overlap-minutes= : Minutos de solapamiento adicionales para --recovery}
                             {--no-lock : Omite el lock exclusivo (solo uso diagnóstico)}';
 
-    protected $description = 'Sincroniza órdenes de Mercado Libre con aislamiento por cuenta, zona comercial Hermosillo y telemetría operativa';
+    protected $description = 'Sincroniza órdenes de Mercado Libre con aislamiento por cuenta, continuidad ante truncamiento, zona comercial Hermosillo y telemetría operativa';
 
     public function handle(
         MeliOrderSyncService $service,
-        MeliOrderSyncHealthStore $healthStore
+        MeliOrderSyncHealthStore $healthStore,
+        MeliOrderSyncCheckpointStore $checkpointStore
     ): int {
         $userId = $this->option('user_id');
         $email = $this->option('email');
@@ -99,11 +101,13 @@ class MeliSyncOrdersCommand extends Command
                 return self::FAILURE;
             }
 
-            $mode = $isRecovery ? 'recovery' : ((bool) $this->option('today') ? 'today' : 'manual');
+            $isToday = (bool) $this->option('today') && ! $isRecovery && count($dates) === 1;
+            $mode = $isRecovery ? 'recovery' : ($isToday ? 'today' : 'manual');
             $overlapMinutes = max(
                 5,
                 (int) ($this->option('overlap-minutes') ?: config('services.meli.orders_sync_overlap_minutes', 30))
             );
+            $maxRequestsBudget = max(5, (int) config('services.meli.orders_sync_max_requests', 150));
 
             $totalFound = 0;
             $totalSaved = 0;
@@ -133,6 +137,7 @@ class MeliSyncOrdersCommand extends Command
                 $accountFailedOrders = 0;
                 $accountHttpRequests = 0;
                 $accountTruncated = false;
+                $accountHasPendingContinuation = false;
                 $windowSucceeded = 0;
                 $windowFailed = 0;
                 $accountError = null;
@@ -165,16 +170,48 @@ class MeliSyncOrdersCommand extends Command
                 }
 
                 if ($isRecovery) {
-                    $windowCount = count($dates);
                     $oldestDate = end($dates) ?: MeliBusinessDayWindow::todayBusinessDate();
                     $newestDate = reset($dates) ?: MeliBusinessDayWindow::todayBusinessDate();
-                    $fromWindow = MeliBusinessDayWindow::forBusinessDate($oldestDate);
-                    $toWindow = MeliBusinessDayWindow::forBusinessDate($newestDate);
-                    $fromUtc = $fromWindow['start_utc']->subMinutes($overlapMinutes);
-                    $toUtc = CarbonImmutable::now('UTC')->min($toWindow['end_exclusive_utc']);
+                    $checkpoint = $targetAccountId > 0 ? $checkpointStore->get($targetAccountId, 'recovery') : null;
+                    $remainingBudget = $maxRequestsBudget;
+                    $stillFailedIds = [];
+
+                    if ($checkpoint !== null && ! empty($checkpoint['failed_order_ids'])) {
+                        $retryOutcome = $this->retryFailedOrderIds(
+                            $service,
+                            $apiUser,
+                            $checkpoint['failed_order_ids'],
+                            $remainingBudget,
+                        );
+                        $accountSaved += $retryOutcome['saved'];
+                        $accountItems += $retryOutcome['items'];
+                        $accountFailedOrders += count($retryOutcome['still_failed']);
+                        $accountHttpRequests += $retryOutcome['http_requests'];
+                        $remainingBudget = max(0, $remainingBudget - $retryOutcome['http_requests']);
+                        $stillFailedIds = $retryOutcome['still_failed'];
+                    }
+
+                    if ($checkpoint !== null) {
+                        $windowFromUtc = CarbonImmutable::parse($checkpoint['window_from_utc'], 'UTC');
+                        $windowToUtc = CarbonImmutable::parse($checkpoint['window_to_utc'], 'UTC');
+                        $effectiveToUtc = CarbonImmutable::parse($checkpoint['resume_to_utc'], 'UTC');
+                        $previousCycles = (int) ($checkpoint['cycles'] ?? 0);
+                    } else {
+                        $fromWindow = MeliBusinessDayWindow::forBusinessDate($oldestDate);
+                        $toWindow = MeliBusinessDayWindow::forBusinessDate($newestDate);
+                        $windowFromUtc = $fromWindow['start_utc']->subMinutes($overlapMinutes);
+                        $windowToUtc = CarbonImmutable::now('UTC')->min($toWindow['end_exclusive_utc']);
+                        $effectiveToUtc = $windowToUtc;
+                        $previousCycles = 0;
+                    }
 
                     try {
-                        $result = $service->syncRecentChanges($apiUser, $fromUtc, $toUtc);
+                        $result = $service->syncRecentChanges(
+                            $apiUser,
+                            $windowFromUtc,
+                            $effectiveToUtc,
+                            ['max_requests' => max(5, $remainingBudget)]
+                        );
                         $windowSucceeded++;
                         $lastSellerId = $result['seller_id'];
                         $accountFound += (int) ($result['found'] ?? 0);
@@ -183,18 +220,47 @@ class MeliSyncOrdersCommand extends Command
                         $accountItems += (int) ($result['items'] ?? 0);
                         $accountFailedOrders += (int) ($result['failed'] ?? 0);
                         $accountHttpRequests += (int) ($result['http_requests'] ?? 0);
-                        $accountTruncated = $accountTruncated || (bool) ($result['truncated'] ?? false);
+                        $isResultTruncated = (bool) ($result['truncated'] ?? false);
+                        $accountTruncated = $accountTruncated || $isResultTruncated;
+                        $combinedFailedIds = array_values(array_unique(array_merge(
+                            $stillFailedIds,
+                            (array) ($result['failed_order_ids'] ?? [])
+                        )));
+
+                        if ($targetAccountId > 0) {
+                            if ($isResultTruncated || $combinedFailedIds !== []) {
+                                $resumeAnchor = ! empty($result['last_processed_timestamp_utc'])
+                                    ? CarbonImmutable::parse((string) $result['last_processed_timestamp_utc'], 'UTC')
+                                        ->addSeconds(60)
+                                        ->min($effectiveToUtc)
+                                    : $effectiveToUtc;
+
+                                $checkpointStore->savePending(
+                                    accountId: $targetAccountId,
+                                    mode: 'recovery',
+                                    businessDate: $newestDate,
+                                    windowFromUtc: $windowFromUtc->toIso8601String(),
+                                    windowToUtc: $windowToUtc->toIso8601String(),
+                                    resumeToUtc: $resumeAnchor->toIso8601String(),
+                                    failedOrderIds: $combinedFailedIds,
+                                    previousCycles: $previousCycles,
+                                );
+                                $accountHasPendingContinuation = $checkpointStore->hasPending($targetAccountId, 'recovery');
+                            } else {
+                                $checkpointStore->clear($targetAccountId, 'recovery');
+                            }
+                        }
 
                         $this->line(sprintf(
-                            'Cuenta %d · recovery (%d días + %d min): %d encontradas, %d guardadas, %d omitidas, %d items, %d errores.',
+                            'Cuenta %d · recovery (%s): %d encontradas, %d guardadas, %d omitidas, %d items, %d errores%s.',
                             $result['meli_account_id'],
-                            $windowCount,
-                            $overlapMinutes,
+                            $checkpoint !== null ? 'continuación' : count($dates).' días + '.$overlapMinutes.' min',
                             $result['found'] ?? 0,
                             $result['saved'] ?? $result['orders'] ?? 0,
                             $result['skipped'] ?? 0,
                             $result['items'] ?? 0,
                             $result['failed'] ?? 0,
+                            $accountHasPendingContinuation ? ' [pendiente continuación]' : ''
                         ));
                     } catch (\Throwable $exception) {
                         $windowFailed++;
@@ -204,6 +270,180 @@ class MeliSyncOrdersCommand extends Command
                             'run_id' => $runId,
                             'meli_account_id' => $targetAccountId,
                             'meli_user_id' => $targetSellerId,
+                            'mode' => $mode,
+                            'error' => $accountError,
+                        ]);
+                    }
+                } elseif ($isToday) {
+                    $syncDate = $dates[0];
+                    $dayWindow = MeliBusinessDayWindow::forBusinessDate($syncDate);
+                    $checkpoint = $targetAccountId > 0 ? $checkpointStore->get($targetAccountId, 'today') : null;
+                    if ($checkpoint !== null && ($checkpoint['business_date'] ?? '') !== $syncDate) {
+                        $checkpointStore->clear($targetAccountId, 'today');
+                        $checkpoint = null;
+                    }
+
+                    $remainingBudget = $maxRequestsBudget;
+                    $stillFailedIds = [];
+
+                    if ($checkpoint !== null && ! empty($checkpoint['failed_order_ids'])) {
+                        $retryOutcome = $this->retryFailedOrderIds(
+                            $service,
+                            $apiUser,
+                            $checkpoint['failed_order_ids'],
+                            $remainingBudget,
+                        );
+                        $accountSaved += $retryOutcome['saved'];
+                        $accountItems += $retryOutcome['items'];
+                        $accountFailedOrders += count($retryOutcome['still_failed']);
+                        $accountHttpRequests += $retryOutcome['http_requests'];
+                        $remainingBudget = max(0, $remainingBudget - $retryOutcome['http_requests']);
+                        $stillFailedIds = $retryOutcome['still_failed'];
+                    }
+
+                    try {
+                        if ($checkpoint !== null) {
+                            $nowUtc = CarbonImmutable::now('UTC')->min($dayWindow['end_exclusive_utc']);
+                            $headFromUtc = CarbonImmutable::parse($checkpoint['window_to_utc'], 'UTC')
+                                ->subMinutes(2)
+                                ->max($dayWindow['start_utc']);
+
+                            $headTruncated = false;
+                            $combinedFailedIds = $stillFailedIds;
+
+                            // 1) Sincronizar ventas nuevas del frente del día para que el crecimiento diario no bloquee la cola.
+                            if ($nowUtc->greaterThan($headFromUtc) && $remainingBudget >= 5) {
+                                $headResult = $service->syncCreatedWindow(
+                                    $apiUser,
+                                    $headFromUtc,
+                                    $nowUtc,
+                                    $syncDate,
+                                    ['max_requests' => $remainingBudget]
+                                );
+                                $windowSucceeded++;
+                                $lastSellerId = $headResult['seller_id'];
+                                $accountFound += (int) ($headResult['found'] ?? 0);
+                                $accountSaved += (int) ($headResult['saved'] ?? $headResult['orders'] ?? 0);
+                                $accountSkipped += (int) ($headResult['skipped'] ?? 0);
+                                $accountItems += (int) ($headResult['items'] ?? 0);
+                                $accountFailedOrders += (int) ($headResult['failed'] ?? 0);
+                                $accountHttpRequests += (int) ($headResult['http_requests'] ?? 0);
+                                $remainingBudget = max(0, $remainingBudget - (int) ($headResult['http_requests'] ?? 0));
+                                $headTruncated = (bool) ($headResult['truncated'] ?? false);
+                                $combinedFailedIds = array_values(array_unique(array_merge(
+                                    $combinedFailedIds,
+                                    (array) ($headResult['failed_order_ids'] ?? [])
+                                )));
+                            }
+
+                            // 2) Continuar el segmento pendiente anterior con el presupuesto restante.
+                            $tailFromUtc = CarbonImmutable::parse($checkpoint['window_from_utc'], 'UTC');
+                            $tailToUtc = CarbonImmutable::parse($checkpoint['resume_to_utc'], 'UTC');
+                            $tailTruncated = true;
+                            $tailLastTs = null;
+
+                            if ($remainingBudget >= 5) {
+                                $tailResult = $service->syncCreatedWindow(
+                                    $apiUser,
+                                    $tailFromUtc,
+                                    $tailToUtc,
+                                    $syncDate,
+                                    ['max_requests' => $remainingBudget]
+                                );
+                                $windowSucceeded++;
+                                $lastSellerId = $tailResult['seller_id'];
+                                $accountFound += (int) ($tailResult['found'] ?? 0);
+                                $accountSaved += (int) ($tailResult['saved'] ?? $tailResult['orders'] ?? 0);
+                                $accountSkipped += (int) ($tailResult['skipped'] ?? 0);
+                                $accountItems += (int) ($tailResult['items'] ?? 0);
+                                $accountFailedOrders += (int) ($tailResult['failed'] ?? 0);
+                                $accountHttpRequests += (int) ($tailResult['http_requests'] ?? 0);
+                                $tailTruncated = (bool) ($tailResult['truncated'] ?? false);
+                                $tailLastTs = $tailResult['last_processed_timestamp_utc'] ?? null;
+                                $combinedFailedIds = array_values(array_unique(array_merge(
+                                    $combinedFailedIds,
+                                    (array) ($tailResult['failed_order_ids'] ?? [])
+                                )));
+                            }
+
+                            $accountTruncated = $headTruncated || $tailTruncated;
+
+                            if ($targetAccountId > 0) {
+                                if ($accountTruncated || $combinedFailedIds !== []) {
+                                    $nextResumeTo = ! empty($tailLastTs)
+                                        ? CarbonImmutable::parse((string) $tailLastTs, 'UTC')->addSeconds(60)->min($tailToUtc)
+                                        : $tailToUtc;
+                                    $checkpointStore->savePending(
+                                        accountId: $targetAccountId,
+                                        mode: 'today',
+                                        businessDate: $syncDate,
+                                        windowFromUtc: $dayWindow['start_utc']->toIso8601String(),
+                                        windowToUtc: $nowUtc->toIso8601String(),
+                                        resumeToUtc: $nextResumeTo->toIso8601String(),
+                                        failedOrderIds: $combinedFailedIds,
+                                        previousCycles: (int) ($checkpoint['cycles'] ?? 0),
+                                    );
+                                    $accountHasPendingContinuation = $checkpointStore->hasPending($targetAccountId, 'today');
+                                } else {
+                                    $checkpointStore->clear($targetAccountId, 'today');
+                                }
+                            }
+                        } else {
+                            $nowUtc = CarbonImmutable::now('UTC')->min($dayWindow['end_exclusive_utc']);
+                            $result = $service->syncDay($apiUser, $syncDate, ['max_requests' => $remainingBudget]);
+                            $windowSucceeded++;
+                            $lastSellerId = $result['seller_id'];
+                            $accountFound += (int) ($result['found'] ?? 0);
+                            $accountSaved += (int) ($result['saved'] ?? $result['orders'] ?? 0);
+                            $accountSkipped += (int) ($result['skipped'] ?? 0);
+                            $accountItems += (int) ($result['items'] ?? 0);
+                            $accountFailedOrders += (int) ($result['failed'] ?? 0);
+                            $accountHttpRequests += (int) ($result['http_requests'] ?? 0);
+                            $isResultTruncated = (bool) ($result['truncated'] ?? false);
+                            $accountTruncated = $accountTruncated || $isResultTruncated;
+                            $combinedFailedIds = array_values(array_unique((array) ($result['failed_order_ids'] ?? [])));
+
+                            if ($targetAccountId > 0 && ($isResultTruncated || $combinedFailedIds !== [])) {
+                                $nextResumeTo = ! empty($result['last_processed_timestamp_utc'])
+                                    ? CarbonImmutable::parse((string) $result['last_processed_timestamp_utc'], 'UTC')
+                                        ->addSeconds(60)
+                                        ->min($dayWindow['end_exclusive_utc'])
+                                    : $nowUtc;
+
+                                $checkpointStore->savePending(
+                                    accountId: $targetAccountId,
+                                    mode: 'today',
+                                    businessDate: $syncDate,
+                                    windowFromUtc: $dayWindow['start_utc']->toIso8601String(),
+                                    windowToUtc: $nowUtc->toIso8601String(),
+                                    resumeToUtc: $nextResumeTo->toIso8601String(),
+                                    failedOrderIds: $combinedFailedIds,
+                                    previousCycles: 0,
+                                );
+                                $accountHasPendingContinuation = $checkpointStore->hasPending($targetAccountId, 'today');
+                            }
+                        }
+
+                        $this->line(sprintf(
+                            'Cuenta %d · %s: %d encontradas, %d guardadas, %d omitidas, %d items, %d errores%s.',
+                            $targetAccountId,
+                            $syncDate,
+                            $accountFound,
+                            $accountSaved,
+                            $accountSkipped,
+                            $accountItems,
+                            $accountFailedOrders,
+                            $accountHasPendingContinuation ? ' [pendiente continuación]' : ''
+                        ));
+                    } catch (\Throwable $exception) {
+                        $windowFailed++;
+                        $accountError = $healthStore->sanitize($exception->getMessage());
+                        $this->error("Cuenta #{$targetAccountId} · {$syncDate} falló: {$accountError}");
+                        Log::channel('meli_orders')->error('meli:sync-orders fallo aislado en --today', [
+                            'run_id' => $runId,
+                            'meli_account_id' => $targetAccountId,
+                            'meli_user_id' => $targetSellerId,
+                            'date' => $syncDate,
                             'mode' => $mode,
                             'error' => $accountError,
                         ]);
@@ -250,7 +490,7 @@ class MeliSyncOrdersCommand extends Command
 
                 $accountDurationMs = (int) round((microtime(true) - $accountStartedAt) * 1000);
 
-                if ($windowSucceeded > 0 && $windowFailed === 0 && $accountFailedOrders === 0 && ! $accountTruncated) {
+                if ($windowSucceeded > 0 && $windowFailed === 0 && $accountFailedOrders === 0 && ! $accountTruncated && ! $accountHasPendingContinuation) {
                     $accountStatus = MeliOrderSyncHealthStore::STATUS_SUCCESS;
                     $accountsSuccess++;
                 } elseif ($windowSucceeded > 0) {
@@ -258,8 +498,8 @@ class MeliSyncOrdersCommand extends Command
                     $accountsPartial++;
                     if ($accountError === null && $accountFailedOrders > 0) {
                         $accountError = "{$accountFailedOrders} orden(es) con error aislado.";
-                    } elseif ($accountError === null && $accountTruncated) {
-                        $accountError = 'Paginación o presupuesto truncado en esta ejecución.';
+                    } elseif ($accountError === null && ($accountTruncated || $accountHasPendingContinuation)) {
+                        $accountError = 'Paginación o presupuesto truncado; continuación pendiente en siguiente ciclo.';
                     }
                 } else {
                     $accountStatus = MeliOrderSyncHealthStore::STATUS_FAILED;
@@ -280,6 +520,7 @@ class MeliSyncOrdersCommand extends Command
                         'items_saved' => $accountItems,
                         'http_requests' => $accountHttpRequests,
                         'duration_ms' => $accountDurationMs,
+                        'pending_continuation' => $accountHasPendingContinuation,
                         'error' => $accountError,
                     ]);
                 }
@@ -297,6 +538,7 @@ class MeliSyncOrdersCommand extends Command
                     'failed' => $accountFailedOrders,
                     'http_requests' => $accountHttpRequests,
                     'truncated' => $accountTruncated,
+                    'pending_continuation' => $accountHasPendingContinuation,
                     'duration_ms' => $accountDurationMs,
                 ]);
 
@@ -350,6 +592,47 @@ class MeliSyncOrdersCommand extends Command
                 // Best-effort release.
             }
         }
+    }
+
+    /**
+     * Reintenta de forma acotada los `order_id` fallidos en la ejecución anterior sin superar el presupuesto HTTP.
+     *
+     * @param  list<string>  $orderIds
+     * @return array{saved: int, items: int, http_requests: int, still_failed: list<string>}
+     */
+    private function retryFailedOrderIds(
+        MeliOrderSyncService $service,
+        User $apiUser,
+        array $orderIds,
+        int $maxBudget
+    ): array {
+        $saved = 0;
+        $items = 0;
+        $stillFailed = [];
+        $baseline = $service->getHttpRequestCount();
+
+        foreach ($orderIds as $orderId) {
+            if (($service->getHttpRequestCount() - $baseline) >= max(2, (int) floor($maxBudget * 0.25))) {
+                $stillFailed[] = $orderId;
+
+                continue;
+            }
+
+            try {
+                $res = $service->syncOrderById($apiUser, $orderId);
+                $saved++;
+                $items += (int) ($res['items'] ?? 0);
+            } catch (\Throwable) {
+                $stillFailed[] = $orderId;
+            }
+        }
+
+        return [
+            'saved' => $saved,
+            'items' => $items,
+            'http_requests' => $service->getHttpRequestCount() - $baseline,
+            'still_failed' => $stillFailed,
+        ];
     }
 
     /**
