@@ -23,6 +23,7 @@ class SystemHealthController extends Controller
             'database' => 'Base de datos',
             'workers' => 'Workers de colas',
             'scheduler' => 'Programador de tareas',
+            'meli_orders_sync' => 'Sincronización pedidos Mercado Libre',
         ])->map(function (string $name, string $key) use ($snapshot) {
             $data = $snapshot[$key] ?? [];
 

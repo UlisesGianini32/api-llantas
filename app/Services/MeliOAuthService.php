@@ -2,7 +2,10 @@
 
 namespace App\Services;
 
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Sleep;
+use Illuminate\Support\Str;
 use RuntimeException;
 
 /**
@@ -12,6 +15,8 @@ use RuntimeException;
  */
 class MeliOAuthService
 {
+    private const MAX_ATTEMPTS = 3;
+
     public function tokenEndpoint(): string
     {
         return rtrim((string) config('services.meli.oauth_token_url', 'https://api.mercadolibre.com/oauth/token'), '/');
@@ -25,23 +30,73 @@ class MeliOAuthService
      */
     public function requestToken(array $formFields): array
     {
-        $response = Http::timeout(30)
-            ->withHeaders(['Accept' => 'application/json'])
-            ->asForm()
-            ->post($this->tokenEndpoint(), $formFields);
+        $lastResponse = null;
+        $lastException = null;
 
-        $data = $response->json();
-        if (!is_array($data)) {
-            $data = [];
-        }
+        for ($attempt = 1; $attempt <= self::MAX_ATTEMPTS; $attempt++) {
+            try {
+                $response = Http::timeout(30)
+                    ->withHeaders(['Accept' => 'application/json'])
+                    ->asForm()
+                    ->post($this->tokenEndpoint(), $formFields);
 
-        if (!$response->successful() || empty($data['access_token'])) {
+                $lastResponse = $response;
+                $lastException = null;
+            } catch (ConnectionException $exception) {
+                $lastException = $exception;
+
+                if ($attempt < self::MAX_ATTEMPTS) {
+                    Sleep::sleep(min(4, 2 ** ($attempt - 1)));
+
+                    continue;
+                }
+
+                throw new RuntimeException('Mercado Libre oauth/token: error de conexión.', 0, $exception);
+            }
+
+            $data = $response->json();
+            if (! is_array($data)) {
+                $data = [];
+            }
+
+            if ($response->successful() && ! empty($data['access_token'])) {
+                return $data;
+            }
+
+            if (($response->status() === 429 || $response->serverError()) && $attempt < self::MAX_ATTEMPTS) {
+                $retryAfter = trim((string) $response->header('Retry-After'));
+                $delay = ctype_digit($retryAfter) ? min(10, max(1, (int) $retryAfter)) : min(4, 2 ** ($attempt - 1));
+                Sleep::sleep($delay);
+
+                continue;
+            }
+
             $error = (string) ($data['error'] ?? 'http_'.$response->status());
-            $desc = (string) ($data['error_description'] ?? $response->body());
+            $rawDesc = (string) ($data['error_description'] ?? $data['message'] ?? 'solicitud rechazada');
+            $desc = $this->sanitizeError($rawDesc);
+
             throw new RuntimeException("Mercado Libre oauth/token: {$error} — {$desc}");
         }
 
-        return $data;
+        $status = $lastResponse?->status() ?? 0;
+        throw new RuntimeException("Mercado Libre oauth/token: http_{$status}", 0, $lastException);
+    }
+
+    private function sanitizeError(string $message): string
+    {
+        $sanitized = preg_replace([
+            '/Bearer\s+[A-Za-z0-9._~-]+/i',
+            '/\b(access_token|refresh_token|client_secret|authorization)\b\s*[=:]\s*[^\s,;]+/i',
+            '/\bAPP_USR-[A-Za-z0-9_-]+\b/',
+            '/\bTG-[A-Za-z0-9_-]+\b/',
+        ], [
+            'Bearer [REDACTED]',
+            '$1=[REDACTED]',
+            '[REDACTED]',
+            '[REDACTED]',
+        ], trim($message)) ?? 'error';
+
+        return Str::limit(trim($sanitized), 160, '...');
     }
 
     /**
