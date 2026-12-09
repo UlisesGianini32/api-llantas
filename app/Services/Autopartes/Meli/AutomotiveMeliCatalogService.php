@@ -2,9 +2,12 @@
 
 namespace App\Services\Autopartes\Meli;
 
+use App\Models\AutomotiveAiProposal;
+use App\Models\AutomotiveAiRun;
 use App\Models\AutomotiveBranch;
 use App\Models\AutomotiveInventoryBalance;
 use App\Models\AutomotiveMeliDraft;
+use App\Models\AutomotiveMeliMediaCandidate;
 use App\Models\AutomotivePart;
 use App\Models\AutomotivePartBranchSetting;
 use App\Models\AutopartesModel;
@@ -17,6 +20,7 @@ use App\Support\AutopartesConnectionGuard;
 use App\Support\AutomotiveSourceSchema;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class AutomotiveMeliCatalogService
 {
@@ -39,6 +43,7 @@ class AutomotiveMeliCatalogService
         private readonly AutomotiveStockService $stockService,
         private readonly AutomotivePriceService $priceService,
         private readonly MeliAccountAccessService $accountAccess,
+        private readonly AutomotiveMeliCommercialValidator $commercialValidator,
     ) {}
 
     public function isEnabled(): bool
@@ -52,12 +57,21 @@ class AutomotiveMeliCatalogService
      */
     public function featureFlags(): array
     {
+        $enabled = $this->isEnabled();
+
         return [
-            'enabled' => $this->isEnabled(),
-            'ai_enabled' => (bool) config('autopartes.meli.ai_enabled', false),
+            'enabled' => $enabled,
+            'ai_enabled' => $enabled
+                && (bool) config('autopartes.meli.ai_enabled', false)
+                && ! (bool) config('autopartes.meli.ai_kill_switch', false),
+            'ai_kill_switch' => (bool) config('autopartes.meli.ai_kill_switch', false),
             'ai_provider' => (string) config('autopartes.meli.ai_provider', 'groq'),
             'ai_groq_model' => (string) config('autopartes.meli.ai_groq_model', 'openai/gpt-oss-120b'),
-            'chatgpt_bridge_enabled' => (bool) config('autopartes.meli.chatgpt_bridge_enabled', false),
+            'ai_allowed_groq_models' => (array) config('autopartes.meli.ai_allowed_groq_models', ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']),
+            'ai_budget_policy_usd' => 0.00,
+            'ai_batch_size' => (int) config('autopartes.meli.ai_batch_size', 5),
+            'chatgpt_bridge_enabled' => $enabled && (bool) config('autopartes.meli.chatgpt_bridge_enabled', false),
+            'categories_enabled' => $enabled && (bool) config('autopartes.meli.categories_enabled', false),
             'media_enabled' => (bool) config('autopartes.meli.media_enabled', false),
             'publish_enabled' => (bool) config('autopartes.meli.publish_enabled', false),
             'bulk_publish_enabled' => (bool) config('autopartes.meli.bulk_publish_enabled', false),
@@ -110,6 +124,7 @@ class AutomotiveMeliCatalogService
      * @return array{
      *     products: \Illuminate\Pagination\LengthAwarePaginator,
      *     summary: array<string, int>,
+     *     usage: array<string, mixed>,
      *     filters: array<string, mixed>,
      *     accounts: list<array<string, mixed>>,
      *     selected_account_id: ?int,
@@ -163,9 +178,16 @@ class AutomotiveMeliCatalogService
                 'd.id as draft_id',
                 'd.commercial_title as draft_commercial_title',
                 'd.commercial_brand as draft_commercial_brand',
+                'd.documental_vendor as draft_documental_vendor',
+                'd.candidate_manufacturer as draft_candidate_manufacturer',
+                'd.candidate_brand as draft_candidate_brand',
+                'd.verified_brand as draft_verified_brand',
+                'd.verified_manufacturer as draft_verified_manufacturer',
                 'd.commercial_mpn as draft_commercial_mpn',
                 'd.commercial_description as draft_commercial_description',
                 'd.universal_code as draft_universal_code',
+                'd.gtin_type as draft_gtin_type',
+                'd.gtin_verified as draft_gtin_verified',
                 'd.meli_category_id as draft_meli_category_id',
                 'd.meli_category_name as draft_meli_category_name',
                 'd.meli_category_path as draft_meli_category_path',
@@ -173,11 +195,16 @@ class AutomotiveMeliCatalogService
                 'd.media_count as draft_media_count',
                 'd.media_status as draft_media_status',
                 'd.commercial_status as draft_commercial_status',
+                'd.ai_status as draft_ai_status',
+                'd.approval_status as draft_approval_status',
+                'd.approved_by as draft_approved_by',
+                'd.ai_needs_human_review as draft_ai_needs_human_review',
                 'd.publish_status as draft_publish_status',
                 'd.mlm_id as draft_mlm_id',
                 'd.ml_permalink as draft_ml_permalink',
                 'd.last_error as draft_last_error',
                 'd.last_error_at as draft_last_error_at',
+                'd.draft_version as draft_version',
             ])
             ->with(['sourceRow:id,row_number'])
             ->orderByDesc(DB::raw('(COALESCE(st.physical_stock, 0) - COALESCE(st.reserved_stock, 0))'))
@@ -192,12 +219,24 @@ class AutomotiveMeliCatalogService
             ->all();
 
         $stockByPart = $this->stockService->stockSummaryForPartIds($branch, $partIds);
+        $pendingProposalsByPart = $partIds !== []
+            ? AutomotiveAiProposal::query()
+                ->where('branch_id', $branch->getKey())
+                ->where('meli_account_scope', $accountScope)
+                ->whereIn('automotive_part_id', $partIds)
+                ->whereIn('status', [AutomotiveAiProposal::STATUS_PENDING_REVIEW, AutomotiveAiProposal::STATUS_STALE])
+                ->selectRaw('automotive_part_id, COUNT(*) as total')
+                ->groupBy('automotive_part_id')
+                ->pluck('total', 'automotive_part_id')
+                ->all()
+            : [];
+
         $pilotCodes = array_map(
             static fn ($code): string => mb_strtoupper(trim((string) $code)),
             (array) config('autopartes.meli.pilot_codes', ['PH5536', 'PH5526', 'R-836'])
         );
 
-        $paginator->getCollection()->transform(function (AutomotivePart $part) use ($branch, $stockByPart, $pilotCodes, $selectedAccountId): array {
+        $paginator->getCollection()->transform(function (AutomotivePart $part) use ($branch, $stockByPart, $pendingProposalsByPart, $pilotCodes, $selectedAccountId): array {
             $partId = (int) $part->getKey();
             $stock = $stockByPart[$partId] ?? ['physical' => 0, 'reserved' => 0, 'available' => 0];
 
@@ -209,9 +248,16 @@ class AutomotiveMeliCatalogService
                 ? AutomotivePartBranchSetting::PRICE_STATUS_UNPRICED
                 : (string) ($part->getAttribute('branch_price_status') ?? AutomotivePartBranchSetting::PRICE_STATUS_APPROVED);
 
-            $brand = $part->getAttribute('draft_commercial_brand') ?: $part->vendor_name;
+            // P1-02: Nunca usar vendor_name como evidencia automática de marca verificada.
+            $verifiedBrand = $part->getAttribute('draft_verified_brand');
+            $commercialBrand = $part->getAttribute('draft_commercial_brand');
+            $candidateBrand = $part->getAttribute('draft_candidate_brand');
+            $documentalVendor = $part->getAttribute('draft_documental_vendor') ?: $part->vendor_name;
+
             $mpn = $part->getAttribute('draft_commercial_mpn') ?: $part->manufacturer_part_number;
             $commercialStatus = (string) ($part->getAttribute('draft_commercial_status') ?: AutomotiveMeliDraft::COMMERCIAL_DRAFT);
+            $aiStatus = (string) ($part->getAttribute('draft_ai_status') ?: AutomotiveMeliDraft::AI_PENDING);
+            $approvalStatus = (string) ($part->getAttribute('draft_approval_status') ?: AutomotiveMeliDraft::APPROVAL_UNPREPARED);
             $mediaStatus = (string) ($part->getAttribute('draft_media_status') ?: AutomotiveMeliDraft::MEDIA_PENDING);
             $mediaCount = (int) ($part->getAttribute('draft_media_count') ?? 0);
             $publishStatus = (string) ($part->getAttribute('draft_publish_status') ?: AutomotiveMeliDraft::PUBLISH_NOT_PUBLISHED);
@@ -232,7 +278,11 @@ class AutomotiveMeliCatalogService
                 'code' => (string) $part->code,
                 'item_number' => $part->item_number,
                 'mpn' => $mpn,
-                'brand' => $brand,
+                'brand' => $verifiedBrand ?: $commercialBrand,
+                'verified_brand' => $verifiedBrand,
+                'candidate_brand' => $candidateBrand,
+                'documental_vendor' => $documentalVendor,
+                'candidate_manufacturer' => $part->getAttribute('draft_candidate_manufacturer'),
                 'original_description' => $part->description,
                 'commercial_title' => $part->getAttribute('draft_commercial_title'),
                 'meli_category_id' => $part->getAttribute('draft_meli_category_id'),
@@ -245,6 +295,9 @@ class AutomotiveMeliCatalogService
                 'is_sellable' => (bool) ($part->getAttribute('branch_is_sellable') ?? false),
                 'sale_blocked' => (bool) ($part->getAttribute('branch_sale_blocked') ?? false),
                 'commercial_status' => $commercialStatus,
+                'ai_status' => $aiStatus,
+                'approval_status' => $approvalStatus,
+                'pending_proposals_count' => (int) ($pendingProposalsByPart[$partId] ?? 0),
                 'media_status' => $mediaStatus,
                 'media_count' => $mediaCount,
                 'primary_image_url' => $part->getAttribute('draft_primary_image_url'),
@@ -253,6 +306,7 @@ class AutomotiveMeliCatalogService
                 'ml_permalink' => $part->getAttribute('draft_ml_permalink'),
                 'last_error' => $part->getAttribute('draft_last_error'),
                 'is_pilot' => $isPilot,
+                'draft_version' => (int) ($part->getAttribute('draft_version') ?? 1),
                 'edit_url' => route('autopartes.meli.edit', $editParams, false),
             ];
         });
@@ -260,6 +314,7 @@ class AutomotiveMeliCatalogService
         return [
             'products' => $paginator,
             'summary' => $summary,
+            'usage' => $this->getAiUsageMetrics($branch),
             'filters' => [
                 'q' => $search,
                 'stock_scope' => $stockScope,
@@ -287,13 +342,55 @@ class AutomotiveMeliCatalogService
 
         $stockMap = $this->stockService->stockSummaryForPartIds($branch, [(int) $part->getKey()]);
         $stock = $stockMap[(int) $part->getKey()] ?? ['physical' => 0, 'reserved' => 0, 'available' => 0];
-        $sellability = $this->priceService->evaluateSellability($branch, $part, null, null, $stock);
 
         $draft = AutomotiveMeliDraft::query()
             ->where('automotive_part_id', $part->getKey())
             ->where('branch_id', $branch->getKey())
             ->where('meli_account_scope', $accountScope)
             ->first();
+
+        $evaluation = $this->commercialValidator->evaluate($branch, $part, $draft, $selectedAccountId, $actor, null, $stock);
+        $sellability = $evaluation['sellability'];
+
+        $proposals = AutomotiveAiProposal::query()
+            ->where('automotive_part_id', $part->getKey())
+            ->where('branch_id', $branch->getKey())
+            ->where('meli_account_scope', $accountScope)
+            ->latest('id')
+            ->limit(10)
+            ->get()
+            ->map(static fn (AutomotiveAiProposal $p): array => [
+                'id' => (int) $p->id,
+                'source_type' => (string) $p->source_type,
+                'batch_token' => $p->batch_token,
+                'contract_version' => (string) $p->contract_version,
+                'base_draft_version' => (int) $p->base_draft_version,
+                'status' => (string) $p->status,
+                'diff' => $p->diff_json ?? [],
+                'warnings' => $p->warnings_json ?? [],
+                'applied_fields' => $p->applied_fields_json ?? [],
+                'created_at' => $p->created_at?->toIso8601String(),
+            ])
+            ->values()
+            ->all();
+
+        $mediaCandidates = AutomotiveMeliMediaCandidate::query()
+            ->where('automotive_part_id', $part->getKey())
+            ->where('branch_id', $branch->getKey())
+            ->where('meli_account_scope', $accountScope)
+            ->latest('id')
+            ->limit(20)
+            ->get()
+            ->map(static fn (AutomotiveMeliMediaCandidate $c): array => [
+                'id' => (int) $c->id,
+                'source_type' => (string) $c->source_type,
+                'source_label' => $c->source_label,
+                'source_url' => $c->source_url,
+                'identity_note' => $c->identity_note,
+                'review_status' => (string) $c->review_status,
+            ])
+            ->values()
+            ->all();
 
         return [
             'part' => [
@@ -321,18 +418,48 @@ class AutomotiveMeliCatalogService
                 'sale_block_reason' => $sellability['sale_block_reason'],
                 'reasons' => $sellability['reasons'],
             ],
+            'validation' => [
+                'approval_status' => $evaluation['approval_status'],
+                'is_prepared' => $evaluation['is_prepared'],
+                'is_approved' => $evaluation['is_approved'],
+                'is_publishable' => $evaluation['is_publishable'],
+                'blocking_reasons' => $evaluation['blocking_reasons'],
+                'gtin' => $evaluation['gtin'],
+            ],
             'draft' => [
                 'id' => $draft?->id,
                 'meli_account_id' => $selectedAccountId,
                 'commercial_title' => $draft?->commercial_title ?? '',
-                'commercial_brand' => $draft?->commercial_brand ?? ($part->vendor_name ?? ''),
+                // P1-02: nunca precargar vendor_name como marca comercial/verificada automáticamente.
+                'commercial_brand' => $draft?->commercial_brand ?? '',
+                'documental_vendor' => $draft?->documental_vendor ?? ($part->vendor_name ?? ''),
+                'candidate_manufacturer' => $draft?->candidate_manufacturer ?? '',
+                'candidate_brand' => $draft?->candidate_brand ?? '',
+                'verified_brand' => $draft?->verified_brand ?? '',
+                'verified_manufacturer' => $draft?->verified_manufacturer ?? '',
                 'commercial_mpn' => $draft?->commercial_mpn ?? ($part->manufacturer_part_number ?? ''),
                 'commercial_description' => $draft?->commercial_description ?? '',
-                'universal_code' => $draft?->universal_code ?? ($part->verified_barcode ?? ''),
+                // P1-03: nunca copiar verified_barcode automáticamente como universal_code (GTIN).
+                'universal_code' => $draft?->universal_code ?? '',
+                'gtin_type' => $draft?->gtin_type ?? GtinValidator::TYPE_NONE,
+                'gtin_verified' => (bool) ($draft?->gtin_verified ?? false),
                 'meli_category_id' => $draft?->meli_category_id ?? '',
                 'meli_category_name' => $draft?->meli_category_name ?? '',
                 'meli_category_path' => $draft?->meli_category_path ?? '',
+                'candidate_categories' => $draft?->candidate_categories_json ?? [],
+                'attributes' => $draft?->attributes_json ?? [],
+                'missing_attributes' => $draft?->missing_attributes_json ?? [],
+                'compatibilities' => $draft?->compatibilities_json ?? [],
+                'ai_contradictions' => $draft?->ai_contradictions_json ?? [],
+                'ai_missing_info' => $draft?->ai_missing_info_json ?? [],
+                'ai_sources' => $draft?->ai_sources_json ?? [],
+                'ai_photo_queries' => $draft?->ai_photo_queries_json ?? [],
+                'ai_needs_human_review' => (bool) ($draft?->ai_needs_human_review ?? true),
                 'commercial_status' => $draft?->commercial_status ?? AutomotiveMeliDraft::COMMERCIAL_DRAFT,
+                'ai_status' => $draft?->ai_status ?? AutomotiveMeliDraft::AI_PENDING,
+                'approval_status' => $draft?->approval_status ?? $evaluation['approval_status'],
+                'approved_at' => $draft?->approved_at?->toIso8601String(),
+                'approved_fields' => $draft?->approved_fields_json ?? [],
                 'media_status' => $draft?->media_status ?? AutomotiveMeliDraft::MEDIA_PENDING,
                 'media_count' => (int) ($draft?->media_count ?? 0),
                 'primary_image_url' => $draft?->primary_image_url,
@@ -340,8 +467,12 @@ class AutomotiveMeliCatalogService
                 'mlm_id' => $draft?->mlm_id,
                 'ml_permalink' => $draft?->ml_permalink,
                 'last_error' => $draft?->last_error,
+                'draft_version' => (int) ($draft?->draft_version ?? 1),
                 'updated_at' => $draft?->updated_at?->toIso8601String(),
             ],
+            'proposals' => $proposals,
+            'media_candidates' => $mediaCandidates,
+            'usage' => $this->getAiUsageMetrics($branch),
             'source_headers' => AutomotiveSourceSchema::HEADERS,
             'source_cells' => $part->sourceRow?->cells ?? [],
             'accounts' => $this->listAccessibleAccounts($actor),
@@ -365,10 +496,26 @@ class AutomotiveMeliCatalogService
     ): AutomotiveMeliDraft {
         AutopartesConnectionGuard::assertDedicatedConnectionSafe();
 
+        // P1-01: Bloquear intento de asignar commercial_status='ready' directamente desde HTTP.
+        $manualStatus = $this->commercialValidator->assertManualStatusAllowed(
+            (string) ($validated['commercial_status'] ?? AutomotiveMeliDraft::COMMERCIAL_DRAFT)
+        );
+
         $selectedAccountId = $this->resolveAccountScope($actor, $meliAccountId);
         $accountScope = $selectedAccountId ?? 0;
 
-        return AutopartesModel::transaction(function () use ($branch, $part, $selectedAccountId, $accountScope, $validated, $actor): AutomotiveMeliDraft {
+        // P1-03: Inspección estricta de código universal (GTIN) antes de guardar.
+        $universalCode = $this->nullableTrim($validated['universal_code'] ?? null);
+        $mpnValue = $this->nullableTrim($validated['commercial_mpn'] ?? null) ?: $part->manufacturer_part_number;
+        $gtinCheck = GtinValidator::inspect($universalCode, $part->code, $mpnValue);
+
+        if ($universalCode !== null && ! $gtinCheck['is_valid_gtin']) {
+            throw ValidationException::withMessages([
+                'universal_code' => $gtinCheck['error'] ?? 'Código universal GTIN inválido.',
+            ]);
+        }
+
+        return AutopartesModel::transaction(function () use ($branch, $part, $selectedAccountId, $accountScope, $validated, $actor, $manualStatus, $universalCode, $gtinCheck): AutomotiveMeliDraft {
             $draft = AutomotiveMeliDraft::query()->firstOrNew([
                 'automotive_part_id' => $part->getKey(),
                 'branch_id' => $branch->getKey(),
@@ -376,27 +523,161 @@ class AutomotiveMeliCatalogService
             ]);
 
             $draft->meli_account_id = $selectedAccountId;
+            $draft->documental_vendor = $part->vendor_name;
             $draft->commercial_title = $this->nullableTrim($validated['commercial_title'] ?? null);
             $draft->commercial_brand = $this->nullableTrim($validated['commercial_brand'] ?? null);
+            if (array_key_exists('candidate_manufacturer', $validated)) {
+                $draft->candidate_manufacturer = $this->nullableTrim($validated['candidate_manufacturer']);
+            }
+            if (array_key_exists('candidate_brand', $validated)) {
+                $draft->candidate_brand = $this->nullableTrim($validated['candidate_brand']);
+            }
+            if (array_key_exists('verified_brand', $validated)) {
+                $draft->verified_brand = $this->nullableTrim($validated['verified_brand']);
+            }
+            if (array_key_exists('verified_manufacturer', $validated)) {
+                $draft->verified_manufacturer = $this->nullableTrim($validated['verified_manufacturer']);
+            }
             $draft->commercial_mpn = $this->nullableTrim($validated['commercial_mpn'] ?? null);
             $draft->commercial_description = $this->nullableTrim($validated['commercial_description'] ?? null);
-            $draft->universal_code = $this->nullableTrim($validated['universal_code'] ?? null);
+            $draft->universal_code = $universalCode;
+            $draft->gtin_type = $gtinCheck['type'];
+            // P1-03: Un GTIN solo se marca como verificado si pasó dígito de control GS1 y el usuario lo confirma explícitamente.
+            $draft->gtin_verified = $universalCode !== null
+                && $gtinCheck['is_valid_gtin']
+                && (bool) ($validated['gtin_verified'] ?? false);
+
             $draft->meli_category_id = $this->nullableTrim($validated['meli_category_id'] ?? null);
             $draft->meli_category_name = $this->nullableTrim($validated['meli_category_name'] ?? null);
             $draft->meli_category_path = $this->nullableTrim($validated['meli_category_path'] ?? null);
-            $draft->commercial_status = (string) ($validated['commercial_status'] ?? AutomotiveMeliDraft::COMMERCIAL_DRAFT);
+            $draft->commercial_status = $manualStatus;
 
             if (! $draft->exists) {
                 $draft->media_status = AutomotiveMeliDraft::MEDIA_PENDING;
                 $draft->media_count = 0;
                 $draft->publish_status = AutomotiveMeliDraft::PUBLISH_NOT_PUBLISHED;
+                $draft->ai_status = AutomotiveMeliDraft::AI_PENDING;
+                $draft->draft_version = 1;
+            } else {
+                $draft->draft_version = ((int) $draft->draft_version) + 1;
             }
 
+            // Cualquier edición manual invalida aprobación previa hasta nueva validación explícita.
+            $draft->approved_by = null;
+            $draft->approved_at = null;
+            $draft->ai_needs_human_review = true;
+
+            $eval = $this->commercialValidator->evaluate($branch, $part, $draft, $selectedAccountId, $actor);
+            $draft->approval_status = $eval['approval_status'];
             $draft->updated_by = (int) $actor->getKey();
             $draft->save();
 
             return $draft->fresh();
         });
+    }
+
+    /**
+     * P1-01 & P1-04: Aprobación comercial explícita (requiere automotive.meli.approve).
+     * Evalúa todas las reglas centralizadas y solo marca 'ready'/'publishable' si se cumplen todas.
+     *
+     * @return array{draft: AutomotiveMeliDraft, validation: array<string, mixed>}
+     */
+    public function approveDraft(
+        AutomotiveBranch $branch,
+        AutomotivePart $part,
+        ?int $meliAccountId,
+        User $actor,
+    ): array {
+        AutopartesConnectionGuard::assertDedicatedConnectionSafe();
+        $selectedAccountId = $this->resolveAccountScope($actor, $meliAccountId);
+        $accountScope = $selectedAccountId ?? 0;
+
+        return AutopartesModel::transaction(function () use ($branch, $part, $selectedAccountId, $accountScope, $actor): array {
+            $draft = AutomotiveMeliDraft::query()
+                ->where('automotive_part_id', $part->getKey())
+                ->where('branch_id', $branch->getKey())
+                ->where('meli_account_scope', $accountScope)
+                ->first();
+
+            if (! $draft) {
+                throw ValidationException::withMessages([
+                    'draft' => 'Debe guardar información comercial antes de aprobar la ficha.',
+                ]);
+            }
+
+            $preEval = $this->commercialValidator->evaluate($branch, $part, $draft, $selectedAccountId, $actor);
+            if (! $preEval['is_prepared']) {
+                throw ValidationException::withMessages([
+                    'approval' => 'La ficha aún no está preparada para aprobación: '.implode(' ', $preEval['blocking_reasons']),
+                ]);
+            }
+
+            if (is_array($draft->ai_contradictions_json) && count($draft->ai_contradictions_json) > 0) {
+                throw ValidationException::withMessages([
+                    'approval' => 'No se puede aprobar una ficha con contradicciones técnicas sin resolver.',
+                ]);
+            }
+
+            $draft->approved_by = (int) $actor->getKey();
+            $draft->approved_at = now();
+            $draft->ai_needs_human_review = false;
+            $draft->ai_status = AutomotiveMeliDraft::AI_APPROVED;
+
+            $postEval = $this->commercialValidator->evaluate($branch, $part, $draft, $selectedAccountId, $actor);
+            $draft->approval_status = $postEval['approval_status'];
+            $draft->commercial_status = $postEval['is_publishable']
+                ? AutomotiveMeliDraft::COMMERCIAL_READY
+                : AutomotiveMeliDraft::COMMERCIAL_IN_REVIEW;
+            $draft->draft_version = ((int) $draft->draft_version) + 1;
+            $draft->updated_by = (int) $actor->getKey();
+            $draft->save();
+
+            return [
+                'draft' => $draft->fresh(),
+                'validation' => $postEval,
+            ];
+        });
+    }
+
+    /**
+     * Métricas de consumo de IA del día actual para la sucursal (sin exponer datos sensibles).
+     *
+     * @return array<string, mixed>
+     */
+    public function getAiUsageMetrics(AutomotiveBranch $branch): array
+    {
+        $todayStart = now()->startOfDay();
+        $minuteStart = now()->subMinute();
+
+        $daily = AutomotiveAiRun::query()
+            ->where('branch_id', $branch->getKey())
+            ->where('created_at', '>=', $todayStart)
+            ->where('cache_hit', false)
+            ->whereIn('status', [
+                AutomotiveAiRun::STATUS_RUNNING,
+                AutomotiveAiRun::STATUS_COMPLETED,
+                AutomotiveAiRun::STATUS_RATE_LIMITED,
+                AutomotiveAiRun::STATUS_FAILED,
+            ])
+            ->selectRaw('COUNT(*) as requests, COALESCE(SUM(total_tokens), 0) as tokens')
+            ->first();
+
+        $lastMinuteRequests = AutomotiveAiRun::query()
+            ->where('branch_id', $branch->getKey())
+            ->where('created_at', '>=', $minuteStart)
+            ->where('cache_hit', false)
+            ->count();
+
+        return [
+            'daily_requests' => (int) ($daily->requests ?? 0),
+            'daily_request_limit' => (int) config('autopartes.meli.ai_daily_request_limit', 100),
+            'minute_requests' => (int) $lastMinuteRequests,
+            'minute_request_limit' => (int) config('autopartes.meli.ai_per_minute_request_limit', 10),
+            'daily_tokens' => (int) ($daily->tokens ?? 0),
+            'daily_token_limit' => (int) config('autopartes.meli.ai_daily_token_limit', 100000),
+            'budget_policy_usd' => 0.00,
+            'budget_policy_note' => 'Política interna configurada en $0.00 USD (no representa saldo verificado de cuenta externa).',
+        ];
     }
 
     private function buildJoinedBaseQuery(AutomotiveBranch $branch, int $accountScope): Builder
@@ -416,9 +697,16 @@ class AutomotiveMeliCatalogService
                 'automotive_part_id',
                 'commercial_title',
                 'commercial_brand',
+                'documental_vendor',
+                'candidate_manufacturer',
+                'candidate_brand',
+                'verified_brand',
+                'verified_manufacturer',
                 'commercial_mpn',
                 'commercial_description',
                 'universal_code',
+                'gtin_type',
+                'gtin_verified',
                 'meli_category_id',
                 'meli_category_name',
                 'meli_category_path',
@@ -426,11 +714,17 @@ class AutomotiveMeliCatalogService
                 'media_count',
                 'media_status',
                 'commercial_status',
+                'ai_status',
+                'approval_status',
+                'approved_by',
+                'approved_at',
+                'ai_needs_human_review',
                 'publish_status',
                 'mlm_id',
                 'ml_permalink',
                 'last_error',
                 'last_error_at',
+                'draft_version',
             ])
             ->where('branch_id', $branch->getKey())
             ->where('meli_account_scope', $accountScope);
@@ -459,11 +753,30 @@ class AutomotiveMeliCatalogService
                 ->orWhere('automotive_parts.category', 'like', $like)
                 ->orWhere('d.commercial_title', 'like', $like)
                 ->orWhere('d.commercial_brand', 'like', $like)
+                ->orWhere('d.verified_brand', 'like', $like)
+                ->orWhere('d.candidate_brand', 'like', $like)
                 ->orWhere('d.commercial_mpn', 'like', $like)
                 ->orWhere('d.meli_category_id', 'like', $like)
                 ->orWhere('d.meli_category_name', 'like', $like)
                 ->orWhere('d.mlm_id', 'like', $like);
         });
+    }
+
+    /**
+     * P1-04: Condición SQL unificada de elegibilidad real de publicación.
+     */
+    private function readyConditionSql(): string
+    {
+        return "(d.meli_category_id IS NOT NULL AND d.meli_category_id <> '' "
+            ."AND bs.sale_price_mxn IS NOT NULL AND bs.sale_price_mxn > 0 AND bs.price_status = 'approved' "
+            .'AND bs.is_sellable = 1 AND COALESCE(bs.sale_blocked, 0) = 0 '
+            ."AND automotive_parts.identity_status <> 'ambiguous' AND COALESCE(automotive_parts.allow_receipt, 1) = 1 "
+            ."AND COALESCE(d.media_count, 0) > 0 AND d.media_status = 'ready' "
+            .'AND d.approved_by IS NOT NULL AND d.approved_at IS NOT NULL '
+            .'AND COALESCE(d.ai_needs_human_review, 1) = 0 '
+            ."AND d.approval_status = 'publishable' "
+            ."AND COALESCE(d.publish_status, 'not_published') <> 'published' "
+            .'AND (COALESCE(st.physical_stock, 0) - COALESCE(st.reserved_stock, 0)) > 0)';
     }
 
     private function applyStatusFilter(Builder $query, string $statusFilter): void
@@ -474,15 +787,8 @@ class AutomotiveMeliCatalogService
             'pending_media' => $query->whereRaw("(COALESCE(d.media_count, 0) <= 0 OR COALESCE(d.media_status, 'pending') <> 'ready')"),
             'pending_price' => $query->whereRaw("(bs.sale_price_mxn IS NULL OR bs.sale_price_mxn <= 0 OR bs.price_status <> 'approved')"),
             'published' => $query->where('d.publish_status', AutomotiveMeliDraft::PUBLISH_PUBLISHED),
-            'error' => $query->whereRaw("(d.publish_status = 'error' OR (d.last_error IS NOT NULL AND d.last_error <> ''))"),
-            'ready' => $query->whereRaw(
-                "(d.meli_category_id IS NOT NULL AND d.meli_category_id <> '' "
-                ."AND bs.sale_price_mxn IS NOT NULL AND bs.sale_price_mxn > 0 AND bs.price_status = 'approved' "
-                ."AND COALESCE(d.media_count, 0) > 0 AND d.media_status = 'ready' "
-                ."AND COALESCE(d.commercial_status, 'draft') = 'ready' "
-                ."AND COALESCE(d.publish_status, 'not_published') <> 'published' "
-                ."AND (COALESCE(st.physical_stock, 0) - COALESCE(st.reserved_stock, 0)) > 0)"
-            ),
+            'error' => $query->whereRaw("(d.publish_status = 'error' OR d.ai_status IN ('error','quota_exhausted') OR (d.last_error IS NOT NULL AND d.last_error <> ''))"),
+            'ready' => $query->whereRaw($this->readyConditionSql()),
             default => null,
         };
     }
@@ -506,6 +812,8 @@ class AutomotiveMeliCatalogService
             $scopedQuery->whereRaw('(COALESCE(st.physical_stock, 0) - COALESCE(st.reserved_stock, 0)) > 0');
         }
 
+        $readySql = $this->readyConditionSql();
+
         $scoped = $scopedQuery
             ->selectRaw(
                 'COUNT(*) as scoped_total, '
@@ -514,13 +822,8 @@ class AutomotiveMeliCatalogService
                 ."SUM(CASE WHEN COALESCE(d.media_count, 0) <= 0 OR COALESCE(d.media_status, 'pending') <> 'ready' THEN 1 ELSE 0 END) as pending_media, "
                 ."SUM(CASE WHEN bs.sale_price_mxn IS NULL OR bs.sale_price_mxn <= 0 OR bs.price_status <> 'approved' THEN 1 ELSE 0 END) as pending_price, "
                 ."SUM(CASE WHEN d.publish_status = 'published' THEN 1 ELSE 0 END) as published, "
-                ."SUM(CASE WHEN d.publish_status = 'error' OR (d.last_error IS NOT NULL AND d.last_error <> '') THEN 1 ELSE 0 END) as error_count, "
-                ."SUM(CASE WHEN d.meli_category_id IS NOT NULL AND d.meli_category_id <> '' "
-                ."AND bs.sale_price_mxn IS NOT NULL AND bs.sale_price_mxn > 0 AND bs.price_status = 'approved' "
-                ."AND COALESCE(d.media_count, 0) > 0 AND d.media_status = 'ready' "
-                ."AND COALESCE(d.commercial_status, 'draft') = 'ready' "
-                ."AND COALESCE(d.publish_status, 'not_published') <> 'published' "
-                ."AND (COALESCE(st.physical_stock, 0) - COALESCE(st.reserved_stock, 0)) > 0 THEN 1 ELSE 0 END) as ready"
+                ."SUM(CASE WHEN d.publish_status = 'error' OR d.ai_status IN ('error','quota_exhausted') OR (d.last_error IS NOT NULL AND d.last_error <> '') THEN 1 ELSE 0 END) as error_count, "
+                ."SUM(CASE WHEN {$readySql} THEN 1 ELSE 0 END) as ready"
             )
             ->first();
 

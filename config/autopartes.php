@@ -35,17 +35,46 @@ return [
     ],
 
     // Autopartes Mercado Libre (Fase 1+): todos los controles deshabilitados por defecto ($0 USD en IA).
+    // P2-01: Nombres canónicos AUTOPARTES_MELI_* con compatibilidad hacia atrás para alias AUTOPARTES_AI_*.
     'meli' => [
         'enabled' => filter_var(env('AUTOPARTES_MELI_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
-        'ai_enabled' => filter_var(env('AUTOPARTES_AI_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
-        'ai_provider' => (string) env('AUTOPARTES_AI_PROVIDER', 'groq'),
-        'ai_groq_model' => (string) env('AUTOPARTES_AI_GROQ_MODEL', 'openai/gpt-oss-120b'),
-        'ai_allow_paid_providers' => filter_var(env('AUTOPARTES_AI_ALLOW_PAID_PROVIDERS', false), FILTER_VALIDATE_BOOLEAN),
-        'ai_batch_size' => max(1, min(20, (int) env('AUTOPARTES_AI_BATCH_SIZE', 5))),
-        'chatgpt_bridge_enabled' => filter_var(env('AUTOPARTES_AI_CHATGPT_BRIDGE_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'ai_enabled' => filter_var(
+            env('AUTOPARTES_MELI_AI_ENABLED', env('AUTOPARTES_AI_ENABLED', false)),
+            FILTER_VALIDATE_BOOLEAN
+        ),
+        'ai_kill_switch' => filter_var(env('AUTOPARTES_MELI_AI_KILL_SWITCH', false), FILTER_VALIDATE_BOOLEAN),
+        'ai_provider' => (string) env('AUTOPARTES_MELI_AI_PROVIDER', env('AUTOPARTES_AI_PROVIDER', 'groq')),
+        'ai_allowed_providers' => ['groq'],
+        'ai_groq_model' => (string) env('AUTOPARTES_MELI_AI_GROQ_MODEL', env('AUTOPARTES_AI_GROQ_MODEL', 'openai/gpt-oss-120b')),
+        'ai_allowed_groq_models' => ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
+        'ai_groq_endpoint' => (string) env('AUTOPARTES_MELI_AI_GROQ_ENDPOINT', 'https://api.groq.com/openai/v1/chat/completions'),
+        'ai_allowed_endpoints' => ['https://api.groq.com/openai/v1/chat/completions'],
+        'ai_groq_api_key' => env('AUTOPARTES_MELI_AI_GROQ_API_KEY'),
+        'ai_groq_billing_verified_disabled' => filter_var(env('AUTOPARTES_MELI_AI_GROQ_BILLING_VERIFIED_DISABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'ai_allow_paid_providers' => false, // Política estricta $0 USD: nunca permitir proveedores de pago ni fallback automático.
+        'ai_budget_policy_usd' => 0.00,
+        'ai_contract_version' => '2.0',
+        'ai_prompt_version' => '2026-12-09.v2',
+        'ai_batch_size' => max(1, min(5, (int) env('AUTOPARTES_MELI_AI_BATCH_SIZE', env('AUTOPARTES_AI_BATCH_SIZE', 5)))),
+        'ai_max_concurrency' => 1,
+        'ai_timeout_seconds' => max(5, min(60, (int) env('AUTOPARTES_MELI_AI_TIMEOUT_SECONDS', 25))),
+        'ai_max_retries' => max(0, min(2, (int) env('AUTOPARTES_MELI_AI_MAX_RETRIES', 1))),
+        'ai_daily_request_limit' => max(1, (int) env('AUTOPARTES_MELI_AI_DAILY_REQUEST_LIMIT', 100)),
+        'ai_per_minute_request_limit' => max(1, (int) env('AUTOPARTES_MELI_AI_PER_MINUTE_REQUEST_LIMIT', 10)),
+        'ai_daily_token_limit' => max(1000, (int) env('AUTOPARTES_MELI_AI_DAILY_TOKEN_LIMIT', 100000)),
+        'ai_max_tokens_per_request' => max(256, min(4096, (int) env('AUTOPARTES_MELI_AI_MAX_TOKENS_PER_REQUEST', 1400))),
+        'chatgpt_bridge_enabled' => filter_var(
+            env('AUTOPARTES_MELI_CHATGPT_BRIDGE_ENABLED', env('AUTOPARTES_AI_CHATGPT_BRIDGE_ENABLED', false)),
+            FILTER_VALIDATE_BOOLEAN
+        ),
+        'chatgpt_max_import_bytes' => max(4096, (int) env('AUTOPARTES_MELI_CHATGPT_MAX_IMPORT_BYTES', 262144)),
+        'categories_enabled' => filter_var(env('AUTOPARTES_MELI_CATEGORIES_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
         'media_enabled' => filter_var(env('AUTOPARTES_MELI_MEDIA_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
         'publish_enabled' => filter_var(env('AUTOPARTES_MELI_PUBLISH_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
-        'bulk_publish_enabled' => filter_var(env('AUTOPARTES_MELI_BULK_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'bulk_publish_enabled' => filter_var(
+            env('AUTOPARTES_MELI_BULK_PUBLISH_ENABLED', env('AUTOPARTES_MELI_BULK_ENABLED', false)),
+            FILTER_VALIDATE_BOOLEAN
+        ),
         'pilot_codes' => array_values(array_filter(array_map('trim', explode(',', (string) env('AUTOPARTES_MELI_PILOT_CODES', 'PH5536,PH5526,R-836'))))),
     ],
 ];

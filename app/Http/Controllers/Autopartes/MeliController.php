@@ -46,11 +46,14 @@ class MeliController extends Controller
             'branch' => $branch->only('code', 'name'),
             'products' => $panel['products'],
             'summary' => $panel['summary'],
+            'usage' => $panel['usage'],
             'filters' => $panel['filters'],
             'accounts' => $panel['accounts'],
             'selectedAccountId' => $panel['selected_account_id'],
             'flags' => $panel['flags'],
             'canEdit' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_EDIT),
+            'canRunAi' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_AI_RUN),
+            'canApprove' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_APPROVE),
             'capabilities' => $this->access->capabilities($user, $branch),
         ]);
     }
@@ -74,13 +77,19 @@ class MeliController extends Controller
             'part' => $payload['part'],
             'stock' => $payload['stock'],
             'pricing' => $payload['pricing'],
+            'validation' => $payload['validation'],
             'draft' => $payload['draft'],
+            'proposals' => $payload['proposals'],
+            'mediaCandidates' => $payload['media_candidates'],
+            'usage' => $payload['usage'],
             'sourceHeaders' => $payload['source_headers'],
             'sourceCells' => $payload['source_cells'],
             'accounts' => $payload['accounts'],
             'selectedAccountId' => $payload['selected_account_id'],
             'flags' => $payload['flags'],
             'canEdit' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_EDIT),
+            'canRunAi' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_AI_RUN),
+            'canApprove' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_APPROVE),
             'capabilities' => $this->access->capabilities($user, $branch),
             'backUrl' => route('autopartes.meli.index', array_filter([
                 'branch' => $branch->code,
@@ -96,17 +105,23 @@ class MeliController extends Controller
         $user = $request->user();
         $this->access->authorize($user, $branch, BranchCatalogAccess::MELI_EDIT);
 
+        // P1-01: commercial_status solo permite estados manuales (nunca 'ready' desde HTTP).
         $validated = $request->validate([
             'meli_account_id' => 'nullable|integer|min:1',
             'commercial_title' => 'nullable|string|max:120',
             'commercial_brand' => 'nullable|string|max:120',
+            'candidate_manufacturer' => 'nullable|string|max:120',
+            'candidate_brand' => 'nullable|string|max:120',
+            'verified_brand' => 'nullable|string|max:120',
+            'verified_manufacturer' => 'nullable|string|max:120',
             'commercial_mpn' => 'nullable|string|max:120',
             'commercial_description' => 'nullable|string|max:10000',
             'universal_code' => 'nullable|string|max:64',
+            'gtin_verified' => 'nullable|boolean',
             'meli_category_id' => 'nullable|string|max:32',
             'meli_category_name' => 'nullable|string|max:160',
             'meli_category_path' => 'nullable|string|max:500',
-            'commercial_status' => ['required', 'string', Rule::in(AutomotiveMeliDraft::COMMERCIAL_STATUSES)],
+            'commercial_status' => ['required', 'string', Rule::in(AutomotiveMeliDraft::MANUAL_COMMERCIAL_STATUSES)],
         ]);
 
         $meliAccountId = isset($validated['meli_account_id']) ? (int) $validated['meli_account_id'] : null;

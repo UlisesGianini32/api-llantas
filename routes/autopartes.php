@@ -4,6 +4,7 @@ use App\Http\Controllers\Autopartes\CatalogController;
 use App\Http\Controllers\Autopartes\DiscountController;
 use App\Http\Controllers\Autopartes\ImportController;
 use App\Http\Controllers\Autopartes\InventoryController;
+use App\Http\Controllers\Autopartes\MeliAiController;
 use App\Http\Controllers\Autopartes\MeliController;
 use App\Http\Controllers\Autopartes\MovementController;
 use App\Http\Controllers\Autopartes\PosController;
@@ -91,8 +92,14 @@ Route::middleware(['auth', RequireAutopartesEnabled::class])->prefix('autopartes
     Route::get('/reportes', [ReportController::class, 'index'])->name('reports.index');
     Route::get('/reportes/exportar', [ReportController::class, 'exportCsv'])->name('reports.export');
 
-    // Fase 1: Panel comercial de Autopartes Mercado Libre (feature-flagged, aislado)
+    // Fase 1 + Fase 2: Panel comercial y motor IA gratuito de Autopartes Mercado Libre (feature-flagged, aislado)
     Route::get('/mercado-libre', [MeliController::class, 'index'])->name('meli.index');
     Route::get('/mercado-libre/{part}/editar', [MeliController::class, 'edit'])->name('meli.edit');
     Route::put('/mercado-libre/{part}', [MeliController::class, 'update'])->name('meli.update');
+    Route::post('/mercado-libre/ia/preparar', [MeliAiController::class, 'enrichBatch'])->name('meli.ai.enrich');
+    Route::post('/mercado-libre/categorias/predecir', [MeliAiController::class, 'categorizeBatch'])->name('meli.categories.predict');
+    Route::post('/mercado-libre/chatgpt/exportar', [MeliAiController::class, 'exportChatGpt'])->name('meli.chatgpt.export');
+    Route::post('/mercado-libre/chatgpt/importar', [MeliAiController::class, 'importChatGpt'])->name('meli.chatgpt.import');
+    Route::post('/mercado-libre/{part}/propuestas/{proposal}/revisar', [MeliAiController::class, 'reviewProposal'])->name('meli.proposals.review');
+    Route::post('/mercado-libre/{part}/aprobar', [MeliAiController::class, 'approveDraft'])->name('meli.approve');
 });

@@ -64,6 +64,10 @@ final class BranchCatalogAccess
 
     public const MELI_EDIT = 'automotive.meli.edit';
 
+    public const MELI_AI_RUN = 'automotive.meli.ai.run';
+
+    public const MELI_APPROVE = 'automotive.meli.approve';
+
     public const ALL_CAPABILITIES = [
         self::CATALOG_VIEW,
         self::STOCK_VIEW,
@@ -91,6 +95,8 @@ final class BranchCatalogAccess
         self::REPORTS_EXPORT,
         self::MELI_VIEW,
         self::MELI_EDIT,
+        self::MELI_AI_RUN,
+        self::MELI_APPROVE,
     ];
 
     public function allows(User $user, AutomotiveBranch $branch, string $catalog, string $capability): bool

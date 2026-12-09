@@ -23,6 +23,37 @@ class AutomotiveMeliDraft extends AutopartesModel
         self::COMMERCIAL_BLOCKED,
     ];
 
+    /** Estados que un formulario HTTP puede asignar manualmente (nunca 'ready' directo). */
+    public const MANUAL_COMMERCIAL_STATUSES = [
+        self::COMMERCIAL_DRAFT,
+        self::COMMERCIAL_IN_REVIEW,
+        self::COMMERCIAL_BLOCKED,
+    ];
+
+    public const APPROVAL_UNPREPARED = 'unprepared';
+
+    public const APPROVAL_PREPARED = 'prepared';
+
+    public const APPROVAL_APPROVED = 'approved';
+
+    public const APPROVAL_PUBLISHABLE = 'publishable';
+
+    public const AI_PENDING = 'pending';
+
+    public const AI_INVESTIGATING = 'investigating';
+
+    public const AI_PREPARED = 'prepared';
+
+    public const AI_NEEDS_REVIEW = 'needs_review';
+
+    public const AI_APPROVED = 'approved';
+
+    public const AI_INSUFFICIENT_INFO = 'insufficient_info';
+
+    public const AI_QUOTA_EXHAUSTED = 'quota_exhausted';
+
+    public const AI_ERROR = 'error';
+
     public const MEDIA_PENDING = 'pending';
 
     public const MEDIA_READY = 'ready';
@@ -44,24 +75,44 @@ class AutomotiveMeliDraft extends AutopartesModel
         'meli_account_scope',
         'commercial_title',
         'commercial_brand',
+        'documental_vendor',
+        'candidate_manufacturer',
+        'candidate_brand',
+        'verified_brand',
+        'verified_manufacturer',
         'commercial_mpn',
         'commercial_description',
         'universal_code',
+        'gtin_type',
+        'gtin_verified',
         'meli_category_id',
         'meli_category_name',
         'meli_category_path',
+        'candidate_categories_json',
         'attributes_json',
+        'missing_attributes_json',
         'compatibilities_json',
+        'ai_contradictions_json',
+        'ai_missing_info_json',
+        'ai_sources_json',
+        'ai_photo_queries_json',
+        'ai_needs_human_review',
         'primary_image_url',
         'media_count',
         'media_status',
         'commercial_status',
+        'ai_status',
+        'approval_status',
+        'approved_by',
+        'approved_at',
+        'approved_fields_json',
         'publish_status',
         'mlm_id',
         'ml_permalink',
         'last_error',
         'last_error_at',
         'updated_by',
+        'draft_version',
     ];
 
     protected function casts(): array
@@ -69,11 +120,23 @@ class AutomotiveMeliDraft extends AutopartesModel
         return [
             'meli_account_id' => 'integer',
             'meli_account_scope' => 'integer',
+            'gtin_verified' => 'boolean',
+            'candidate_categories_json' => 'array',
             'attributes_json' => 'array',
+            'missing_attributes_json' => 'array',
             'compatibilities_json' => 'array',
+            'ai_contradictions_json' => 'array',
+            'ai_missing_info_json' => 'array',
+            'ai_sources_json' => 'array',
+            'ai_photo_queries_json' => 'array',
+            'ai_needs_human_review' => 'boolean',
             'media_count' => 'integer',
+            'approved_by' => 'integer',
+            'approved_at' => 'datetime',
+            'approved_fields_json' => 'array',
             'last_error_at' => 'datetime',
             'updated_by' => 'integer',
+            'draft_version' => 'integer',
         ];
     }
 

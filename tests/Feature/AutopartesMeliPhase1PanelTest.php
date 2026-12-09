@@ -47,6 +47,7 @@ class AutopartesMeliPhase1PanelTest extends TestCase
         '2026_11_11_000005_create_automotive_pos_tables.php',
         '2026_11_12_000006_create_automotive_queue_tables.php',
         '2026_12_08_000007_create_automotive_meli_drafts_table.php',
+        '2026_12_09_000008_add_phase2_ai_and_commercial_validation_tables.php',
     ];
 
     private AutomotiveBranch $hmo;
@@ -298,6 +299,10 @@ class AutopartesMeliPhase1PanelTest extends TestCase
             'media_count' => 2,
             'media_status' => AutomotiveMeliDraft::MEDIA_READY,
             'commercial_status' => AutomotiveMeliDraft::COMMERCIAL_READY,
+            'approval_status' => AutomotiveMeliDraft::APPROVAL_PUBLISHABLE,
+            'approved_by' => $this->editorUser->id,
+            'approved_at' => now(),
+            'ai_needs_human_review' => false,
             'publish_status' => AutomotiveMeliDraft::PUBLISH_NOT_PUBLISHED,
         ]);
 
@@ -384,7 +389,8 @@ class AutopartesMeliPhase1PanelTest extends TestCase
                 'commercial_brand' => 'FRAM',
                 'commercial_mpn' => 'PH5536',
                 'commercial_description' => 'Descripción comercial verificada para pruebas.',
-                'universal_code' => '009100553601',
+                'universal_code' => '009100553607',
+                'gtin_verified' => true,
                 'meli_category_id' => 'MLM165702',
                 'meli_category_name' => 'Filtros de Aceite',
                 'commercial_status' => AutomotiveMeliDraft::COMMERCIAL_IN_REVIEW,

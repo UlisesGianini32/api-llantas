@@ -29,6 +29,8 @@ export const AUTOPARTES_CAPABILITIES = Object.freeze({
     REPORTS_EXPORT: 'automotive.reports.export',
     MELI_VIEW: 'automotive.meli.view',
     MELI_EDIT: 'automotive.meli.edit',
+    MELI_AI_RUN: 'automotive.meli.ai.run',
+    MELI_APPROVE: 'automotive.meli.approve',
 })
 
 export function hasCapability(capabilities, requiredCapability) {
