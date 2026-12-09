@@ -207,6 +207,8 @@ class MeliBillingNormalizer
             'creation_date_time' => $item['creation_date_time'] ?? $item['date'] ?? $chargeInfo['creation_date_time'] ?? $salesInfo['sale_date_time'] ?? $item['date_created'] ?? null,
             'concept_type' => $item['concept_type'] ?? $chargeInfo['concept_type'] ?? $chargeInfo['transaction_detail'] ?? null,
             'status' => $item['status'] ?? $chargeInfo['status'] ?? null,
+            'payer' => $item['payer'] ?? $chargeInfo['payer'] ?? $chargeInfo['borne_by'] ?? $chargeInfo['charge_owner'] ?? null,
+            'resale_included' => $item['resale_included'] ?? $chargeInfo['resale_included'] ?? $chargeInfo['included_in_reventa'] ?? false,
             '_discount_info' => $discountInfo,
         ]);
     }
@@ -259,6 +261,13 @@ class MeliBillingNormalizer
 
         $rawAmountCents = $this->toCents((float) $rawAmount);
         $classification = $this->classifyChargeCode($detailType, $detailSubType, $rawAmountCents);
+        $isAbsorbedByMlReventa = $this->isChargeAbsorbedByMlReventa($charge, $detailType, $detailSubType);
+        $eventRole = $isAbsorbedByMlReventa
+            ? FinancialSourceEvent::ROLE_INFORMATIVE
+            : FinancialSourceEvent::ROLE_AUTHORITATIVE;
+        $reconciliationStatus = $isAbsorbedByMlReventa
+            ? 'absorbed_by_ml_reventa'
+            : $classification['reconciliation_status'];
 
         $eventDate = $this->parseDate($charge['creation_date_time'] ?? $charge['date'] ?? $charge['date_created'] ?? null);
         $accountingPeriod = $eventDate?->format('Y-m');
@@ -307,6 +316,7 @@ class MeliBillingNormalizer
                 : null,
             'creation_date_time' => $eventDate?->toIso8601String(),
             'status' => isset($charge['status']) ? (string) $charge['status'] : null,
+            'absorbed_by_ml_reventa' => $isAbsorbedByMlReventa ? true : null,
         ], static fn ($v) => $v !== null);
 
         return [
@@ -320,7 +330,7 @@ class MeliBillingNormalizer
             'source' => FinancialSourceEvent::SOURCE_ML_BILLING,
             'external_event_id' => $externalEventId,
             'idempotency_key' => $idempotencyKey,
-            'event_role' => FinancialSourceEvent::ROLE_AUTHORITATIVE,
+            'event_role' => $eventRole,
             'event_category' => $classification['event_category'],
             'movement_type' => $detailType !== '' ? $detailType : 'UNKNOWN',
             'movement_subtype' => $detailSubType !== '' ? $detailSubType : null,
@@ -331,7 +341,7 @@ class MeliBillingNormalizer
             'event_date' => $eventDate,
             'accounting_period' => $accountingPeriod,
             'observed_at' => $observedAt,
-            'reconciliation_status' => $classification['reconciliation_status'],
+            'reconciliation_status' => $reconciliationStatus,
             'revision_number' => 1,
             'payload' => $sanitizedPayload,
         ];
@@ -391,6 +401,27 @@ class MeliBillingNormalizer
             'amount_cents' => $signedFallback,
             'reconciliation_status' => 'unclassified',
         ];
+    }
+
+    /**
+     * Determina si un cargo de Billing CV/CXD corresponde explícitamente a un cargo absorbido
+     * por Mercado Libre en modalidad REVENTA (informativo, no descontable al vendedor).
+     *
+     * @param  array<string, mixed>  $charge
+     */
+    private function isChargeAbsorbedByMlReventa(array $charge, string $detailType, string $detailSubType): bool
+    {
+        if ($detailType !== 'CHARGE' || ! in_array($detailSubType, ['CV', 'CXD'], true)) {
+            return false;
+        }
+
+        if (($charge['resale_included'] ?? false) === true || ($charge['included_in_reventa'] ?? false) === true) {
+            return true;
+        }
+
+        $payer = mb_strtolower(trim((string) ($charge['payer'] ?? $charge['borne_by'] ?? $charge['charge_owner'] ?? '')));
+
+        return in_array($payer, ['mercadolibre', 'mercado_libre', 'ml', 'marketplace', 'platform'], true);
     }
 
     /**

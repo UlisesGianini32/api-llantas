@@ -246,6 +246,7 @@ class ProfitabilityController extends Controller
             fputcsv($handle, ['Ordenes pendientes de conciliacion:', $dq['pending_reconciliation_count'] ?? 0]);
             fputcsv($handle, ['Ordenes sin snapshot historico de costo:', $dq['missing_historical_cost_snapshot_count'] ?? 0]);
             fputcsv($handle, ['Ordenes con comision ML por hipotesis (sin evidencia ML):', $dq['hypothesis_fee_orders_count'] ?? 0]);
+            fputcsv($handle, ['Modalidad de venta (Convencional / Reventa ML / Pendiente clasificacion):', ($dq['conventional_orders_count'] ?? 0).' / '.($dq['reventa_orders_count'] ?? 0).' / '.($dq['pending_classification_orders_count'] ?? 0)]);
             fputcsv($handle, []);
             fputcsv($handle, ['SIMULACION REFERENCIAL DE COMISION (NO HABILITA CIERRE NI PAGO):']);
             fputcsv($handle, ['Base de calculo:', $metrics['commission']['base_label']]);
@@ -260,6 +261,9 @@ class ProfitabilityController extends Controller
                 'ID Envio ML',
                 'Fecha',
                 'Canal',
+                'Modalidad Venta',
+                'Origen Modalidad',
+                'Base Ingreso',
                 'Folio Syscom',
                 'Producto / Publicacion',
                 'SKU',
@@ -269,7 +273,9 @@ class ProfitabilityController extends Controller
                 'Estado Envio',
                 'Cancelada/Devuelta',
                 'Motivo Cancelacion',
-                'Venta Bruta (MXN)',
+                'Precio Publicacion (MXN)',
+                'Pagado Comprador (MXN)',
+                'Ingreso Vendedor / Venta Bruta (MXN)',
                 'Comision ML (MXN)',
                 'Fuente Comision ML',
                 'Envio Vendedor ML (MXN)',
@@ -323,6 +329,9 @@ class ProfitabilityController extends Controller
                     $safeText($order['shipping_id'] ?? '—'),
                     $order['created_at'],
                     $order['channel_label'],
+                    $safeText($order['sale_modality_label'] ?? 'Convencional'),
+                    $safeText($order['sale_modality_source'] ?? 'conventional_default'),
+                    $safeText($order['revenue_basis_label'] ?? 'Venta bruta convencional'),
                     $safeText($order['syscom_order_folio'] ?? '—'),
                     $safeText($order['title']),
                     $safeText($order['sku']),
@@ -332,7 +341,9 @@ class ProfitabilityController extends Controller
                     $order['shipping_status'],
                     $isReturned ? 'SI (Pendiente calculo definitivo)' : 'NO (Activa)',
                     $order['cancellation_reason'] ?? '',
-                    number_format((float) $order['gross_sale'], 2, '.', ''),
+                    $fmtNullable($order['listing_price'] ?? null, 'NO_DISPONIBLE'),
+                    $fmtNullable($order['buyer_paid_amount'] ?? null, 'NO_DISPONIBLE'),
+                    number_format((float) ($order['seller_revenue'] ?? $order['gross_sale']), 2, '.', ''),
                     number_format((float) $order['meli_fee'], 2, '.', ''),
                     $safeText($order['meli_fee_label'] ?? ($order['meli_fee_source'] ?? 'unknown')),
                     $fmtNullable($order['shipping_fee'], $pendingLabel),
