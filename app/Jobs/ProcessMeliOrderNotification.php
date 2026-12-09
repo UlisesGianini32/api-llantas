@@ -4,25 +4,35 @@ namespace App\Jobs;
 
 use App\Models\MeliAccount;
 use App\Services\MeliOrderSyncService;
+use App\Services\MercadoLibre\MeliOrderSyncHealthStore;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 
 class ProcessMeliOrderNotification implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    public int $tries = 5;
+    public int $tries = 4;
 
     public int $timeout = 60;
 
     public function __construct(public array $payload) {}
 
-    public function handle(MeliOrderSyncService $orders): void
+    /** @return list<int> */
+    public function backoff(): array
     {
+        return [15, 60, 180];
+    }
+
+    public function handle(
+        MeliOrderSyncService $orders,
+        MeliOrderSyncHealthStore $healthStore
+    ): void {
         $resource = (string) ($this->payload['resource'] ?? '');
         preg_match('#/orders/(\d+)#', $resource, $m);
         $orderId = $m[1] ?? null;
@@ -32,14 +42,25 @@ class ProcessMeliOrderNotification implements ShouldQueue
         }
 
         $sellerId = trim((string) ($this->payload['user_id'] ?? ''));
+        if ($sellerId === '') {
+            Log::channel('meli_orders')->warning('MELI WEBHOOK: orders_v2 sin user_id', [
+                'order_id' => $orderId,
+            ]);
+
+            return;
+        }
+
         $account = MeliAccount::query()
             ->with('user')
             ->where('meli_user_id', $sellerId)
-            ->whereNotNull('access_token')
+            ->where(function ($query): void {
+                $query->whereNotNull('access_token')
+                    ->orWhereNotNull('refresh_token');
+            })
             ->first();
 
         if (! $account || ! $account->user) {
-            Log::warning('MELI WEBHOOK: cuenta no encontrada para orders_v2', [
+            Log::channel('meli_orders')->warning('MELI WEBHOOK: cuenta no encontrada para orders_v2', [
                 'order_id' => $orderId,
                 'meli_user_id' => $sellerId,
             ]);
@@ -47,16 +68,45 @@ class ProcessMeliOrderNotification implements ShouldQueue
             return;
         }
 
-        $apiUser = $account->user->replicate();
-        $apiUser->forceFill([
-            'id' => $account->user_id,
-            'meli_id' => $account->meli_user_id,
-            'access_token' => $account->access_token,
-            'refresh_token' => $account->refresh_token,
-            'expires_at' => $account->expires_at,
-        ]);
-        $apiUser->exists = true;
+        $apiUser = $orders->makeApiUserForAccount($account);
+        if (! $apiUser) {
+            return;
+        }
 
-        $orders->syncOrderById($apiUser, $orderId);
+        $lock = Cache::lock("meli:order-sync:{$orderId}", 60);
+        if (! $lock->get()) {
+            // Otra ejecución (scheduler o webhook concurrente) ya procesa esta orden; reintento corto seguro.
+            $this->release(15);
+
+            return;
+        }
+
+        try {
+            $orders->syncOrderById($apiUser, $orderId);
+            $healthStore->recordWebhookEvent('processed');
+
+            Log::channel('meli_orders')->info('MELI WEBHOOK: orders_v2 procesado', [
+                'order_id' => $orderId,
+                'meli_account_id' => $account->id,
+                'meli_user_id' => $sellerId,
+            ]);
+        } catch (\Throwable $exception) {
+            $sanitized = $healthStore->sanitize($exception->getMessage());
+            $healthStore->recordWebhookEvent('failed', $sanitized);
+            Log::channel('meli_orders')->warning('MELI WEBHOOK: error procesando orders_v2', [
+                'order_id' => $orderId,
+                'meli_account_id' => $account->id,
+                'attempt' => $this->attempts(),
+                'error' => $sanitized,
+            ]);
+
+            throw $exception;
+        } finally {
+            try {
+                $lock->release();
+            } catch (\Throwable) {
+                // Best-effort.
+            }
+        }
     }
 }

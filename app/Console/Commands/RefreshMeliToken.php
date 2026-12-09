@@ -17,8 +17,11 @@ class RefreshMeliToken extends Command
     {
         $accounts = MeliAccount::query()
             ->whereNotNull('refresh_token')
-            ->whereNotNull('expires_at')
-            ->where('expires_at', '<', now()->addMinutes(10))
+            ->where(function ($query): void {
+                $query->whereNull('expires_at')
+                    ->orWhere('expires_at', '<', now()->addMinutes(20));
+            })
+            ->orderBy('id')
             ->get();
 
         if ($accounts->isEmpty()) {
@@ -40,6 +43,8 @@ class RefreshMeliToken extends Command
 
         $this->info("Cuentas MeLi a renovar: {$accounts->count()}");
         Log::info("MELI TOKEN: cuentas a renovar: {$accounts->count()}");
+
+        $failedCount = 0;
 
         foreach ($accounts as $acc) {
             $this->info("Renovando cuenta MeLi id {$acc->id} (user {$acc->user_id})...");
@@ -70,6 +75,7 @@ class RefreshMeliToken extends Command
                 ]);
 
             } catch (\Throwable $e) {
+                $failedCount++;
                 $this->error("Excepción cuenta {$acc->id}: {$e->getMessage()}");
                 Log::error("MELI TOKEN: excepción meli_account {$acc->id}", [
                     'error' => $e->getMessage(),
@@ -77,6 +83,6 @@ class RefreshMeliToken extends Command
             }
         }
 
-        return 0;
+        return $failedCount > 0 ? self::FAILURE : self::SUCCESS;
     }
 }

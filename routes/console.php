@@ -89,11 +89,17 @@ $globalLockTtl = max(60, (int) config('scheduler.global_lock_ttl_seconds', 300))
 $runStockSync = (bool) config('scheduler.tasks.stock_sync', ! $recoveryMode);
 $runFullStockSync = (bool) config('scheduler.tasks.full_stock_sync', ! $recoveryMode);
 $runHistoricalOrdersSync = (bool) config('scheduler.tasks.historical_orders_sync', ! $recoveryMode);
+$runRecentOrdersRecovery = (bool) config('scheduler.tasks.recent_orders_recovery', true);
 $runSyscomStockFast = (bool) config('scheduler.tasks.syscom_stock_fast', ! $recoveryMode);
 $runPriceManagerSync = (bool) config('scheduler.tasks.price_manager_sync', ! $recoveryMode);
 $runBeautyScheduledPrices = (bool) config('scheduler.tasks.beauty_scheduled_prices', ! $recoveryMode);
 $runPhotoIndexReconcile = (bool) config('scheduler.tasks.photo_index_reconcile', ! $recoveryMode);
 $syscomOrdersMax = max(1, (int) config('scheduler.syscom_orders_max', $recoveryMode ? 50 : 100));
+$amsRefreshIntervalMinutes = (int) config('scheduler.ams_refresh_interval_minutes', 10);
+$amsRefreshMax = max(1, (int) config('scheduler.ams_refresh_max', 150));
+$runPendingShipmentsRefresh = (bool) config('scheduler.tasks.pending_shipments_refresh', true);
+$pendingShipmentsIntervalMinutes = (int) config('scheduler.pending_shipments_interval_minutes', 10);
+$pendingShipmentsMax = max(1, (int) config('scheduler.pending_shipments_max', 30));
 
 $guardHeavy = static function ($event, string $taskName) use ($globalLockEnabled, $globalLockTtl) {
     if ($globalLockEnabled) {
@@ -166,13 +172,24 @@ if ($runFullStockSync) {
 
 $meliSyncOrdersUserId = (int) config('services.meli.sync_orders_user_id');
 if ($meliSyncOrdersUserId > 0) {
-    // Pedidos del día de todas las cuentas — ESENCIAL
+    // Pedidos del día comercial (America/Hermosillo) de todas las cuentas — ESENCIAL
     $guardHeavy(
         Schedule::command('meli:sync-orders --all-accounts --today')
             ->everyFiveMinutes()
             ->withoutOverlapping(15),
         'meli:sync-orders-today'
     );
+
+    // Reconciliación incremental ligera ayer + hoy cada 30 min (cambios recientes + solapamiento)
+    // Independiente de los barridos históricos de 14 y 60 días.
+    if ($runRecentOrdersRecovery) {
+        $guardHeavy(
+            Schedule::command('meli:sync-orders --all-accounts --days=2 --recovery')
+                ->everyThirtyMinutes()
+                ->withoutOverlapping(25),
+            'meli:sync-orders-recovery-2d'
+        );
+    }
 
     // Barridos históricos (14 y 60 días): deshabilitados en modo recuperación operativa
     // para evitar reprocesar históricos y saturar RAM/colas.
@@ -224,12 +241,28 @@ $guardHeavy(
 );
 
 // Mantiene alineado el listado AMS "Como ML · etiqueta lista" con el filtro real de ML — ESENCIAL
-$guardHeavy(
-    Schedule::command('ams:refresh-ready-to-print --max=300')
-        ->everyTenMinutes()
-        ->withoutOverlapping(15),
-    'ams:refresh-ready-to-print'
-);
+$amsRefreshEvent = Schedule::command("ams:refresh-ready-to-print --max={$amsRefreshMax}")
+    ->withoutOverlapping(15);
+match ($amsRefreshIntervalMinutes) {
+    5 => $amsRefreshEvent->everyFiveMinutes(),
+    15 => $amsRefreshEvent->everyFifteenMinutes(),
+    30 => $amsRefreshEvent->everyThirtyMinutes(),
+    default => $amsRefreshEvent->everyTenMinutes(),
+};
+$guardHeavy($amsRefreshEvent, 'ams:refresh-ready-to-print');
+
+// Reconcilia envíos pendientes (pending/buffered y predespacho) para detectar liberación de etiquetas — R4.4.1
+if ($runPendingShipmentsRefresh) {
+    $pendingShipmentsEvent = Schedule::command("ams:refresh-pending-shipments --max={$pendingShipmentsMax}")
+        ->withoutOverlapping(15);
+    match ($pendingShipmentsIntervalMinutes) {
+        5 => $pendingShipmentsEvent->everyFiveMinutes(),
+        15 => $pendingShipmentsEvent->everyFifteenMinutes(),
+        30 => $pendingShipmentsEvent->everyThirtyMinutes(),
+        default => $pendingShipmentsEvent->everyTenMinutes(),
+    };
+    $guardHeavy($pendingShipmentsEvent, 'ams:refresh-pending-shipments');
+}
 
 // Heartbeat del panel de salud — ESENCIAL (ligero, fuera del lock global)
 Schedule::command('system:heartbeat')

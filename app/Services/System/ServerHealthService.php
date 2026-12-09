@@ -4,8 +4,13 @@ declare(strict_types=1);
 
 namespace App\Services\System;
 
+use App\Models\MeliAccount;
+use App\Services\MercadoLibre\MeliOrderSyncCheckpointStore;
+use App\Services\MercadoLibre\MeliOrderSyncHealthStore;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Throwable;
 
 final class ServerHealthService
@@ -34,6 +39,7 @@ final class ServerHealthService
         $database = $this->database();
         $workers = $this->queueWorkers();
         $scheduler = $this->scheduler();
+        $meliOrdersSync = $this->meliOrdersSync($workers);
 
         $components = [
             'cpu' => $cpu,
@@ -44,6 +50,7 @@ final class ServerHealthService
             'database' => $database,
             'workers' => $workers,
             'scheduler' => $scheduler,
+            'meli_orders_sync' => $meliOrdersSync,
         ];
 
         return [
@@ -60,6 +67,7 @@ final class ServerHealthService
             'database' => $database,
             'workers' => $workers,
             'scheduler' => $scheduler,
+            'meli_orders_sync' => $meliOrdersSync,
         ];
     }
 
@@ -515,6 +523,227 @@ final class ServerHealthService
                 'error' => $exception->getMessage(),
             ];
         }
+    }
+
+    /**
+     * Observabilidad de sincronización de pedidos Mercado Libre y cola prioritaria (R4.4).
+     * La alerta de 15 minutos evalúa estrictamente el último éxito COMPLETO por cuenta.
+     * La ausencia de telemetría en caché se reporta como `unknown` (nunca `healthy`).
+     *
+     * @param  array<string, mixed>  $workersSnapshot
+     * @return array<string, mixed>
+     */
+    private function meliOrdersSync(array $workersSnapshot): array
+    {
+        $store = app(MeliOrderSyncHealthStore::class);
+        $alertMinutes = max(5, (int) config('services.meli.orders_sync_alert_minutes', 15));
+        $priorityQueue = trim((string) config('services.meli.webhook_orders_queue', 'meli-orders-critical')) ?: 'meli-orders-critical';
+        $webhookEnabled = (bool) config('services.meli.webhook_dispatch_orders_v2', false);
+
+        $priorityPending = null;
+        try {
+            $jobsTable = (string) config('queue.connections.database.table', 'jobs');
+            if (Schema::hasTable($jobsTable)) {
+                $priorityPending = DB::table($jobsTable)
+                    ->where('queue', $priorityQueue)
+                    ->count();
+            }
+        } catch (Throwable) {
+            $priorityPending = null;
+        }
+
+        $priorityWorkerActive = false;
+        foreach ((array) ($workersSnapshot['queue_workers'] ?? []) as $proc) {
+            $cmd = (string) ($proc['command'] ?? '');
+            if (str_contains($cmd, "--queue={$priorityQueue}") || str_contains($cmd, "--queue {$priorityQueue}")) {
+                $priorityWorkerActive = true;
+                break;
+            }
+        }
+
+        $webhookStats = $store->getWebhookStats();
+        $pendingShipmentsState = $store->getPendingShipmentsState();
+        $checkpointStore = app(MeliOrderSyncCheckpointStore::class);
+
+        try {
+            $dbAccounts = Schema::hasTable('meli_accounts')
+                ? MeliAccount::query()->orderByDesc('is_default')->orderBy('id')->get()
+                : collect();
+        } catch (Throwable) {
+            return [
+                'status' => self::STATUS_UNKNOWN,
+                'message' => 'No fue posible consultar las cuentas de Mercado Libre.',
+                'alert_threshold_minutes' => $alertMinutes,
+                'priority_queue' => $priorityQueue,
+                'priority_queue_pending' => $priorityPending,
+                'priority_worker_active' => $priorityWorkerActive,
+                'webhook_dispatch_enabled' => $webhookEnabled,
+                'accounts' => [],
+            ];
+        }
+
+        if ($dbAccounts->isEmpty()) {
+            return [
+                'status' => self::STATUS_UNKNOWN,
+                'message' => 'No hay cuentas de Mercado Libre configuradas.',
+                'alert_threshold_minutes' => $alertMinutes,
+                'priority_queue' => $priorityQueue,
+                'priority_queue_pending' => $priorityPending,
+                'priority_worker_active' => $priorityWorkerActive,
+                'webhook_dispatch_enabled' => $webhookEnabled,
+                'accounts' => [],
+            ];
+        }
+
+        $nowUtc = CarbonImmutable::now('UTC');
+        $accountSummaries = [];
+        $hasCritical = false;
+        $hasWarning = false;
+        $hasUnknown = false;
+        $maxDelayMinutes = null;
+        $delayedAccounts = [];
+        $recoveryPendingAccounts = 0;
+
+        foreach ($dbAccounts as $account) {
+            if ($checkpointStore->hasPending((int) $account->id, 'recovery')
+                || $checkpointStore->hasPending((int) $account->id, 'today')) {
+                $recoveryPendingAccounts++;
+            }
+            $telemetry = $store->getAccountState((int) $account->id);
+            $label = trim((string) ($account->nickname ?? '')) !== ''
+                ? (string) $account->nickname
+                : 'Cuenta '.$account->meli_user_id;
+
+            if ($telemetry === null) {
+                $hasUnknown = true;
+                $accountSummaries[] = [
+                    'id' => (int) $account->id,
+                    'meli_user_id' => (string) $account->meli_user_id,
+                    'nickname' => $label,
+                    'is_default' => (bool) $account->is_default,
+                    'has_access_token' => filled($account->access_token),
+                    'has_refresh_token' => filled($account->refresh_token),
+                    'expires_at' => $account->expires_at?->toIso8601String(),
+                    'sync_status' => self::STATUS_UNKNOWN,
+                    'last_attempt_at' => null,
+                    'last_full_success_at' => null,
+                    'last_partial_success_at' => null,
+                    'minutes_since_last_full_success' => null,
+                    'orders_found' => null,
+                    'orders_saved' => null,
+                    'orders_failed' => null,
+                    'duration_ms' => null,
+                    'last_error' => null,
+                ];
+
+                continue;
+            }
+
+            $lastFullSuccessAt = isset($telemetry['last_full_success_at']) && is_string($telemetry['last_full_success_at'])
+                ? $telemetry['last_full_success_at']
+                : null;
+
+            $delayMinutes = null;
+            if ($lastFullSuccessAt !== null) {
+                try {
+                    $fullTs = CarbonImmutable::parse($lastFullSuccessAt)->setTimezone('UTC');
+                    $delayMinutes = round(max(0, $fullTs->diffInSeconds($nowUtc, false)) / 60, 1);
+                } catch (Throwable) {
+                    $delayMinutes = null;
+                }
+            }
+
+            if ($delayMinutes !== null) {
+                $maxDelayMinutes = $maxDelayMinutes === null ? $delayMinutes : max($maxDelayMinutes, $delayMinutes);
+            }
+
+            $rawSyncStatus = (string) ($telemetry['status'] ?? self::STATUS_UNKNOWN);
+
+            if ($lastFullSuccessAt === null) {
+                // Hubo intentos fallidos o parciales, pero nunca un éxito completo registrado.
+                $accountHealth = self::STATUS_CRITICAL;
+                $hasCritical = true;
+                $delayedAccounts[] = $label;
+            } elseif ($delayMinutes !== null && $delayMinutes > ($alertMinutes * 2)) {
+                $accountHealth = self::STATUS_CRITICAL;
+                $hasCritical = true;
+                $delayedAccounts[] = $label;
+            } elseif ($delayMinutes !== null && $delayMinutes > $alertMinutes) {
+                $accountHealth = self::STATUS_WARNING;
+                $hasWarning = true;
+                $delayedAccounts[] = $label;
+            } elseif ($rawSyncStatus === MeliOrderSyncHealthStore::STATUS_FAILED) {
+                $accountHealth = self::STATUS_WARNING;
+                $hasWarning = true;
+            } elseif ($rawSyncStatus === MeliOrderSyncHealthStore::STATUS_PARTIAL) {
+                $accountHealth = self::STATUS_WARNING;
+                $hasWarning = true;
+            } else {
+                $accountHealth = self::STATUS_HEALTHY;
+            }
+
+            $accountSummaries[] = [
+                'id' => (int) $account->id,
+                'meli_user_id' => (string) $account->meli_user_id,
+                'nickname' => $label,
+                'is_default' => (bool) $account->is_default,
+                'has_access_token' => filled($account->access_token),
+                'has_refresh_token' => filled($account->refresh_token),
+                'expires_at' => $account->expires_at?->toIso8601String(),
+                'sync_status' => $rawSyncStatus,
+                'health_status' => $accountHealth,
+                'last_attempt_at' => $telemetry['last_attempt_at'] ?? null,
+                'last_full_success_at' => $lastFullSuccessAt,
+                'last_partial_success_at' => $telemetry['last_partial_success_at'] ?? null,
+                'minutes_since_last_full_success' => $delayMinutes,
+                'orders_found' => $telemetry['orders_found'] ?? 0,
+                'orders_saved' => $telemetry['orders_saved'] ?? 0,
+                'orders_skipped' => $telemetry['orders_skipped'] ?? 0,
+                'orders_failed' => $telemetry['orders_failed'] ?? 0,
+                'duration_ms' => $telemetry['duration_ms'] ?? 0,
+                'last_error' => $telemetry['last_error'] ?? null,
+            ];
+        }
+
+        if ($hasCritical) {
+            $status = self::STATUS_CRITICAL;
+            $message = $delayedAccounts !== []
+                ? 'Sincronización ML retrasada (> '.$alertMinutes.' min sin éxito completo): '.implode(', ', $delayedAccounts).'.'
+                : 'Se detectó un fallo en la sincronización de pedidos de Mercado Libre.';
+        } elseif ($hasWarning) {
+            $status = self::STATUS_WARNING;
+            $message = $delayedAccounts !== []
+                ? 'Una o más cuentas superan '.$alertMinutes.' min sin éxito completo: '.implode(', ', $delayedAccounts).'.'
+                : 'La sincronización de pedidos ML registró resultados parciales o errores recientes.';
+        } elseif ($hasUnknown) {
+            $status = self::STATUS_UNKNOWN;
+            $message = 'Sin telemetría de sincronización en caché para una o más cuentas (estado desconocido).';
+        } else {
+            $status = self::STATUS_HEALTHY;
+            $message = 'Todas las cuentas de Mercado Libre sincronizan pedidos dentro del umbral de '.$alertMinutes.' min.';
+        }
+
+        return [
+            'status' => $status,
+            'message' => $message,
+            'alert_threshold_minutes' => $alertMinutes,
+            'max_delay_minutes' => $maxDelayMinutes,
+            'priority_queue' => $priorityQueue,
+            'priority_queue_pending' => $priorityPending,
+            'priority_worker_active' => $priorityWorkerActive,
+            'webhook_dispatch_enabled' => $webhookEnabled,
+            'webhook_received' => $webhookStats['received'] ?? 0,
+            'webhook_enqueued' => $webhookStats['enqueued'] ?? 0,
+            'webhook_deduplicated' => $webhookStats['deduplicated'] ?? 0,
+            'webhook_dropped_backpressure' => $webhookStats['dropped_backpressure'] ?? 0,
+            'webhook_failed' => $webhookStats['failed'] ?? 0,
+            'recovery_pending_accounts' => $recoveryPendingAccounts,
+            'pending_shipments_status' => $pendingShipmentsState['status'] ?? self::STATUS_UNKNOWN,
+            'pending_shipments_candidates' => $pendingShipmentsState['candidates'] ?? null,
+            'pending_shipments_transitioned' => $pendingShipmentsState['transitioned_to_ready_to_print'] ?? null,
+            'pending_shipments_last_run_at' => $pendingShipmentsState['last_run_at'] ?? null,
+            'accounts' => $accountSummaries,
+        ];
     }
 
     /**

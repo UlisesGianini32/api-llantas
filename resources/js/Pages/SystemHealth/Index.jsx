@@ -31,6 +31,12 @@ const labels = {
     messages_last_24h: 'Conversaciones actualizadas (24 h)', products: 'Productos SYSCOM', queue_records: 'Registros SYSCOM', branch: 'Sucursal',
     orders_from_meli_enabled: 'Pedidos ML → SYSCOM', tires: 'Llantas', out_of_stock: 'Sin existencia', last_import_at: 'Última importación',
     file_size_bytes: 'Tamaño del log', errors_in_tail: 'Errores recientes', warnings_in_tail: 'Advertencias recientes', error: 'Detalle',
+    alert_threshold_minutes: 'Umbral de alerta (min)', max_delay_minutes: 'Retraso máx. éxito completo (min)',
+    priority_queue: 'Cola prioritaria', priority_queue_pending: 'Pendientes cola prioritaria',
+    priority_worker_active: 'Worker prioritario activo', webhook_dispatch_enabled: 'Webhooks orders_v2 activos',
+    webhook_received: 'Webhooks recibidos', webhook_enqueued: 'Webhooks encolados',
+    webhook_deduplicated: 'Webhooks deduplicados', webhook_dropped_backpressure: 'Omitidos por backpressure',
+    webhook_failed: 'Webhooks fallidos',
 }
 
 function format(key, value) {
@@ -57,6 +63,13 @@ function Accounts({ accounts = [] }) {
                 </span>
             </div>
             <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">Vencimiento: {date(account.expires_at)}</p>
+            {account.sync_status !== undefined && <div className="mt-2 space-y-1 border-t border-slate-200 pt-2 text-xs text-slate-600 dark:border-neutral-800 dark:text-slate-300">
+                <p>Estado sync: <span className="font-semibold">{account.sync_status}</span>{account.minutes_since_last_full_success !== null && account.minutes_since_last_full_success !== undefined ? ` · Retraso: ${account.minutes_since_last_full_success} min` : ''}</p>
+                <p>Último intento: {date(account.last_attempt_at)} · Éxito completo: {date(account.last_full_success_at)}</p>
+                {account.last_partial_success_at && <p>Último parcial: {date(account.last_partial_success_at)}</p>}
+                {account.orders_found !== null && account.orders_found !== undefined && <p>Órdenes: {account.orders_found} encontradas, {account.orders_saved ?? 0} guardadas, {account.orders_failed ?? 0} fallidas · {account.duration_ms ?? 0} ms</p>}
+                {account.last_error && <p className="text-rose-600 dark:text-rose-400">Error: {account.last_error}</p>}
+            </div>}
         </div>
     ))}</div>
 }

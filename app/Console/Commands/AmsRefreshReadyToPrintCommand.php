@@ -6,6 +6,7 @@ use App\Models\MeliAccount;
 use App\Services\MeliOrderSyncService;
 use App\Services\MercadoLibre\MeliAccountApiClient;
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -18,7 +19,7 @@ class AmsRefreshReadyToPrintCommand extends Command
 {
     protected $signature = 'ams:refresh-ready-to-print
                             {--user_id= : ID del usuario dueño de las cuentas ML a refrescar (opcional)}
-                            {--max=300 : Tope global de shipping_ids a refrescar por corrida}';
+                            {--max= : Tope global de shipping_ids a refrescar por corrida (default config scheduler.ams_refresh_max)}';
 
     protected $description = 'Refresca shipments ready_to_print contra ML agrupados por cuenta propietaria para que el panel AMS no muestre fantasmas.';
 
@@ -77,7 +78,12 @@ class AmsRefreshReadyToPrintCommand extends Command
             NULLIF(TRIM(COALESCE(meli_orders.shipping_substatus, '')), '')
         )))";
 
-        $max = max(1, (int) $this->option('max'));
+        $rawMax = $this->option('max');
+        $max = ($rawMax !== null && trim((string) $rawMax) !== '')
+            ? max(1, (int) $rawMax)
+            : max(1, (int) config('scheduler.ams_refresh_max', 150));
+
+        $candidateLimit = max(1000, $max * 4);
 
         $query = DB::table('meli_orders')
             ->select(
@@ -98,7 +104,8 @@ class AmsRefreshReadyToPrintCommand extends Command
         $rows = $query
             ->groupBy('meli_account_id', 'shipping_id')
             ->orderByDesc('latest_created_at')
-            ->limit($max)
+            ->orderBy('shipping_id')
+            ->limit($candidateLimit)
             ->get();
 
         if ($rows->isEmpty()) {
@@ -107,7 +114,8 @@ class AmsRefreshReadyToPrintCommand extends Command
             return self::SUCCESS;
         }
 
-        $grouped = [];
+        $recentlyRefreshed = $this->readRecentlyRefreshedMap();
+        $candidatesByAccount = [];
         $unassignedShippingIds = [];
 
         foreach ($rows as $row) {
@@ -125,7 +133,7 @@ class AmsRefreshReadyToPrintCommand extends Command
                 continue;
             }
 
-            $grouped[$accountId][$shippingId] = true;
+            $candidatesByAccount[$accountId][$shippingId] = true;
         }
 
         if ($unassignedShippingIds !== []) {
@@ -136,13 +144,21 @@ class AmsRefreshReadyToPrintCommand extends Command
             ]);
         }
 
-        if ($grouped === []) {
+        if ($candidatesByAccount === []) {
             $this->info('No hay shipments con cuenta ML asignada por refrescar.');
 
             return self::SUCCESS;
         }
 
-        ksort($grouped);
+        ksort($candidatesByAccount);
+
+        /*
+         * Selección justa (round-robin) entre cuentas hasta alcanzar el tope global --max.
+         * Dentro de cada cuenta, los envíos NO refrescados recientemente van primero (en orden
+         * descendente de creación), garantizando compatibilidad con PR #21 y drenaje completo
+         * de colas > max entre ejecuciones sucesivas sin inanición.
+         */
+        $grouped = $this->selectFairShippingBatch($candidatesByAccount, $max, $recentlyRefreshed);
 
         $accounts = MeliAccount::query()
             ->with('user')
@@ -227,6 +243,7 @@ class AmsRefreshReadyToPrintCommand extends Command
 
                 $this->info("Cuenta ML #{$account->id} (meli_user_id={$account->meli_user_id}): refrescando ".count($shippingIds).' shipping_ids...');
                 $touched = $sync->refreshShipmentsByShippingIds($apiUser, $shippingIds, (int) $account->id);
+                $this->markRecentlyRefreshed($shippingIds, $recentlyRefreshed);
                 $totalTouched += $touched;
                 $processedAccounts++;
                 $this->info("Cuenta ML #{$account->id}: filas meli_orders tocadas: {$touched}");
@@ -242,7 +259,111 @@ class AmsRefreshReadyToPrintCommand extends Command
         }
 
         $this->info("Resumen: cuentas procesadas={$processedAccounts}, omitidas/fallidas={$skippedAccounts}, filas meli_orders tocadas={$totalTouched}");
+        Log::channel('meli_orders')->info('ams:refresh-ready-to-print resumen', [
+            'max_limit' => $max,
+            'selected_shipments' => array_sum(array_map('count', $grouped)),
+            'processed_accounts' => $processedAccounts,
+            'skipped_accounts' => $skippedAccounts,
+            'touched_rows' => $totalTouched,
+        ]);
 
         return self::SUCCESS;
+    }
+
+    /**
+     * Selecciona hasta $max shipping_ids de forma equitativa (round-robin) entre cuentas,
+     * priorizando en cada cuenta los envíos no refrescados recientemente.
+     *
+     * @param  array<int, array<string, bool>>  $candidatesByAccount
+     * @param  array<string, int>  $recentlyRefreshed
+     * @return array<int, array<string, bool>>
+     */
+    private function selectFairShippingBatch(array $candidatesByAccount, int $max, array $recentlyRefreshed): array
+    {
+        $queues = [];
+        foreach ($candidatesByAccount as $accountId => $shippingMap) {
+            $unseen = [];
+            $seen = [];
+            foreach (array_keys($shippingMap) as $shippingId) {
+                if (isset($recentlyRefreshed[$shippingId])) {
+                    $seen[] = $shippingId;
+                } else {
+                    $unseen[] = $shippingId;
+                }
+            }
+            $queues[$accountId] = array_merge($unseen, $seen);
+        }
+
+        $selected = [];
+        $picked = 0;
+
+        while ($picked < $max && $queues !== []) {
+            foreach (array_keys($queues) as $accountId) {
+                if ($picked >= $max) {
+                    break;
+                }
+
+                $nextId = array_shift($queues[$accountId]);
+                if ($nextId === null) {
+                    unset($queues[$accountId]);
+
+                    continue;
+                }
+
+                $selected[$accountId][$nextId] = true;
+                $picked++;
+
+                if ($queues[$accountId] === []) {
+                    unset($queues[$accountId]);
+                }
+            }
+        }
+
+        ksort($selected);
+
+        return $selected;
+    }
+
+    /** @return array<string, int> */
+    private function readRecentlyRefreshedMap(): array
+    {
+        try {
+            $raw = Cache::get('ams:refresh_ready_to_print:recently_refreshed', []);
+            if (! is_array($raw)) {
+                return [];
+            }
+
+            $cutoff = time() - 1200; // 20 minutos
+
+            return array_filter(
+                $raw,
+                static fn (mixed $ts): bool => is_int($ts) && $ts >= $cutoff
+            );
+        } catch (\Throwable) {
+            return [];
+        }
+    }
+
+    /**
+     * @param  list<string>  $shippingIds
+     * @param  array<string, int>  $map
+     */
+    private function markRecentlyRefreshed(array $shippingIds, array &$map): void
+    {
+        $now = time();
+        foreach ($shippingIds as $id) {
+            $map[$id] = $now;
+        }
+
+        if (count($map) > 2000) {
+            arsort($map);
+            $map = array_slice($map, 0, 2000, true);
+        }
+
+        try {
+            Cache::put('ams:refresh_ready_to_print:recently_refreshed', $map, 1200);
+        } catch (\Throwable) {
+            // Best-effort.
+        }
     }
 }

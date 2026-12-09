@@ -41,6 +41,16 @@ return [
             env('SCHEDULER_RUN_HISTORICAL_ORDERS_SYNC', ! $recoveryMode),
             FILTER_VALIDATE_BOOL
         ),
+        // Reconciliación incremental ligera ayer + hoy cada 30 min (independiente de barridos históricos 14/60d).
+        'recent_orders_recovery' => filter_var(
+            env('SCHEDULER_RUN_RECENT_ORDERS_RECOVERY', true),
+            FILTER_VALIDATE_BOOL
+        ),
+        // Reconciliación de envíos pendientes (pending/buffered y predespacho) cada 10 min (R4.4.1).
+        'pending_shipments_refresh' => filter_var(
+            env('SCHEDULER_RUN_PENDING_SHIPMENTS_REFRESH', true),
+            FILTER_VALIDATE_BOOL
+        ),
         'syscom_stock_fast' => filter_var(
             env('SCHEDULER_RUN_SYSCOM_STOCK_FAST', ! $recoveryMode),
             FILTER_VALIDATE_BOOL
@@ -75,4 +85,18 @@ return [
 
     // Lote máximo para syscom:sync-orders-from-ml desde el scheduler (más acotado en recuperación).
     'syscom_orders_max' => max(1, (int) env('SCHEDULER_SYSCOM_ORDERS_MAX', $recoveryMode ? 50 : 100)),
+
+    // Frecuencia y lote de ams:refresh-ready-to-print (valores permitidos: 5, 10, 15, 30 minutos).
+    'ams_refresh_interval_minutes' => in_array((int) env('SCHEDULER_AMS_REFRESH_INTERVAL_MINUTES', 10), [5, 10, 15, 30], true)
+        ? (int) env('SCHEDULER_AMS_REFRESH_INTERVAL_MINUTES', 10)
+        : 10,
+    'ams_refresh_max' => max(1, min(500, (int) env('SCHEDULER_AMS_REFRESH_MAX', 150))),
+
+    // Frecuencia y presupuesto de ams:refresh-pending-shipments (R4.4.1).
+    'pending_shipments_interval_minutes' => in_array((int) env('SCHEDULER_PENDING_SHIPMENTS_INTERVAL_MINUTES', 10), [5, 10, 15, 30], true)
+        ? (int) env('SCHEDULER_PENDING_SHIPMENTS_INTERVAL_MINUTES', 10)
+        : 10,
+    'pending_shipments_max' => max(1, min(150, (int) env('SCHEDULER_PENDING_SHIPMENTS_MAX', 30))),
+    'pending_shipments_max_http_requests' => max(1, min(300, (int) env('SCHEDULER_PENDING_SHIPMENTS_MAX_HTTP_REQUESTS', 60))),
+    'pending_shipments_max_seconds' => max(15, min(150, (int) env('SCHEDULER_PENDING_SHIPMENTS_MAX_SECONDS', 90))),
 ];

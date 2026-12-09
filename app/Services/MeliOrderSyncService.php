@@ -7,12 +7,17 @@ use App\Models\MeliOrder;
 use App\Models\MeliOrderItem;
 use App\Models\User;
 use App\Services\MercadoLibre\MeliAccountApiClient;
+use App\Services\MercadoLibre\MeliBusinessDayWindow;
 use App\Services\MercadoLibre\Orders\MeliOrderDeliveryClassifier;
 use Carbon\Carbon;
+use Carbon\CarbonInterface;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
 use JsonException;
 
@@ -20,6 +25,28 @@ class MeliOrderSyncService
 {
     /** @var array<string, ?string> */
     private array $itemShippingModeCache = [];
+
+    private int $httpRequestCounter = 0;
+
+    private string $lastStoreOutcome = 'saved';
+
+    private ?int $lastHttpStatus = null;
+
+    private bool $lastBudgetExhausted = false;
+
+    private ?int $activeBudgetCeiling = null;
+
+    private ?float $activeDeadlineMonotonic = null;
+
+    public function getHttpRequestCount(): int
+    {
+        return $this->httpRequestCounter;
+    }
+
+    public function wasLastBudgetExhausted(): bool
+    {
+        return $this->lastBudgetExhausted;
+    }
 
     public function __construct(
         protected StockService $stockService,
@@ -66,123 +93,421 @@ class MeliOrderSyncService
     }
 
     /**
-     * Sincroniza todas las órdenes de un día para la cuenta de Mercado Libre
-     * representada por el User recibido.
+     * Sincroniza todas las órdenes de un día comercial (America/Hermosillo)
+     * para la cuenta de Mercado Libre representada por el User recibido.
      *
-     * El User puede ser:
-     * - El usuario principal real.
-     * - Un clon temporal con el token y meli_id de una cuenta secundaria.
+     * @param  array<string, mixed>  $options
      */
-    public function syncDay(User $user, string $date): array
+    public function syncDay(User $user, string $date, array $options = []): array
     {
-        $sellerId = $this->resolveSellerId($user);
+        $window = MeliBusinessDayWindow::forBusinessDate($date);
 
-        if (!$sellerId) {
-            throw new \RuntimeException(
-                'No se pudo resolver el seller_id del usuario.'
-            );
-        }
+        return $this->syncSearchWindow(
+            user: $user,
+            dateField: 'date_created',
+            apiFrom: $window['api_from'],
+            apiTo: $window['api_to'],
+            labelDate: $window['business_date'],
+            options: $options,
+        );
+    }
 
+    /**
+     * Reconciliación incremental de cambios recientes (order.date_last_updated)
+     * para recuperar pedidos faltantes y transiciones de estado sin reescribir
+     * órdenes sin cambios.
+     *
+     * @param  array<string, mixed>  $options
+     */
+    public function syncRecentChanges(
+        User $user,
+        CarbonInterface $fromUtc,
+        CarbonInterface $toUtc,
+        array $options = []
+    ): array {
+        return $this->syncSearchWindow(
+            user: $user,
+            dateField: 'date_last_updated',
+            apiFrom: MeliBusinessDayWindow::formatApiUtc($fromUtc),
+            apiTo: MeliBusinessDayWindow::formatApiUtcEndExclusive($toUtc),
+            labelDate: MeliBusinessDayWindow::todayBusinessDate($toUtc),
+            options: $options,
+        );
+    }
+
+    /**
+     * Sincroniza órdenes creadas dentro de una ventana UTC explícita [fromUtc, toUtc).
+     * Permite continuar corridas `--today` truncadas sin perder ventas nuevas ni interrumpidas.
+     *
+     * @param  array<string, mixed>  $options
+     */
+    public function syncCreatedWindow(
+        User $user,
+        CarbonInterface $fromUtc,
+        CarbonInterface $toUtc,
+        string $labelDate,
+        array $options = []
+    ): array {
+        return $this->syncSearchWindow(
+            user: $user,
+            dateField: 'date_created',
+            apiFrom: MeliBusinessDayWindow::formatApiUtc($fromUtc),
+            apiTo: MeliBusinessDayWindow::formatApiUtcEndExclusive($toUtc),
+            labelDate: $labelDate,
+            options: $options,
+        );
+    }
+
+    /**
+     * @param  'date_created'|'date_last_updated'  $dateField
+     * @param  array<string, mixed>  $options
+     */
+    protected function syncSearchWindow(
+        User $user,
+        string $dateField,
+        string $apiFrom,
+        string $apiTo,
+        string $labelDate,
+        array $options = []
+    ): array {
         $meliAccountId = $this->resolveMeliAccountId($user);
 
-        if (!$meliAccountId) {
+        if (! $meliAccountId) {
             throw new \RuntimeException(
                 'No se pudo identificar la cuenta de Mercado Libre vinculada.'
             );
         }
 
-        $dateObj = Carbon::parse($date)->startOfDay();
+        $configuredSellerId = trim((string) ($user->meli_id ?? ''));
+        $sellerId = ($configuredSellerId !== '' && ctype_digit($configuredSellerId) && (int) $configuredSellerId > 0)
+            ? (int) $configuredSellerId
+            : $this->resolveSellerId($user);
 
-        $from = $dateObj->copy()->format('Y-m-d')
-            . 'T00:00:00.000-00:00';
+        if (! $sellerId) {
+            throw new \RuntimeException(
+                'No se pudo resolver el seller_id del usuario.'
+            );
+        }
 
-        $to = $dateObj->copy()->format('Y-m-d')
-            . 'T23:59:59.999-00:00';
+        $maxPages = max(1, (int) ($options['max_pages'] ?? config('services.meli.orders_sync_max_pages', 20)));
+        $maxRequests = max(1, (int) ($options['max_requests'] ?? config('services.meli.orders_sync_max_requests', 150)));
+        $maxSeconds = max(1, (int) ($options['max_seconds'] ?? config('services.meli.orders_sync_max_seconds', 120)));
+        $skipUnchanged = (bool) ($options['skip_unchanged'] ?? true);
+        $skipOrderIds = array_fill_keys(
+            array_map(static fn (mixed $id): string => trim((string) $id), (array) ($options['skip_order_ids'] ?? [])),
+            true
+        );
+
+        $startedAt = microtime(true);
+        $deadline = $startedAt + $maxSeconds;
+        $requestBaseline = $this->httpRequestCounter;
+        $previousCeiling = $this->activeBudgetCeiling;
+        $previousDeadline = $this->activeDeadlineMonotonic;
+        $this->activeBudgetCeiling = $requestBaseline + $maxRequests;
+        $this->activeDeadlineMonotonic = $deadline;
 
         $offset = 0;
         $limit = 50;
-        $totalSynced = 0;
-        $ordersCount = 0;
+        $pages = 0;
+        $foundCount = 0;
+        $savedCount = 0;
+        $skippedCount = 0;
+        $totalSyncedItems = 0;
         $failedCount = 0;
+        $failedOrderIds = [];
+        $lastProcessedTimestampUtc = null;
+        $processedIdsAtCursor = [];
+        $truncated = false;
 
-        do {
-            $response = Http::withToken($user->access_token)
-                ->timeout(60)
-                ->acceptJson()
-                ->get(
-                    'https://api.mercadolibre.com/orders/search',
-                    [
+        $fromParam = "order.{$dateField}.from";
+        $toParam = "order.{$dateField}.to";
+
+        try {
+            do {
+                if ($pages >= $maxPages || $offset >= 10000) {
+                    $truncated = true;
+                    Log::channel('meli_orders')->warning('ML orders search alcanzado límite de paginación', [
+                        'meli_account_id' => $meliAccountId,
+                        'seller_id' => $sellerId,
+                        'date' => $labelDate,
+                        'date_field' => $dateField,
+                        'pages' => $pages,
+                        'offset' => $offset,
+                        'max_pages' => $maxPages,
+                    ]);
+                    break;
+                }
+
+                $remainingHttp = $maxRequests - ($this->httpRequestCounter - $requestBaseline);
+                if ($remainingHttp <= 0 || microtime(true) >= $deadline) {
+                    $truncated = true;
+                    Log::channel('meli_orders')->warning('ML orders search alcanzado presupuesto de ejecución', [
+                        'meli_account_id' => $meliAccountId,
+                        'seller_id' => $sellerId,
+                        'date' => $labelDate,
+                        'http_requests' => $this->httpRequestCounter - $requestBaseline,
+                        'elapsed_seconds' => round(microtime(true) - $startedAt, 2),
+                    ]);
+                    break;
+                }
+
+                $response = $this->sendMeliGet(
+                    user: $user,
+                    url: 'https://api.mercadolibre.com/orders/search',
+                    query: [
                         'seller' => $sellerId,
                         'sort' => 'date_desc',
                         'offset' => $offset,
                         'limit' => $limit,
-                        'order.date_created.from' => $from,
-                        'order.date_created.to' => $to,
-                    ]
+                        $fromParam => $apiFrom,
+                        $toParam => $apiTo,
+                    ],
+                    meliAccountId: $meliAccountId,
+                    timeout: 45,
+                    throwOnConnectionError: true,
+                    remainingHttpBudget: $remainingHttp,
+                    deadlineMonotonic: $deadline,
                 );
 
-            if (!$response->successful()) {
-                Log::error('ML orders search failed', [
-                    'status' => $response->status(),
-                    'body' => $response->body(),
-                    'seller_id' => $sellerId,
-                    'meli_account_id' => $meliAccountId,
-                    'date' => $date,
-                    'offset' => $offset,
-                ]);
+                if (! $response || ! $response->successful()) {
+                    if ($this->lastBudgetExhausted && $pages > 0) {
+                        $truncated = true;
+                        break;
+                    }
 
-                throw new \RuntimeException(
-                    'Falló la consulta de órdenes a Mercado Libre: '
-                    . $response->body()
-                );
-            }
+                    $status = $response?->status() ?? 0;
+                    $errorCode = $this->extractSanitizedResponseError($response);
 
-            $data = $response->json();
-
-            $results = is_array($data['results'] ?? null)
-                ? $data['results']
-                : [];
-
-            $pagingTotal = (int) data_get(
-                $data,
-                'paging.total',
-                0
-            );
-
-            foreach ($results as $orderData) {
-                if (!is_array($orderData)) {
-                    continue;
-                }
-
-                try {
-                    $savedItems = $this->storeOrder(
-                        $user,
-                        $orderData
-                    );
-
-                    $ordersCount++;
-                    $totalSynced += $savedItems;
-                } catch (\Throwable $exception) {
-                    $failedCount++;
-                    Log::warning('ML order sync failed for one order', [
-                        'order_id' => $orderData['id'] ?? null,
+                    Log::channel('meli_orders')->error('ML orders search failed', [
+                        'status' => $status,
+                        'meli_error_code' => $errorCode,
+                        'seller_id' => $sellerId,
                         'meli_account_id' => $meliAccountId,
-                        'error' => $exception->getMessage(),
+                        'date' => $labelDate,
+                        'date_field' => $dateField,
+                        'offset' => $offset,
                     ]);
-                }
-            }
 
-            $offset += $limit;
-        } while ($offset < $pagingTotal);
+                    throw new \RuntimeException(
+                        "Falló la consulta de órdenes a Mercado Libre (HTTP {$status}): {$errorCode}"
+                    );
+                }
+
+                $pages++;
+                $data = $response->json();
+
+                $results = is_array($data['results'] ?? null)
+                    ? $data['results']
+                    : [];
+
+                $pagingTotal = (int) data_get($data, 'paging.total', 0);
+
+                if ($results === []) {
+                    break;
+                }
+
+                foreach ($results as $orderData) {
+                    if (! is_array($orderData)) {
+                        continue;
+                    }
+
+                    $foundCount++;
+                    $currentOrderId = trim((string) ($orderData['id'] ?? ''));
+
+                    if ($currentOrderId !== '' && isset($skipOrderIds[$currentOrderId])) {
+                        $skippedCount++;
+                        $orderTs = $this->extractOrderCursorTimestampUtc($orderData, $dateField);
+                        if ($orderTs !== null) {
+                            if ($orderTs !== $lastProcessedTimestampUtc) {
+                                $lastProcessedTimestampUtc = $orderTs;
+                                $processedIdsAtCursor = [$currentOrderId];
+                            } elseif (count($processedIdsAtCursor) < 200) {
+                                $processedIdsAtCursor[] = $currentOrderId;
+                            }
+                        }
+
+                        continue;
+                    }
+
+                    if (($this->httpRequestCounter - $requestBaseline) >= $maxRequests
+                        || microtime(true) >= $deadline) {
+                        $truncated = true;
+                        break;
+                    }
+
+                    if ($skipUnchanged && $this->isUnchangedOrderNoOp($orderData, $meliAccountId)) {
+                        $skippedCount++;
+                        $orderTs = $this->extractOrderCursorTimestampUtc($orderData, $dateField);
+                        if ($orderTs !== null) {
+                            if ($orderTs !== $lastProcessedTimestampUtc) {
+                                $lastProcessedTimestampUtc = $orderTs;
+                                $processedIdsAtCursor = $currentOrderId !== '' ? [$currentOrderId] : [];
+                            } elseif ($currentOrderId !== '' && count($processedIdsAtCursor) < 200) {
+                                $processedIdsAtCursor[] = $currentOrderId;
+                            }
+                        }
+
+                        continue;
+                    }
+
+                    try {
+                        $this->lastStoreOutcome = 'saved';
+                        $savedItems = $this->storeOrder($user, $orderData);
+
+                        if ($this->lastStoreOutcome === 'skipped') {
+                            $skippedCount++;
+                        } else {
+                            $savedCount++;
+                            $totalSyncedItems += $savedItems;
+                        }
+                        $orderTs = $this->extractOrderCursorTimestampUtc($orderData, $dateField);
+                        if ($orderTs !== null) {
+                            if ($orderTs !== $lastProcessedTimestampUtc) {
+                                $lastProcessedTimestampUtc = $orderTs;
+                                $processedIdsAtCursor = $currentOrderId !== '' ? [$currentOrderId] : [];
+                            } elseif ($currentOrderId !== '' && count($processedIdsAtCursor) < 200) {
+                                $processedIdsAtCursor[] = $currentOrderId;
+                            }
+                        }
+                    } catch (\Throwable $exception) {
+                        $failedCount++;
+                        if ($currentOrderId !== '' && ctype_digit($currentOrderId)) {
+                            $failedOrderIds[] = $currentOrderId;
+                        }
+                        $orderTs = $this->extractOrderCursorTimestampUtc($orderData, $dateField);
+                        if ($orderTs !== null) {
+                            if ($orderTs !== $lastProcessedTimestampUtc) {
+                                $lastProcessedTimestampUtc = $orderTs;
+                                $processedIdsAtCursor = $currentOrderId !== '' ? [$currentOrderId] : [];
+                            } elseif ($currentOrderId !== '' && count($processedIdsAtCursor) < 200) {
+                                $processedIdsAtCursor[] = $currentOrderId;
+                            }
+                        }
+                        Log::channel('meli_orders')->warning('ML order sync failed for one order', [
+                            'order_id' => $orderData['id'] ?? null,
+                            'meli_account_id' => $meliAccountId,
+                            'error' => $this->sanitizeMeliErrorCode($exception->getMessage()),
+                        ]);
+                    }
+                }
+
+                if ($truncated) {
+                    break;
+                }
+
+                $offset += $limit;
+            } while ($offset < $pagingTotal);
+        } finally {
+            $this->activeBudgetCeiling = $previousCeiling;
+            $this->activeDeadlineMonotonic = $previousDeadline;
+        }
 
         return [
-            'orders' => $ordersCount,
-            'items' => $totalSynced,
+            'found' => $foundCount,
+            'orders' => $savedCount,
+            'saved' => $savedCount,
+            'skipped' => $skippedCount,
+            'items' => $totalSyncedItems,
             'failed' => $failedCount,
+            'failed_order_ids' => array_values(array_unique($failedOrderIds)),
+            'last_processed_timestamp_utc' => $lastProcessedTimestampUtc,
+            'processed_ids_at_cursor' => array_values(array_unique($processedIdsAtCursor)),
+            'pages' => $pages,
+            'http_requests' => $this->httpRequestCounter - $requestBaseline,
+            'truncated' => $truncated,
             'seller_id' => $sellerId,
             'meli_account_id' => $meliAccountId,
-            'date' => $date,
+            'date' => $labelDate,
         ];
+    }
+
+    protected function extractOrderCursorTimestampUtc(array $orderData, string $dateField): ?string
+    {
+        $rawTs = $dateField === 'date_last_updated'
+            ? ($orderData['last_updated'] ?? $orderData['date_last_updated'] ?? $orderData['date_created'] ?? null)
+            : ($orderData['date_created'] ?? $orderData['last_updated'] ?? null);
+
+        if (! is_string($rawTs) || trim($rawTs) === '') {
+            return null;
+        }
+
+        try {
+            return Carbon::parse($rawTs)->setTimezone('UTC')->toIso8601String();
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    /**
+     * Determina si una orden entrante de /orders/search no presenta cambios materiales
+     * respecto al snapshot ya guardado en BD, evitando llamadas redundantes a /shipments
+     * y escrituras innecesarias.
+     */
+    protected function isUnchangedOrderNoOp(array $orderData, int $meliAccountId): bool
+    {
+        $orderId = trim((string) ($orderData['id'] ?? ''));
+        if ($orderId === '') {
+            return false;
+        }
+
+        $remoteUpdated = $this->stringOrNull(
+            $orderData['last_updated'] ?? ($orderData['date_last_updated'] ?? null)
+        );
+        if ($remoteUpdated === null) {
+            return false;
+        }
+
+        $existing = MeliOrder::query()
+            ->where('order_id', $orderId)
+            ->first();
+
+        if (! $existing || (int) $existing->meli_account_id !== $meliAccountId) {
+            return false;
+        }
+
+        if (! $existing->delivery_classified_at || $existing->needs_shipping_review) {
+            return false;
+        }
+
+        $remoteStatus = trim((string) ($orderData['status'] ?? ''));
+        if ($remoteStatus !== '' && strtolower($remoteStatus) !== strtolower(trim((string) ($existing->status ?? '')))) {
+            return false;
+        }
+
+        $storedRaw = $this->orderDataArrayFromModel($existing);
+        $storedUpdated = $this->stringOrNull(
+            data_get($storedRaw, 'last_updated') ?? data_get($storedRaw, 'date_last_updated')
+        );
+        if ($storedUpdated === null || $storedUpdated !== $remoteUpdated) {
+            return false;
+        }
+
+        $remoteShippingId = $this->stringOrNull(
+            isset($orderData['shipping']['id']) ? (string) $orderData['shipping']['id'] : null
+        );
+        $storedShippingId = $this->stringOrNull($existing->shipping_id);
+        if ($remoteShippingId !== $storedShippingId) {
+            return false;
+        }
+
+        $remoteShipStatus = $this->stringOrNull(data_get($orderData, 'shipping.status'));
+        if ($remoteShipStatus !== null
+            && strtolower($remoteShipStatus) !== strtolower(trim((string) ($existing->shipping_status ?? '')))) {
+            return false;
+        }
+
+        $remoteShipSubstatus = $this->stringOrNull(data_get($orderData, 'shipping.substatus'));
+        if ($remoteShipSubstatus !== null
+            && strtolower($remoteShipSubstatus) !== strtolower(trim((string) ($existing->shipping_substatus ?? '')))) {
+            return false;
+        }
+
+        $remoteItems = is_array($orderData['order_items'] ?? null) ? $orderData['order_items'] : [];
+        if ($remoteItems !== [] && ! $existing->items()->exists()) {
+            return false;
+        }
+
+        return true;
     }
 
     /**
@@ -210,14 +535,15 @@ class MeliOrderSyncService
         $savedItems = 0;
         $storedOrderIds = [];
 
-        $response = Http::withToken($user->access_token)
-            ->timeout(60)
-            ->acceptJson()
-            ->get(
-                "https://api.mercadolibre.com/orders/{$orderId}"
-            );
+        $response = $this->sendMeliGet(
+            user: $user,
+            url: "https://api.mercadolibre.com/orders/{$orderId}",
+            meliAccountId: $meliAccountId,
+            timeout: 45,
+            throwOnConnectionError: true,
+        );
 
-        if ($response->successful()) {
+        if ($response && $response->successful()) {
             $orderData = $response->json();
 
             if (
@@ -228,6 +554,8 @@ class MeliOrderSyncService
                     'Respuesta inválida al consultar la orden en Mercado Libre.'
                 );
             }
+
+            $this->assertOrderBelongsToAccount($user, $meliAccountId, $orderData, $orderId);
 
             $savedItems += $this->storeOrder(
                 $user,
@@ -248,9 +576,9 @@ class MeliOrderSyncService
             );
 
             if ($packOrderIds === []) {
-                Log::error('ML get order/pack by id failed', [
-                    'status' => $response->status(),
-                    'body' => $response->body(),
+                Log::channel('meli_orders')->error('ML get order/pack by id failed', [
+                    'status' => $response?->status() ?? 0,
+                    'meli_error_code' => $this->extractSanitizedResponseError($response),
                     'input_id' => $orderId,
                     'user_id' => $user->id,
                     'meli_account_id' => $meliAccountId,
@@ -264,23 +592,21 @@ class MeliOrderSyncService
             }
 
             foreach ($packOrderIds as $oid) {
-                $orderResp = Http::withToken(
-                    $user->access_token
-                )
-                    ->timeout(60)
-                    ->acceptJson()
-                    ->get(
-                        "https://api.mercadolibre.com/orders/{$oid}"
-                    );
+                $orderResp = $this->sendMeliGet(
+                    user: $user,
+                    url: "https://api.mercadolibre.com/orders/{$oid}",
+                    meliAccountId: $meliAccountId,
+                    timeout: 45,
+                );
 
-                if (!$orderResp->successful()) {
-                    Log::warning(
+                if (! $orderResp || ! $orderResp->successful()) {
+                    Log::channel('meli_orders')->warning(
                         'ML get order from pack failed',
                         [
                             'pack_id' => $orderId,
                             'order_id' => $oid,
-                            'status' => $orderResp->status(),
-                            'body' => $orderResp->body(),
+                            'status' => $orderResp?->status() ?? 0,
+                            'meli_error_code' => $this->extractSanitizedResponseError($orderResp),
                             'meli_account_id' => $meliAccountId,
                         ]
                     );
@@ -352,12 +678,13 @@ class MeliOrderSyncService
         ];
 
         foreach ($endpoints as $url) {
-            $resp = Http::withToken($user->access_token)
-                ->timeout(60)
-                ->acceptJson()
-                ->get($url);
+            $resp = $this->sendMeliGet(
+                user: $user,
+                url: $url,
+                timeout: 30,
+            );
 
-            if (!$resp->successful()) {
+            if (! $resp || ! $resp->successful()) {
                 continue;
             }
 
@@ -417,106 +744,121 @@ class MeliOrderSyncService
         User $user,
         array $orderData
     ): int {
+        $orderId = trim(
+            (string) ($orderData['id'] ?? '')
+        );
+
+        if ($orderId === '') {
+            throw new \RuntimeException(
+                'La orden no trae id válido.'
+            );
+        }
+
+        $meliAccountId = $this->resolveMeliAccountId(
+            $user
+        );
+
+        if (! $meliAccountId) {
+            throw new \RuntimeException(
+                'No se pudo identificar la cuenta de Mercado Libre '
+                . 'para guardar la orden '
+                . $orderId
+                . '.'
+            );
+        }
+
+        $status = (string) (
+            $orderData['status'] ?? ''
+        );
+
+        $resource = '/orders/' . $orderId;
+
+        $dateCreated = $orderData['date_created']
+            ?? null;
+
+        $dateUpdated = $orderData['last_updated']
+            ?? (
+                $orderData['date_last_updated']
+                ?? null
+            );
+
+        $createdAt = $dateCreated
+            ? Carbon::parse($dateCreated)
+                ->timezone(config('app.timezone'))
+            : now();
+
+        $updatedAt = $dateUpdated
+            ? Carbon::parse($dateUpdated)
+                ->timezone(config('app.timezone'))
+            : now();
+
+        /*
+         * Consultas HTTP externas (/shipments/{id}, /items/{id}) se ejecutan FUERA
+         * de la transacción SQL para no retener conexiones/locks durante latencia de red.
+         */
+        $shipping = $this->resolveShippingData(
+            $user,
+            $orderData,
+            $createdAt
+        );
+
+        $packId = $this->stringOrNull(
+            data_get($orderData, 'pack_id')
+        );
+
+        $existingOrder = MeliOrder::query()
+            ->with('items')
+            ->where('order_id', $orderId)
+            ->first();
+
+        // Prevent transient /shipments/{id} failures from clobbering a known
+        // fulfilled shipping_status back to null (which could otherwise trigger re-reservation).
+        if ($shipping['shipping_status'] === null
+            && $existingOrder
+            && in_array(strtolower(trim((string) ($existingOrder->shipping_status ?? ''))), ['shipped', 'delivered', 'in_transit'], true)) {
+            $shipping['shipping_status'] = $existingOrder->shipping_status;
+            $shipping['shipping_substatus'] ??= $existingOrder->shipping_substatus;
+            $shipping['shipping_raw'] ??= $existingOrder->shipping_raw;
+        }
+
+        $itemShippingModes = $this->resolveItemShippingModes(
+            $user,
+            $orderData,
+            $shipping['shipping_id'],
+            $existingOrder
+        );
+
+        $delivery = $this->deliveryClassifier->classify(
+            $orderData,
+            $shipping['shipping_id'],
+            $itemShippingModes
+        );
+
+        if ($delivery['shipping_mode'] !== null) {
+            $shipping['shipping_mode'] = $delivery['shipping_mode'];
+        }
+
+        $displayId = $this->resolveDisplayId(
+            $orderData,
+            $shipping
+        );
+
         return DB::transaction(
-            function () use ($user, $orderData) {
-                $orderId = trim(
-                    (string) ($orderData['id'] ?? '')
-                );
-
-                if ($orderId === '') {
-                    throw new \RuntimeException(
-                        'La orden no trae id válido.'
-                    );
-                }
-
-                $meliAccountId = $this->resolveMeliAccountId(
-                    $user
-                );
-
-                if (!$meliAccountId) {
-                    throw new \RuntimeException(
-                        'No se pudo identificar la cuenta de Mercado Libre '
-                        . 'para guardar la orden '
-                        . $orderId
-                        . '.'
-                    );
-                }
-
-                $status = (string) (
-                    $orderData['status'] ?? ''
-                );
-
-                $resource = '/orders/' . $orderId;
-
-                $dateCreated = $orderData['date_created']
-                    ?? null;
-
-                $dateUpdated = $orderData['last_updated']
-                    ?? (
-                        $orderData['date_last_updated']
-                        ?? null
-                    );
-
-                $createdAt = $dateCreated
-                    ? Carbon::parse($dateCreated)
-                        ->timezone(config('app.timezone'))
-                    : now();
-
-                $updatedAt = $dateUpdated
-                    ? Carbon::parse($dateUpdated)
-                        ->timezone(config('app.timezone'))
-                    : now();
-
-                $shipping = $this->resolveShippingData(
-                    $user,
-                    $orderData,
-                    $createdAt
-                );
-
-                $packId = $this->stringOrNull(
-                    data_get($orderData, 'pack_id')
-                );
-
-                $existingOrder = MeliOrder::query()
-                    ->with('items')
-                    ->where('order_id', $orderId)
-                    ->first();
-
-                $previousFingerprint = $existingOrder
-                    ? $this->reconciliationFingerprint->forOrder($existingOrder)
-                    : null;
-
-                // Prevent transient /shipments/{id} failures from clobbering a known
-                // fulfilled shipping_status back to null (which could otherwise trigger re-reservation).
-                if ($shipping['shipping_status'] === null
-                    && $existingOrder
-                    && in_array(strtolower(trim((string) ($existingOrder->shipping_status ?? ''))), ['shipped', 'delivered', 'in_transit'], true)) {
-                    $shipping['shipping_status'] = $existingOrder->shipping_status;
-                    $shipping['shipping_substatus'] ??= $existingOrder->shipping_substatus;
-                    $shipping['shipping_raw'] ??= $existingOrder->shipping_raw;
-                }
-
-                $itemShippingModes = $this->resolveItemShippingModes(
-                    $user,
-                    $orderData,
-                    $shipping['shipping_id'],
-                    $existingOrder
-                );
-
-                $delivery = $this->deliveryClassifier->classify(
-                    $orderData,
-                    $shipping['shipping_id'],
-                    $itemShippingModes
-                );
-
-                if ($delivery['shipping_mode'] !== null) {
-                    $shipping['shipping_mode'] = $delivery['shipping_mode'];
-                }
-
-                $displayId = $this->resolveDisplayId(
-                    $orderData,
-                    $shipping
-                );
+            function () use (
+                $user,
+                $orderData,
+                $orderId,
+                $meliAccountId,
+                $status,
+                $resource,
+                $createdAt,
+                $updatedAt,
+                $shipping,
+                $packId,
+                $delivery,
+                $displayId
+            ) {
+                $previousFingerprint = null;
 
                 /*
                  * Serializa actualizaciones concurrentes del mismo pedido bajo bloqueo de fila
@@ -536,6 +878,7 @@ class MeliOrderSyncService
                 $orderFreshness = null;
 
                 if (! $payloadClassification['valid'] && ! $lockedExistingOrder) {
+                    $this->lastStoreOutcome = 'skipped';
                     Log::warning('ML sync storeOrder descartó payload nuevo inválido', [
                         'order_id' => $orderId,
                         'reason' => $payloadClassification['reason'],
@@ -570,6 +913,7 @@ class MeliOrderSyncService
                     $acceptShipmentUpdate = $shipmentFreshness['accept'];
 
                     if (! $acceptOrderUpdate && ! $acceptShipmentUpdate) {
+                        $this->lastStoreOutcome = 'skipped';
                         Log::warning('ML sync storeOrder descartado por control temporal o integridad', [
                             'meli_order_id' => $lockedExistingOrder->id,
                             'order_id' => $orderId,
@@ -898,15 +1242,17 @@ class MeliOrderSyncService
             return $this->itemShippingModeCache[$cacheKey];
         }
 
-        $response = Http::withToken($user->access_token)
-            ->timeout(30)
-            ->acceptJson()
-            ->get("https://api.mercadolibre.com/items/{$itemId}");
+        $response = $this->sendMeliGet(
+            user: $user,
+            url: "https://api.mercadolibre.com/items/{$itemId}",
+            timeout: 20,
+            maxAttempts: 2,
+        );
 
-        if (! $response->successful()) {
+        if (! $response || ! $response->successful()) {
             Log::warning('ML item shipping mode lookup failed', [
                 'item_id' => $itemId,
-                'status' => $response->status(),
+                'status' => $response?->status() ?? 0,
                 'meli_account_id' => $this->resolveMeliAccountId($user),
             ]);
 
@@ -1012,17 +1358,16 @@ class MeliOrderSyncService
     protected function resolveSellerId(
         User $user
     ): ?int {
-        $response = Http::withToken($user->access_token)
-            ->timeout(30)
-            ->acceptJson()
-            ->get(
-                'https://api.mercadolibre.com/users/me'
-            );
+        $response = $this->sendMeliGet(
+            user: $user,
+            url: 'https://api.mercadolibre.com/users/me',
+            timeout: 30,
+        );
 
-        if (!$response->successful()) {
-            Log::error('ML users/me failed', [
-                'status' => $response->status(),
-                'body' => $response->body(),
+        if (! $response || ! $response->successful()) {
+            Log::channel('meli_orders')->error('ML users/me failed', [
+                'status' => $response?->status() ?? 0,
+                'meli_error_code' => $this->extractSanitizedResponseError($response),
                 'user_id' => $user->id,
                 'configured_meli_id' => $user->meli_id,
             ]);
@@ -1259,136 +1604,13 @@ class MeliOrderSyncService
         $touched = 0;
 
         foreach ($ownedIds as $shippingId) {
-            $shipment = $this->fetchShipment(
-                $user,
-                $shippingId,
-                $meliAccountId
+            $report = $this->refreshSingleShipmentWithReport(
+                user: $user,
+                shippingId: $shippingId,
+                expectedMeliAccountId: $meliAccountId,
             );
 
-            if (!is_array($shipment)) {
-                continue;
-            }
-
-            /*
-             * Es importante filtrar por meli_account_id.
-             * No se deben actualizar órdenes de otra cuenta usando este token.
-             */
-            $orders = MeliOrder::query()
-                ->with('items')
-                ->where(
-                    'shipping_id',
-                    $shippingId
-                )
-                ->where(
-                    'meli_account_id',
-                    $meliAccountId
-                )
-                ->get();
-
-            if ($orders->isEmpty()) {
-                continue;
-            }
-
-            $first = $orders->first();
-
-            $orderData = $this->orderDataArrayFromModel(
-                $first
-            );
-
-            $createdAt = $first->created_at
-                ? Carbon::parse($first->created_at)
-                : now();
-
-            $attrs = $this->shippingAttributesFromShipment(
-                $shipment,
-                $orderData,
-                $createdAt,
-                $first->shipping_mode,
-                $first->shipping_type
-            );
-
-            $row = $this->meliOrderShippingUpdateRow(
-                $attrs
-            );
-
-            $n = DB::transaction(function () use ($shippingId, $meliAccountId, $shipment, $attrs, $row): int {
-                $lockedOrders = MeliOrder::query()
-                    ->where('shipping_id', $shippingId)
-                    ->where('meli_account_id', $meliAccountId)
-                    ->orderBy('id')
-                    ->lockForUpdate()
-                    ->get();
-
-                if ($lockedOrders->isEmpty()) {
-                    return 0;
-                }
-
-                $lockedOrders->load('items');
-                $acceptedOrderIds = [];
-                $previousSnapshots = [];
-                $newShippingStatus = strtolower(trim((string) ($attrs['shipping_status'] ?? '')));
-
-                foreach ($lockedOrders as $existing) {
-                    $incomingShipId = filled($shipment['id'] ?? null) ? (string) $shipment['id'] : (string) $shippingId;
-                    $freshness = $this->freshnessGuard->evaluateShipmentUpdate(
-                        $existing,
-                        $shipment,
-                        $attrs['shipping_status'] ?? null,
-                        $incomingShipId,
-                        orderAuthorizesNewShippingId: false,
-                    );
-
-                    if (! $freshness['accept']) {
-                        Log::warning('ML refreshShipments descartó actualización de envío obsoleta o ambigua', [
-                            'meli_order_id' => $existing->id,
-                            'order_id' => $existing->order_id,
-                            'meli_account_id' => $meliAccountId,
-                            'shipping_id' => $shippingId,
-                            'reason' => $freshness['reason'],
-                            'stored_timestamp_utc' => $freshness['stored_timestamp_utc'],
-                            'incoming_timestamp_utc' => $freshness['incoming_timestamp_utc'],
-                        ]);
-
-                        continue;
-                    }
-
-                    $acceptedOrderIds[] = (int) $existing->id;
-                    $oldShippingStatus = strtolower(trim((string) ($existing->shipping_status ?? '')));
-                    if ($oldShippingStatus !== $newShippingStatus) {
-                        $previousSnapshots[(int) $existing->id] = $this->reconciliationFingerprint->forOrder($existing);
-                    }
-                }
-
-                if ($acceptedOrderIds === []) {
-                    return 0;
-                }
-
-                $updatedCount = MeliOrder::query()
-                    ->where('meli_account_id', $meliAccountId)
-                    ->where('shipping_id', $shippingId)
-                    ->whereIn('id', $acceptedOrderIds)
-                    ->update($row);
-
-                if ($previousSnapshots !== []) {
-                    $updatedOrders = MeliOrder::query()
-                        ->with('items')
-                        ->where('meli_account_id', $meliAccountId)
-                        ->whereIn('id', array_keys($previousSnapshots))
-                        ->orderBy('id')
-                        ->get();
-
-                    foreach ($updatedOrders as $updatedOrder) {
-                        $this->reservationDispatcher->dispatchAfterCommit(
-                            $updatedOrder,
-                            $previousSnapshots[(int) $updatedOrder->id] ?? null,
-                        );
-                    }
-                }
-
-                return $updatedCount;
-            });
-
-            $touched += $n;
+            $touched += $report['touched_rows'];
 
             if ($delayUs > 0) {
                 usleep($delayUs);
@@ -1396,6 +1618,341 @@ class MeliOrderSyncService
         }
 
         return $touched;
+    }
+
+    /**
+     * Consulta un único envío en GET /shipments/{id} para una cuenta propietaria verificada,
+     * persiste columnas normalizadas y `shipping_raw` bajo `lockForUpdate()`, y devuelve
+     * reporte detallado (estado HTTP, rate limiting, filas tocadas y transición a ready_to_print).
+     *
+     * @return array{
+     *     ok: bool,
+     *     http_status: int,
+     *     rate_limited: bool,
+     *     touched_rows: int,
+     *     transitioned_to_ready_to_print: bool,
+     *     new_status: ?string,
+     *     new_substatus: ?string,
+     *     http_requests: int,
+     *     error: ?string
+     * }
+     */
+    public function refreshSingleShipmentWithReport(
+        User $user,
+        string $shippingId,
+        int $expectedMeliAccountId,
+        ?int $maxAttempts = null,
+        ?int $remainingHttpBudget = null,
+        ?float $deadlineMonotonic = null
+    ): array {
+        $shippingId = trim($shippingId);
+        $requestBaseline = $this->httpRequestCounter;
+        $this->lastHttpStatus = null;
+        $this->lastBudgetExhausted = false;
+
+        if ($shippingId === '') {
+            return [
+                'ok' => false,
+                'http_status' => 0,
+                'rate_limited' => false,
+                'budget_exhausted' => false,
+                'touched_rows' => 0,
+                'transitioned_to_ready_to_print' => false,
+                'new_status' => null,
+                'new_substatus' => null,
+                'http_requests' => 0,
+                'error' => 'shipping_id vacío',
+            ];
+        }
+
+        if ($remainingHttpBudget !== null && $remainingHttpBudget <= 0) {
+            return [
+                'ok' => false,
+                'http_status' => 0,
+                'rate_limited' => false,
+                'budget_exhausted' => true,
+                'touched_rows' => 0,
+                'transitioned_to_ready_to_print' => false,
+                'new_status' => null,
+                'new_substatus' => null,
+                'http_requests' => 0,
+                'error' => 'Presupuesto HTTP agotado',
+            ];
+        }
+
+        $meliAccountId = $this->resolveMeliAccountId($user);
+        if (! $meliAccountId || $meliAccountId !== $expectedMeliAccountId) {
+            return [
+                'ok' => false,
+                'http_status' => 0,
+                'rate_limited' => false,
+                'budget_exhausted' => false,
+                'touched_rows' => 0,
+                'transitioned_to_ready_to_print' => false,
+                'new_status' => null,
+                'new_substatus' => null,
+                'http_requests' => 0,
+                'error' => 'Cuenta propietaria no coincide',
+            ];
+        }
+
+        $hasOwnedOrders = MeliOrder::query()
+            ->where('shipping_id', $shippingId)
+            ->where('meli_account_id', $meliAccountId)
+            ->exists();
+
+        if (! $hasOwnedOrders) {
+            return [
+                'ok' => false,
+                'http_status' => 0,
+                'rate_limited' => false,
+                'budget_exhausted' => false,
+                'touched_rows' => 0,
+                'transitioned_to_ready_to_print' => false,
+                'new_status' => null,
+                'new_substatus' => null,
+                'http_requests' => 0,
+                'error' => 'El envío no pertenece a la cuenta seleccionada',
+            ];
+        }
+
+        $response = $this->sendMeliGet(
+            user: $user,
+            url: "https://api.mercadolibre.com/shipments/{$shippingId}",
+            meliAccountId: $meliAccountId,
+            timeout: 30,
+            maxAttempts: $maxAttempts,
+            remainingHttpBudget: $remainingHttpBudget,
+            deadlineMonotonic: $deadlineMonotonic,
+        );
+
+        $httpUsed = $this->httpRequestCounter - $requestBaseline;
+        $httpStatus = $response?->status() ?? ($this->lastHttpStatus ?? 0);
+
+        if (! $response || ! $response->successful()) {
+            $errorCode = $this->lastBudgetExhausted && ! $response
+                ? 'budget_exhausted'
+                : $this->extractSanitizedResponseError($response);
+
+            Log::channel('meli_orders')->warning('ML shipment lookup failed', [
+                'shipping_id' => $shippingId,
+                'status' => $httpStatus,
+                'meli_error_code' => $errorCode,
+                'budget_exhausted' => $this->lastBudgetExhausted,
+                'meli_account_id' => $meliAccountId,
+                'meli_user_id' => $user->meli_id,
+            ]);
+
+            return [
+                'ok' => false,
+                'http_status' => $httpStatus,
+                'rate_limited' => $httpStatus === 429,
+                'budget_exhausted' => $this->lastBudgetExhausted,
+                'touched_rows' => 0,
+                'transitioned_to_ready_to_print' => false,
+                'new_status' => null,
+                'new_substatus' => null,
+                'http_requests' => $httpUsed,
+                'error' => $errorCode,
+            ];
+        }
+
+        $shipment = $response->json();
+        if (! is_array($shipment)) {
+            return [
+                'ok' => false,
+                'http_status' => $httpStatus,
+                'rate_limited' => false,
+                'budget_exhausted' => false,
+                'touched_rows' => 0,
+                'transitioned_to_ready_to_print' => false,
+                'new_status' => null,
+                'new_substatus' => null,
+                'http_requests' => $httpUsed,
+                'error' => 'Respuesta JSON inválida de /shipments',
+            ];
+        }
+
+        // P1-05: validar que la respuesta de Mercado Libre corresponda exactamente al shipping_id solicitado.
+        $remoteShipmentId = trim((string) ($shipment['id'] ?? ''));
+        if ($remoteShipmentId !== '' && $remoteShipmentId !== $shippingId) {
+            Log::channel('meli_orders')->warning('ML shipment response id mismatch', [
+                'requested_shipping_id' => $shippingId,
+                'remote_shipping_id' => $remoteShipmentId,
+                'meli_account_id' => $meliAccountId,
+            ]);
+
+            return [
+                'ok' => false,
+                'http_status' => $httpStatus,
+                'rate_limited' => false,
+                'budget_exhausted' => false,
+                'touched_rows' => 0,
+                'transitioned_to_ready_to_print' => false,
+                'new_status' => null,
+                'new_substatus' => null,
+                'http_requests' => $httpUsed,
+                'error' => 'Respuesta de /shipments no corresponde al shipping_id solicitado',
+            ];
+        }
+
+        $orders = MeliOrder::query()
+            ->with('items')
+            ->where('shipping_id', $shippingId)
+            ->where('meli_account_id', $meliAccountId)
+            ->get();
+
+        if ($orders->isEmpty()) {
+            return [
+                'ok' => true,
+                'http_status' => $httpStatus,
+                'rate_limited' => false,
+                'touched_rows' => 0,
+                'transitioned_to_ready_to_print' => false,
+                'new_status' => $this->stringOrNull(data_get($shipment, 'status')),
+                'new_substatus' => $this->stringOrNull(data_get($shipment, 'substatus')),
+                'http_requests' => $httpUsed,
+                'error' => null,
+            ];
+        }
+
+        $first = $orders->first();
+        $orderData = $this->orderDataArrayFromModel($first);
+        $createdAt = $first->created_at ? Carbon::parse($first->created_at) : now();
+
+        $attrs = $this->shippingAttributesFromShipment(
+            $shipment,
+            $orderData,
+            $createdAt,
+            $first->shipping_mode,
+            $first->shipping_type
+        );
+
+        $wasReadyToPrint = strtolower(trim((string) ($first->shipping_status ?? ''))) === 'ready_to_ship'
+            && strtolower(trim((string) ($first->shipping_substatus ?? ''))) === 'ready_to_print';
+        $isNowReadyToPrint = strtolower(trim((string) ($attrs['shipping_status'] ?? ''))) === 'ready_to_ship'
+            && strtolower(trim((string) ($attrs['shipping_substatus'] ?? ''))) === 'ready_to_print';
+
+        $touched = DB::transaction(function () use ($shippingId, $meliAccountId, $shipment, $attrs): int {
+            $lockedOrders = MeliOrder::query()
+                ->where('shipping_id', $shippingId)
+                ->where('meli_account_id', $meliAccountId)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+
+            if ($lockedOrders->isEmpty()) {
+                return 0;
+            }
+
+            $lockedOrders->load('items');
+            $previousSnapshots = [];
+            $newShippingStatus = strtolower(trim((string) ($attrs['shipping_status'] ?? '')));
+            $updatedCount = 0;
+
+            foreach ($lockedOrders as $existing) {
+                $incomingShipId = filled($shipment['id'] ?? null) ? (string) $shipment['id'] : (string) $shippingId;
+                $freshness = $this->freshnessGuard->evaluateShipmentUpdate(
+                    $existing,
+                    $shipment,
+                    $attrs['shipping_status'] ?? null,
+                    $incomingShipId,
+                    orderAuthorizesNewShippingId: false,
+                );
+
+                if (! $freshness['accept']) {
+                    Log::warning('ML refreshShipments descartó actualización de envío obsoleta o ambigua', [
+                        'meli_order_id' => $existing->id,
+                        'order_id' => $existing->order_id,
+                        'meli_account_id' => $meliAccountId,
+                        'shipping_id' => $shippingId,
+                        'reason' => $freshness['reason'],
+                        'stored_timestamp_utc' => $freshness['stored_timestamp_utc'],
+                        'incoming_timestamp_utc' => $freshness['incoming_timestamp_utc'],
+                    ]);
+
+                    continue;
+                }
+
+                $oldShippingStatus = strtolower(trim((string) ($existing->shipping_status ?? '')));
+                if ($oldShippingStatus !== $newShippingStatus) {
+                    $previousSnapshots[(int) $existing->id] = $this->reconciliationFingerprint->forOrder($existing);
+                }
+
+                $perOrderAttrs = $attrs;
+                $perOrderAttrs['shipping_raw'] = $this->preserveLegacySellerShippingCost(
+                    $attrs['shipping_raw'] ?? null,
+                    $existing->shipping_raw,
+                );
+
+                $row = $this->meliOrderShippingUpdateRow($perOrderAttrs);
+                $updatedCount += MeliOrder::query()
+                    ->whereKey($existing->id)
+                    ->where('meli_account_id', $meliAccountId)
+                    ->where('shipping_id', $shippingId)
+                    ->update($row);
+            }
+
+            if ($previousSnapshots !== []) {
+                $updatedOrders = MeliOrder::query()
+                    ->with('items')
+                    ->where('meli_account_id', $meliAccountId)
+                    ->whereIn('id', array_keys($previousSnapshots))
+                    ->orderBy('id')
+                    ->get();
+
+                foreach ($updatedOrders as $updatedOrder) {
+                    $this->reservationDispatcher->dispatchAfterCommit(
+                        $updatedOrder,
+                        $previousSnapshots[(int) $updatedOrder->id] ?? null,
+                    );
+                }
+            }
+
+            return $updatedCount;
+        });
+
+        return [
+            'ok' => true,
+            'http_status' => $httpStatus,
+            'rate_limited' => false,
+            'budget_exhausted' => $this->lastBudgetExhausted,
+            'touched_rows' => $touched,
+            'transitioned_to_ready_to_print' => $touched > 0 && ! $wasReadyToPrint && $isNowReadyToPrint,
+            'new_status' => $attrs['shipping_status'] ?? null,
+            'new_substatus' => $attrs['shipping_substatus'] ?? null,
+            'http_requests' => $httpUsed,
+            'error' => null,
+        ];
+    }
+
+    /**
+     * Verifica que una orden consultada individualmente pertenezca a la cuenta seleccionada.
+     */
+    protected function assertOrderBelongsToAccount(
+        User $user,
+        int $meliAccountId,
+        array $orderData,
+        string $orderId
+    ): void {
+        $expectedSellerId = trim((string) ($user->meli_id ?? ''));
+        $remoteSellerId = trim((string) data_get($orderData, 'seller.id', ''));
+
+        if ($expectedSellerId !== '' && $remoteSellerId !== '' && $remoteSellerId !== $expectedSellerId) {
+            throw new \RuntimeException(
+                "La orden {$orderId} no pertenece a la cuenta seleccionada (vendedor remoto {$remoteSellerId} != {$expectedSellerId})."
+            );
+        }
+
+        $existingAccountId = MeliOrder::query()
+            ->where('order_id', $orderId)
+            ->value('meli_account_id');
+
+        if ($existingAccountId !== null && (int) $existingAccountId !== $meliAccountId) {
+            throw new \RuntimeException(
+                "La orden {$orderId} ya pertenece localmente a otra cuenta (meli_account_id={$existingAccountId})."
+            );
+        }
     }
 
     /**
@@ -1554,37 +2111,19 @@ class MeliOrderSyncService
             return null;
         }
 
-        $response = Http::withToken($token)
-            ->timeout(30)
-            ->acceptJson()
-            ->get(
-                "https://api.mercadolibre.com/shipments/{$shippingId}"
-            );
+        $response = $this->sendMeliGet(
+            user: $user,
+            url: "https://api.mercadolibre.com/shipments/{$shippingId}",
+            meliAccountId: $resolvedAccountId,
+            timeout: 30,
+        );
 
-        if ($response->status() === 401 && $resolvedAccountId !== null) {
-            $refreshedToken = $this->refreshAccountTokenOnce($user, $resolvedAccountId);
-
-            if ($refreshedToken !== null) {
-                $response = Http::withToken($refreshedToken)
-                    ->timeout(30)
-                    ->acceptJson()
-                    ->get(
-                        "https://api.mercadolibre.com/shipments/{$shippingId}"
-                    );
-            }
-        }
-
-        if (!$response->successful()) {
-            $json = $response->json();
-            $errorCode = is_array($json)
-                ? (string) ($json['error'] ?? $json['code'] ?? $json['message'] ?? '')
-                : '';
-
+        if (! $response || ! $response->successful()) {
             Log::warning('ML shipment lookup failed', [
                 'shipping_id' => $shippingId,
-                'status' => $response->status(),
-                'meli_error_code' => $this->sanitizeMeliErrorCode($errorCode),
-                'content_type' => Str::limit(trim((string) $response->header('Content-Type', '')), 120, ''),
+                'status' => $response?->status() ?? 0,
+                'meli_error_code' => $this->extractSanitizedResponseError($response),
+                'content_type' => $response ? Str::limit(trim((string) $response->header('Content-Type', '')), 120, '') : '',
                 'user_id' => $user->id,
                 'meli_user_id' => $user->meli_id,
                 'meli_account_id' => $resolvedAccountId,
@@ -1598,6 +2137,214 @@ class MeliOrderSyncService
         return is_array($json)
             ? $json
             : null;
+    }
+
+    /**
+     * Ejecuta GET contra la API de Mercado Libre con:
+     * - Renovación proactiva de token próximo a vencer (solo cuenta propietaria)
+     * - Reintento único tras HTTP 401 con refresh de la cuenta propietaria
+     * - Reintentos acotados con Retry-After (429) y backoff exponencial (5xx / timeouts)
+     *
+     * @param  array<string, mixed>  $query
+     */
+    protected function sendMeliGet(
+        User $user,
+        string $url,
+        array $query = [],
+        ?int $meliAccountId = null,
+        int $timeout = 30,
+        ?int $maxAttempts = null,
+        bool $throwOnConnectionError = false,
+        ?int $remainingHttpBudget = null,
+        ?float $deadlineMonotonic = null
+    ): ?Response {
+        $this->lastBudgetExhausted = false;
+        $resolvedAccountId = $meliAccountId ?? $this->resolveMeliAccountId($user);
+        $maxAttempts = max(1, min(5, $maxAttempts ?? (int) config('services.meli.orders_sync_max_attempts', 3)));
+
+        $effectiveCeiling = $this->activeBudgetCeiling;
+        if ($remainingHttpBudget !== null) {
+            $callCeiling = $this->httpRequestCounter + max(0, $remainingHttpBudget);
+            $effectiveCeiling = $effectiveCeiling !== null ? min($effectiveCeiling, $callCeiling) : $callCeiling;
+        }
+
+        $effectiveDeadline = $this->activeDeadlineMonotonic;
+        if ($deadlineMonotonic !== null) {
+            $effectiveDeadline = $effectiveDeadline !== null ? min($effectiveDeadline, $deadlineMonotonic) : $deadlineMonotonic;
+        }
+
+        $hasBudget = function (int $needed = 1) use ($effectiveCeiling, $effectiveDeadline): bool {
+            if ($effectiveCeiling !== null && ($this->httpRequestCounter + $needed) > $effectiveCeiling) {
+                $this->lastBudgetExhausted = true;
+
+                return false;
+            }
+            if ($effectiveDeadline !== null && microtime(true) >= $effectiveDeadline) {
+                $this->lastBudgetExhausted = true;
+
+                return false;
+            }
+
+            return true;
+        };
+
+        // Renovación proactiva si el token ya venció o vence en <= 5 min (contabilizada en el presupuesto HTTP).
+        if ($resolvedAccountId !== null
+            && filled($user->refresh_token)
+            && $user->expires_at !== null
+            && Carbon::parse($user->expires_at)->lessThanOrEqualTo(now()->addMinutes(5))) {
+            if (! $hasBudget(1)) {
+                return null;
+            }
+            $this->refreshAccountTokenOnce($user, $resolvedAccountId);
+            if (! $hasBudget(1)) {
+                return null;
+            }
+        }
+
+        $token = trim((string) ($user->access_token ?? ''));
+        if ($token === '') {
+            return null;
+        }
+
+        $refreshedAfterUnauthorized = false;
+        $lastResponse = null;
+        $lastException = null;
+
+        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            if (! $hasBudget(1)) {
+                return $lastResponse;
+            }
+
+            $this->httpRequestCounter++;
+            $effectiveTimeout = $timeout;
+            if ($effectiveDeadline !== null) {
+                $remainingSecs = max(1, (int) floor($effectiveDeadline - microtime(true)));
+                $effectiveTimeout = min($timeout, $remainingSecs);
+            }
+
+            try {
+                $response = Http::withToken($token)
+                    ->timeout($effectiveTimeout)
+                    ->acceptJson()
+                    ->get($url, $query);
+
+                $lastResponse = $response;
+                $this->lastHttpStatus = $response->status();
+                $lastException = null;
+            } catch (ConnectionException $exception) {
+                $lastException = $exception;
+
+                if ($attempt < $maxAttempts && $hasBudget(1)) {
+                    $delay = min(8, 2 ** ($attempt - 1));
+                    if ($effectiveDeadline !== null && (microtime(true) + $delay) >= $effectiveDeadline) {
+                        $this->lastBudgetExhausted = true;
+                        break;
+                    }
+                    Sleep::sleep($delay);
+
+                    continue;
+                }
+
+                if ($throwOnConnectionError) {
+                    throw new \RuntimeException(
+                        'Error de conexión o timeout al consultar Mercado Libre.',
+                        0,
+                        $exception
+                    );
+                }
+
+                return null;
+            }
+
+            if ($response->successful()) {
+                return $response;
+            }
+
+            if ($response->status() === 401 && ! $refreshedAfterUnauthorized && $resolvedAccountId !== null) {
+                $refreshedAfterUnauthorized = true;
+                // Contabiliza el POST /oauth/token; si no hay presupuesto para refresh, no reintentar.
+                if (! $hasBudget(1)) {
+                    return $response;
+                }
+
+                $newToken = $this->refreshAccountTokenOnce($user, $resolvedAccountId);
+
+                if ($newToken !== null && $hasBudget(1)) {
+                    $token = $newToken;
+                    $attempt--;
+
+                    continue;
+                }
+
+                return $response;
+            }
+
+            if (($response->status() === 429 || $response->serverError()) && $attempt < $maxAttempts) {
+                if (! $hasBudget(1)) {
+                    return $response;
+                }
+
+                $delay = $this->retryDelaySeconds($response, $attempt);
+                if ($effectiveDeadline !== null && (microtime(true) + $delay) >= $effectiveDeadline) {
+                    $this->lastBudgetExhausted = true;
+
+                    return $response;
+                }
+
+                Sleep::sleep($delay);
+
+                continue;
+            }
+
+            return $response;
+        }
+
+        if ($lastResponse === null && $throwOnConnectionError && $lastException !== null) {
+            throw new \RuntimeException(
+                'Error de conexión o timeout al consultar Mercado Libre.',
+                0,
+                $lastException
+            );
+        }
+
+        return $lastResponse;
+    }
+
+    protected function retryDelaySeconds(Response $response, int $attempt): int
+    {
+        if ($response->status() === 429) {
+            $retryAfter = trim((string) $response->header('Retry-After'));
+
+            if (ctype_digit($retryAfter)) {
+                return min(30, max(0, (int) $retryAfter));
+            }
+
+            $retryAt = $retryAfter !== '' ? strtotime($retryAfter) : false;
+            if ($retryAt !== false) {
+                return min(30, max(0, $retryAt - time()));
+            }
+        }
+
+        return min(8, 2 ** max(0, $attempt - 1));
+    }
+
+    protected function extractSanitizedResponseError(?Response $response): string
+    {
+        if (! $response) {
+            return 'connection_error';
+        }
+
+        $json = $response->json();
+        $raw = is_array($json)
+            ? (string) ($json['error'] ?? $json['code'] ?? $json['message'] ?? '')
+            : '';
+
+        if ($raw === '') {
+            $raw = 'http_'.$response->status();
+        }
+
+        return $this->sanitizeMeliErrorCode($raw);
     }
 
     /**
@@ -1629,6 +2376,7 @@ class MeliOrderSyncService
         }
 
         try {
+            $this->httpRequestCounter++;
             $this->meliAccountApiClient->ensureFreshAccessToken($account, true);
         } catch (\Throwable $exception) {
             Log::warning('ML shipment token refresh failed', [

@@ -8,6 +8,7 @@ use App\Models\MeliOrder;
 use App\Models\User;
 use App\Services\MeliOrderSyncService;
 use App\Services\MercadoLibre\MeliAccountAccessService;
+use App\Services\MercadoLibre\MeliBusinessDayWindow;
 use App\Services\MercadoLibre\Orders\MeliAgreedDeliveryMessagingService;
 use App\Support\AmsMarcaPedidos;
 use Carbon\Carbon;
@@ -50,8 +51,11 @@ class AmsPedidosController extends Controller
             $deliveryType = 'all';
         }
 
+        $dayWindow = MeliBusinessDayWindow::forBusinessDate($fechaSeleccionada, $this->colectaBusinessTimezone());
+
         $query = $this->basePedidosQuery(true, $selectedAccountId ?: null)
-            ->whereDate('o.created_at', $fechaSeleccionada);
+            ->where('o.created_at', '>=', $dayWindow['start_utc']->format('Y-m-d H:i:s'))
+            ->where('o.created_at', '<', $dayWindow['end_exclusive_utc']->format('Y-m-d H:i:s'));
 
         if ($selectedAccountId === null) {
             $accountIds = $accounts->pluck('id')->map(fn ($id): int => (int) $id)->all();
@@ -255,11 +259,11 @@ class AmsPedidosController extends Controller
         $effectiveSubstatus =
             $this->sqlEffectiveShippingSubstatus();
 
+        $dayWindow = MeliBusinessDayWindow::forBusinessDate($fechaSeleccionada, $this->colectaBusinessTimezone());
+
         return $this->basePedidosQuery(false)
-            ->whereDate(
-                'o.created_at',
-                $fechaSeleccionada
-            )
+            ->where('o.created_at', '>=', $dayWindow['start_utc']->format('Y-m-d H:i:s'))
+            ->where('o.created_at', '<', $dayWindow['end_exclusive_utc']->format('Y-m-d H:i:s'))
             ->where(function ($query) {
                 $query
                     ->whereRaw(
