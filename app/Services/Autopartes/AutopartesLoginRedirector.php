@@ -67,6 +67,8 @@ class AutopartesLoginRedirector
         'autopartes.sales.index' => [BranchCatalogAccess::SALES_VIEW],
         'autopartes.reports.index' => [BranchCatalogAccess::REPORTS_VIEW],
         'autopartes.reports.export' => [BranchCatalogAccess::REPORTS_EXPORT],
+        'autopartes.meli.index' => [BranchCatalogAccess::MELI_VIEW, BranchCatalogAccess::MELI_EDIT],
+        'autopartes.meli.edit' => [BranchCatalogAccess::MELI_VIEW, BranchCatalogAccess::MELI_EDIT],
     ];
 
     /**
@@ -90,6 +92,7 @@ class AutopartesLoginRedirector
         'autopartes.reports.index' => [BranchCatalogAccess::REPORTS_VIEW],
         'autopartes.movements.index' => [BranchCatalogAccess::MOVEMENTS_VIEW],
         'autopartes.imports.index' => [BranchCatalogAccess::IMPORT],
+        'autopartes.meli.index' => [BranchCatalogAccess::MELI_VIEW, BranchCatalogAccess::MELI_EDIT],
     ];
 
     public function __construct(
@@ -193,10 +196,12 @@ class AutopartesLoginRedirector
                 : (bool) config('autopartes.pos.fiscal_policy_validated_by_default', false);
 
             $code = $branchModel->code;
+            $meliPanelEnabled = $this->isMeliPanelEnabled();
 
             return [
                 'branch' => $branchModel->only(['code', 'name']),
                 'capabilities' => $capabilities,
+                'meli_panel_enabled' => $meliPanelEnabled,
                 'pos_policy' => [
                     'pos_sales_enabled' => $posSalesEnabled,
                     'fiscal_policy_validated' => $fiscalPolicyValidated,
@@ -208,6 +213,7 @@ class AutopartesLoginRedirector
                     'receipts' => route('autopartes.receipts.index', $code, false),
                     'movements' => route('autopartes.movements.index', $code, false),
                     'pos' => route('autopartes.pos.index', $code, false),
+                    'meli' => route('autopartes.meli.index', $code, false),
                     'sales' => route('autopartes.sales.index', $code, false),
                     'prices' => route('autopartes.prices.index', $code, false),
                     'discounts' => route('autopartes.discounts.index', $code, false),
@@ -235,6 +241,9 @@ class AutopartesLoginRedirector
     public function landingUrlForBranch(AutomotiveBranch $branch, array $capabilities, bool $absolute = true): ?string
     {
         foreach (self::LANDING_ROUTE_TABLE as $routeName => $acceptedCapabilities) {
+            if ($routeName === 'autopartes.meli.index' && ! $this->isMeliPanelEnabled()) {
+                continue;
+            }
             foreach ($acceptedCapabilities as $capability) {
                 if (in_array($capability, $capabilities, true)) {
                     return route($routeName, $branch->code, $absolute);
@@ -243,6 +252,12 @@ class AutopartesLoginRedirector
         }
 
         return null;
+    }
+
+    private function isMeliPanelEnabled(): bool
+    {
+        return (bool) config('autopartes.meli.enabled', false)
+            && ! (bool) config('autopartes.block_external_channels', false);
     }
 
     /**

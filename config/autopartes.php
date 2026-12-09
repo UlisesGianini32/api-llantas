@@ -33,4 +33,19 @@ return [
         'supported_thermal_widths' => ['58mm', '80mm'],
         'letter_dimensions_mm' => ['width' => 216, 'height' => 279],
     ],
+
+    // Autopartes Mercado Libre (Fase 1+): todos los controles deshabilitados por defecto ($0 USD en IA).
+    'meli' => [
+        'enabled' => filter_var(env('AUTOPARTES_MELI_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'ai_enabled' => filter_var(env('AUTOPARTES_AI_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'ai_provider' => (string) env('AUTOPARTES_AI_PROVIDER', 'groq'),
+        'ai_groq_model' => (string) env('AUTOPARTES_AI_GROQ_MODEL', 'openai/gpt-oss-120b'),
+        'ai_allow_paid_providers' => filter_var(env('AUTOPARTES_AI_ALLOW_PAID_PROVIDERS', false), FILTER_VALIDATE_BOOLEAN),
+        'ai_batch_size' => max(1, min(20, (int) env('AUTOPARTES_AI_BATCH_SIZE', 5))),
+        'chatgpt_bridge_enabled' => filter_var(env('AUTOPARTES_AI_CHATGPT_BRIDGE_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'media_enabled' => filter_var(env('AUTOPARTES_MELI_MEDIA_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'publish_enabled' => filter_var(env('AUTOPARTES_MELI_PUBLISH_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'bulk_publish_enabled' => filter_var(env('AUTOPARTES_MELI_BULK_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'pilot_codes' => array_values(array_filter(array_map('trim', explode(',', (string) env('AUTOPARTES_MELI_PILOT_CODES', 'PH5536,PH5526,R-836'))))),
+    ],
 ];

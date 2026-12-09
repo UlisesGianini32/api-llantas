@@ -4,6 +4,7 @@ use App\Http\Controllers\Autopartes\CatalogController;
 use App\Http\Controllers\Autopartes\DiscountController;
 use App\Http\Controllers\Autopartes\ImportController;
 use App\Http\Controllers\Autopartes\InventoryController;
+use App\Http\Controllers\Autopartes\MeliController;
 use App\Http\Controllers\Autopartes\MovementController;
 use App\Http\Controllers\Autopartes\PosController;
 use App\Http\Controllers\Autopartes\PriceController;
@@ -89,4 +90,9 @@ Route::middleware(['auth', RequireAutopartesEnabled::class])->prefix('autopartes
     // Reportes por vendedor y exportación CSV autorizada
     Route::get('/reportes', [ReportController::class, 'index'])->name('reports.index');
     Route::get('/reportes/exportar', [ReportController::class, 'exportCsv'])->name('reports.export');
+
+    // Fase 1: Panel comercial de Autopartes Mercado Libre (feature-flagged, aislado)
+    Route::get('/mercado-libre', [MeliController::class, 'index'])->name('meli.index');
+    Route::get('/mercado-libre/{part}/editar', [MeliController::class, 'edit'])->name('meli.edit');
+    Route::put('/mercado-libre/{part}', [MeliController::class, 'update'])->name('meli.update');
 });

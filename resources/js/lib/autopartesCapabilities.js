@@ -27,6 +27,8 @@ export const AUTOPARTES_CAPABILITIES = Object.freeze({
     SALES_RETURN: 'automotive.sales.return',
     REPORTS_VIEW: 'automotive.reports.view',
     REPORTS_EXPORT: 'automotive.reports.export',
+    MELI_VIEW: 'automotive.meli.view',
+    MELI_EDIT: 'automotive.meli.edit',
 })
 
 export function hasCapability(capabilities, requiredCapability) {
@@ -143,6 +145,14 @@ export function getAutopartesNavigationSections(branch, capabilities, autopartes
             href: routes.movements || `${base}/movimientos`,
             enabled: true,
             show: hasCapability(capabilities, C.MOVEMENTS_VIEW),
+        },
+        {
+            key: 'meli',
+            label: 'Mercado Libre',
+            href: routes.meli || `${base}/mercado-libre`,
+            enabled: true,
+            badge: 'Fase 1',
+            show: Boolean(autopartesNav?.meli_panel_enabled) && hasAnyCapability(capabilities, C.MELI_VIEW, C.MELI_EDIT),
         },
     ].filter(item => item.show)
 

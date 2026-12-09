@@ -60,6 +60,10 @@ final class BranchCatalogAccess
 
     public const REPORTS_EXPORT = 'automotive.reports.export';
 
+    public const MELI_VIEW = 'automotive.meli.view';
+
+    public const MELI_EDIT = 'automotive.meli.edit';
+
     public const ALL_CAPABILITIES = [
         self::CATALOG_VIEW,
         self::STOCK_VIEW,
@@ -85,6 +89,8 @@ final class BranchCatalogAccess
         self::SALES_RETURN,
         self::REPORTS_VIEW,
         self::REPORTS_EXPORT,
+        self::MELI_VIEW,
+        self::MELI_EDIT,
     ];
 
     public function allows(User $user, AutomotiveBranch $branch, string $catalog, string $capability): bool
