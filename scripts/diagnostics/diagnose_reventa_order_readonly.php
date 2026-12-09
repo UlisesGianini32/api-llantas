@@ -4,7 +4,7 @@
 declare(strict_types=1);
 
 /**
- * PASO 5.5.3 — Hallazgo H6: Diagnóstico READ-ONLY para un único pedido REVENTA de Mercado Libre.
+ * PASO 5.5.4 — Hallazgo H6: Diagnóstico READ-ONLY endurecido para un único pedido REVENTA de Mercado Libre.
  *
  * Uso en producción (fuera de httpdocs, sin desplegar ni modificar producción):
  *   /opt/plesk/php/8.4/bin/php /tmp/diagnose_reventa_order_readonly.php \
@@ -12,6 +12,7 @@ declare(strict_types=1);
  *     --order-id=2000020071514656 \
  *     --account-id=1 \
  *     --shipping-id=48766992061 \
+ *     --max-seconds=30 \
  *     --output=/tmp/diagnostico_h6_reventa_2000020071514656.json
  *
  * También puede ejecutarse solo sobre BD local (sin HTTP) con --skip-api.
@@ -19,7 +20,10 @@ declare(strict_types=1);
  * GARANTÍAS DE SEGURIDAD:
  * - Exclusivamente SELECT en BD y solicitudes HTTP GET contra api.mercadolibre.com.
  * - CERO escrituras en BD, CERO renovación de tokens OAuth, CERO limpieza de caché, CERO POST/PUT/DELETE.
- * - Tope estricto de 6 solicitudes HTTP GET para este único pedido.
+ * - Tope estricto de 6 solicitudes HTTP GET y límite de tiempo wall-clock (--max-seconds, máx. 60s).
+ * - Detención inmediata ante HTTP 429 (sin reintentos) registrando Retry-After.
+ * - Validación estricta de pertenencia del pedido (seller.id == meli_accounts.meli_user_id) y
+ *   del envío (shipping_id == order.shipping.id y sender_id == meli_user_id) antes de consultar endpoints subsecuentes.
  * - Redacción estricta de PII (sin nombres, correos, teléfonos, domicilios, RFC ni tokens).
  * - Si se usa --output, exige ruta fuera de httpdocs y crea el archivo con umask(0077) + fopen('xb').
  */
@@ -68,18 +72,39 @@ final class ReventaOrderReadOnlyDiagnostic
 
     private int $httpCount = 0;
 
+    private int $maxSeconds;
+
+    private float $startedAt = 0.0;
+
+    private bool $rateLimited = false;
+
+    private ?string $retryAfter = null;
+
+    private bool $timeoutReached = false;
+
+    private ?string $haltedReason = null;
+
     /** @var list<array<string, mixed>> */
     private array $httpAudit = [];
 
-    /** @var callable(string, array<string, string>, int): array{status:int|null,body:string,error:?string} */
+    /** @var callable(string, array<string, string>, int): array{status:int|null,body:string,error:?string,retry_after?:?string} */
     private $httpTransport;
 
+    /** @var callable(): float */
+    private $clock;
+
     /**
-     * @param  callable(string, array<string, string>, int): array{status:int|null,body:string,error:?string}|null  $httpTransport
+     * @param  callable(string, array<string, string>, int): array{status:int|null,body:string,error:?string,retry_after?:?string}|null  $httpTransport
+     * @param  callable(): float|null  $clock
      */
-    public function __construct(?callable $httpTransport = null)
-    {
+    public function __construct(
+        ?callable $httpTransport = null,
+        int $maxSeconds = 30,
+        ?callable $clock = null,
+    ) {
         $this->httpTransport = $httpTransport ?? [self::class, 'defaultCurlGet'];
+        $this->maxSeconds = max(5, min(60, $maxSeconds));
+        $this->clock = $clock ?? static fn (): float => microtime(true);
     }
 
     /**
@@ -125,7 +150,16 @@ final class ReventaOrderReadOnlyDiagnostic
         ?string $accessToken,
         bool $skipApi,
         array $localData,
+        ?string $expectedSellerUserId = null,
     ): array {
+        $this->startedAt = ($this->clock)();
+        $this->httpCount = 0;
+        $this->rateLimited = false;
+        $this->retryAfter = null;
+        $this->timeoutReached = false;
+        $this->haltedReason = null;
+        $this->httpAudit = [];
+
         $api = [
             'skipped' => $skipApi,
             'order' => null,
@@ -136,10 +170,40 @@ final class ReventaOrderReadOnlyDiagnostic
             'item' => null,
         ];
 
-        $resolvedShippingId = $this->firstNonEmpty([
-            $shippingId,
+        $ownershipChecks = [
+            'expected_account_id' => $accountId,
+            'expected_seller_user_id_present' => $expectedSellerUserId !== null && trim($expectedSellerUserId) !== '',
+            'local_order_account_verified' => null,
+            'api_order_seller_verified' => null,
+            'api_shipping_belongs_to_order' => null,
+            'api_shipment_sender_verified' => null,
+        ];
+
+        // 0) Validar pertenencia local del pedido a la cuenta autorizada (si existe en BD local)
+        $localOrderAccountId = $localData['order']['meli_account_id'] ?? null;
+        if (($localData['order_found'] ?? false) === true && $localOrderAccountId !== null) {
+            if ((int) $localOrderAccountId !== $accountId) {
+                $ownershipChecks['local_order_account_verified'] = false;
+                $this->haltedReason = 'local_order_account_mismatch';
+            } else {
+                $ownershipChecks['local_order_account_verified'] = true;
+            }
+        }
+
+        $localShippingId = $this->firstNonEmpty([
             $localData['order']['shipping_id'] ?? null,
             $localData['order']['raw_sanitized']['shipping']['id'] ?? null,
+        ]);
+
+        // Validar coherencia entre --shipping-id y shipping_id de BD local si ambos existen
+        if ($this->haltedReason === null && $shippingId !== null && trim($shippingId) !== '' && $localShippingId !== null && trim($shippingId) !== $localShippingId) {
+            $ownershipChecks['api_shipping_belongs_to_order'] = false;
+            $this->haltedReason = 'shipping_id_mismatch_with_local_order';
+        }
+
+        $resolvedShippingId = $this->firstNonEmpty([
+            $shippingId,
+            $localShippingId,
         ]);
 
         $resolvedItemId = $this->firstNonEmpty([
@@ -147,74 +211,129 @@ final class ReventaOrderReadOnlyDiagnostic
             $localData['order']['raw_sanitized']['order_items'][0]['item']['id'] ?? null,
         ]);
 
-        if (! $skipApi && $accessToken !== null && trim($accessToken) !== '') {
+        if ($this->haltedReason === null && ! $skipApi && $accessToken !== null && trim($accessToken) !== '') {
             // 1) GET /orders/{order_id}
             $orderRes = $this->getJson("/orders/{$orderId}", [], $accessToken);
+            $orderJson = (in_array($orderRes['status'], [200, 206], true) && is_array($orderRes['json']))
+                ? $orderRes['json']
+                : null;
+
+            // Verificar pertenencia del pedido a la cuenta autorizada (seller.id == meli_user_id)
+            if ($this->haltedReason === null && $orderJson !== null && $expectedSellerUserId !== null && trim($expectedSellerUserId) !== '') {
+                $apiSellerId = isset($orderJson['seller']['id']) && is_scalar($orderJson['seller']['id'])
+                    ? trim((string) $orderJson['seller']['id'])
+                    : null;
+
+                if ($apiSellerId === null || $apiSellerId === '') {
+                    $ownershipChecks['api_order_seller_verified'] = false;
+                    $this->haltedReason = 'api_order_seller_id_missing';
+                    $orderJson = null;
+                } elseif ($apiSellerId !== trim($expectedSellerUserId)) {
+                    $ownershipChecks['api_order_seller_verified'] = false;
+                    $this->haltedReason = 'api_order_seller_mismatch';
+                    $orderJson = null;
+                } else {
+                    $ownershipChecks['api_order_seller_verified'] = true;
+                }
+            }
+
             $api['order'] = [
                 'http_status' => $orderRes['status'],
                 'error' => $orderRes['error'],
-                'sanitized' => is_array($orderRes['json']) ? self::sanitizeOrderPayload($orderRes['json']) : null,
+                'sanitized' => $orderJson !== null ? self::sanitizeOrderPayload($orderJson) : null,
             ];
 
-            if (is_array($orderRes['json'])) {
-                $resolvedShippingId = $this->firstNonEmpty([
-                    $resolvedShippingId,
-                    isset($orderRes['json']['shipping']['id']) ? (string) $orderRes['json']['shipping']['id'] : null,
-                ]);
+            if ($this->canContinue() && $orderJson !== null) {
+                $apiOrderShippingId = isset($orderJson['shipping']['id']) && is_scalar($orderJson['shipping']['id'])
+                    ? trim((string) $orderJson['shipping']['id'])
+                    : null;
+
+                if ($resolvedShippingId !== null && $apiOrderShippingId !== null && $apiOrderShippingId !== '' && $resolvedShippingId !== $apiOrderShippingId) {
+                    $ownershipChecks['api_shipping_belongs_to_order'] = false;
+                    $this->haltedReason = 'shipping_id_mismatch_with_api_order';
+                } elseif ($apiOrderShippingId !== null && $apiOrderShippingId !== '') {
+                    $resolvedShippingId = $apiOrderShippingId;
+                    $ownershipChecks['api_shipping_belongs_to_order'] = true;
+                }
+
                 $resolvedItemId = $this->firstNonEmpty([
                     $resolvedItemId,
-                    isset($orderRes['json']['order_items'][0]['item']['id']) ? (string) $orderRes['json']['order_items'][0]['item']['id'] : null,
+                    isset($orderJson['order_items'][0]['item']['id']) ? (string) $orderJson['order_items'][0]['item']['id'] : null,
                 ]);
             }
 
             // 2) GET /orders/{order_id}/billing_info (solo estructura no-PII)
-            $billingInfoRes = $this->getJson("/orders/{$orderId}/billing_info", [], $accessToken);
-            $api['billing_info'] = [
-                'http_status' => $billingInfoRes['status'],
-                'error' => $billingInfoRes['error'],
-                'sanitized' => is_array($billingInfoRes['json']) ? self::sanitizeBillingInfoPayload($billingInfoRes['json']) : null,
-            ];
+            if ($this->canContinue()) {
+                $billingInfoRes = $this->getJson("/orders/{$orderId}/billing_info", [], $accessToken);
+                $api['billing_info'] = [
+                    'http_status' => $billingInfoRes['status'],
+                    'error' => $billingInfoRes['error'],
+                    'sanitized' => is_array($billingInfoRes['json']) ? self::sanitizeBillingInfoPayload($billingInfoRes['json']) : null,
+                ];
+            }
 
             // 3) GET /shipments/{shipping_id} (X-Format-New: true)
-            if ($resolvedShippingId !== null) {
+            if ($this->canContinue() && $resolvedShippingId !== null) {
                 $shipRes = $this->getJson(
                     '/shipments/'.rawurlencode($resolvedShippingId),
                     ['X-Format-New' => 'true'],
                     $accessToken
                 );
+                $shipJson = is_array($shipRes['json']) ? $shipRes['json'] : null;
+
+                // Verificar que sender_id del envío coincida con la cuenta autorizada (si está presente)
+                if ($shipJson !== null && $expectedSellerUserId !== null && trim($expectedSellerUserId) !== '') {
+                    $apiSenderId = isset($shipJson['sender_id']) && is_scalar($shipJson['sender_id'])
+                        ? trim((string) $shipJson['sender_id'])
+                        : null;
+                    if ($apiSenderId !== null && $apiSenderId !== '') {
+                        if ($apiSenderId !== trim($expectedSellerUserId)) {
+                            $ownershipChecks['api_shipment_sender_verified'] = false;
+                            $this->haltedReason = 'api_shipment_sender_mismatch';
+                            $shipJson = null;
+                        } else {
+                            $ownershipChecks['api_shipment_sender_verified'] = true;
+                        }
+                    }
+                }
+
                 $api['shipment'] = [
                     'http_status' => $shipRes['status'],
                     'error' => $shipRes['error'],
-                    'sanitized' => is_array($shipRes['json']) ? self::sanitizeShipmentPayload($shipRes['json']) : null,
+                    'sanitized' => $shipJson !== null ? self::sanitizeShipmentPayload($shipJson) : null,
                 ];
 
                 // 4) GET /shipments/{shipping_id}/costs (X-Format-New: true)
-                $shipCostsRes = $this->getJson(
-                    '/shipments/'.rawurlencode($resolvedShippingId).'/costs',
-                    ['X-Format-New' => 'true'],
-                    $accessToken
-                );
-                $api['shipment_costs'] = [
-                    'http_status' => $shipCostsRes['status'],
-                    'error' => $shipCostsRes['error'],
-                    'sanitized' => is_array($shipCostsRes['json']) ? self::sanitizeShipmentCostsPayload($shipCostsRes['json']) : null,
-                ];
+                if ($this->canContinue()) {
+                    $shipCostsRes = $this->getJson(
+                        '/shipments/'.rawurlencode($resolvedShippingId).'/costs',
+                        ['X-Format-New' => 'true'],
+                        $accessToken
+                    );
+                    $api['shipment_costs'] = [
+                        'http_status' => $shipCostsRes['status'],
+                        'error' => $shipCostsRes['error'],
+                        'sanitized' => is_array($shipCostsRes['json']) ? self::sanitizeShipmentCostsPayload($shipCostsRes['json']) : null,
+                    ];
+                }
             }
 
             // 5) GET /billing/integration/group/ML/order/details?order_ids={order_id}
-            $billingDetailsRes = $this->getJson(
-                '/billing/integration/group/ML/order/details?order_ids='.rawurlencode($orderId),
-                [],
-                $accessToken
-            );
-            $api['billing_order_details'] = [
-                'http_status' => $billingDetailsRes['status'],
-                'error' => $billingDetailsRes['error'],
-                'sanitized' => is_array($billingDetailsRes['json']) ? self::sanitizeBillingOrderDetailsPayload($billingDetailsRes['json']) : null,
-            ];
+            if ($this->canContinue()) {
+                $billingDetailsRes = $this->getJson(
+                    '/billing/integration/group/ML/order/details?order_ids='.rawurlencode($orderId),
+                    [],
+                    $accessToken
+                );
+                $api['billing_order_details'] = [
+                    'http_status' => $billingDetailsRes['status'],
+                    'error' => $billingDetailsRes['error'],
+                    'sanitized' => is_array($billingDetailsRes['json']) ? self::sanitizeBillingOrderDetailsPayload($billingDetailsRes['json']) : null,
+                ];
+            }
 
             // 6) GET /items/{item_id} (para contrastar precio publicado vs importe de orden)
-            if ($resolvedItemId !== null) {
+            if ($this->canContinue() && $resolvedItemId !== null) {
                 $itemRes = $this->getJson(
                     '/items/'.rawurlencode($resolvedItemId),
                     [],
@@ -231,7 +350,7 @@ final class ReventaOrderReadOnlyDiagnostic
         $analysis = self::buildEvidenceSummary($localData, $api);
 
         return [
-            'diagnostic_version' => 'H6-PASO-5.5.3-v1',
+            'diagnostic_version' => 'H6-PASO-5.5.4-v2',
             'observed_at' => gmdate('c'),
             'read_only_guaranteed' => true,
             'target' => [
@@ -240,11 +359,39 @@ final class ReventaOrderReadOnlyDiagnostic
                 'shipping_id' => $resolvedShippingId,
                 'item_id' => $resolvedItemId,
             ],
+            'safety_audit' => [
+                'max_http_requests' => self::MAX_HTTP_REQUESTS,
+                'http_requests_executed' => $this->httpCount,
+                'max_seconds' => $this->maxSeconds,
+                'elapsed_seconds' => round(max(0.0, ($this->clock)() - $this->startedAt), 3),
+                'rate_limited_429' => $this->rateLimited,
+                'retry_after' => $this->retryAfter,
+                'timeout_reached' => $this->timeoutReached,
+                'halted_reason' => $this->haltedReason,
+                'ownership_checks' => $ownershipChecks,
+            ],
             'local_db' => $localData,
             'ml_api' => $api,
             'evidence_summary' => $analysis,
             'http_audit' => $this->httpAudit,
         ];
+    }
+
+    private function canContinue(): bool
+    {
+        if ($this->rateLimited || $this->timeoutReached || $this->haltedReason !== null) {
+            return false;
+        }
+
+        $elapsed = ($this->clock)() - $this->startedAt;
+        if ($elapsed >= $this->maxSeconds) {
+            $this->timeoutReached = true;
+            $this->haltedReason = 'max_seconds_reached';
+
+            return false;
+        }
+
+        return $this->httpCount < self::MAX_HTTP_REQUESTS;
     }
 
     /**
@@ -253,8 +400,8 @@ final class ReventaOrderReadOnlyDiagnostic
      */
     private function getJson(string $pathAndQuery, array $extraHeaders, string $accessToken): array
     {
-        if ($this->httpCount >= self::MAX_HTTP_REQUESTS) {
-            return ['status' => null, 'json' => null, 'error' => 'HTTP budget reached ('.self::MAX_HTTP_REQUESTS.')'];
+        if (! $this->canContinue()) {
+            return ['status' => null, 'json' => null, 'error' => $this->haltedReason ?? 'HTTP budget reached'];
         }
 
         $url = 'https://'.self::ALLOWED_HOST.$pathAndQuery;
@@ -263,20 +410,36 @@ final class ReventaOrderReadOnlyDiagnostic
             return ['status' => null, 'json' => null, 'error' => 'Host blocked'];
         }
 
+        $remainingSeconds = max(1, (int) floor($this->maxSeconds - (($this->clock)() - $this->startedAt)));
+        $requestTimeout = min(15, $remainingSeconds);
+
         $headers = array_merge([
             'Authorization' => 'Bearer '.$accessToken,
             'Accept' => 'application/json',
         ], $extraHeaders);
 
         $this->httpCount++;
-        $started = microtime(true);
-        $res = ($this->httpTransport)($url, $headers, 15);
-        $elapsedMs = (int) round((microtime(true) - $started) * 1000);
+        $started = ($this->clock)();
+        $res = ($this->httpTransport)($url, $headers, $requestTimeout);
+        $elapsedMs = (int) round(max(0.0, (($this->clock)() - $started) * 1000));
+
+        $status = $res['status'];
+        $retryAfter = self::sanitizeRetryAfter($res['retry_after'] ?? null);
+
+        if ($status === 429) {
+            $this->rateLimited = true;
+            $this->retryAfter = $retryAfter;
+            $this->haltedReason = 'http_429_rate_limit';
+        } elseif ((($this->clock)() - $this->startedAt) >= $this->maxSeconds) {
+            $this->timeoutReached = true;
+            $this->haltedReason ??= 'max_seconds_reached';
+        }
 
         $this->httpAudit[] = [
             'method' => 'GET',
             'path' => $pathAndQuery,
-            'status' => $res['status'],
+            'status' => $status,
+            'retry_after' => $retryAfter,
             'elapsed_ms' => $elapsedMs,
             'error' => $res['error'],
         ];
@@ -287,21 +450,34 @@ final class ReventaOrderReadOnlyDiagnostic
         }
 
         return [
-            'status' => $res['status'],
+            'status' => $status,
             'json' => $decoded,
             'error' => $res['error'],
         ];
     }
 
+    public static function sanitizeRetryAfter(?string $raw): ?string
+    {
+        if ($raw === null) {
+            return null;
+        }
+        $clean = trim($raw);
+        if ($clean === '' || strlen($clean) > 64) {
+            return null;
+        }
+
+        return preg_replace('/[^A-Za-z0-9,: \-]/', '', $clean) ?: null;
+    }
+
     /**
      * @param  array<string, string>  $headers
-     * @return array{status:int|null,body:string,error:?string}
+     * @return array{status:int|null,body:string,error:?string,retry_after:?string}
      */
     public static function defaultCurlGet(string $url, array $headers, int $timeoutSeconds): array
     {
         $ch = curl_init($url);
         if ($ch === false) {
-            return ['status' => null, 'body' => '', 'error' => 'curl_init failed'];
+            return ['status' => null, 'body' => '', 'error' => 'curl_init failed', 'retry_after' => null];
         }
 
         $headerLines = [];
@@ -309,13 +485,23 @@ final class ReventaOrderReadOnlyDiagnostic
             $headerLines[] = "{$k}: {$v}";
         }
 
+        $retryAfter = null;
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_HTTPGET => true,
             CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_TIMEOUT => $timeoutSeconds,
-            CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_TIMEOUT => max(1, $timeoutSeconds),
+            CURLOPT_CONNECTTIMEOUT => min(8, max(1, $timeoutSeconds)),
             CURLOPT_HTTPHEADER => $headerLines,
+            CURLOPT_HEADERFUNCTION => static function ($curl, string $headerLine) use (&$retryAfter): int {
+                $len = strlen($headerLine);
+                $parts = explode(':', $headerLine, 2);
+                if (count($parts) === 2 && strtolower(trim($parts[0])) === 'retry-after') {
+                    $retryAfter = trim($parts[1]);
+                }
+
+                return $len;
+            },
         ]);
 
         $body = curl_exec($ch);
@@ -324,10 +510,20 @@ final class ReventaOrderReadOnlyDiagnostic
         curl_close($ch);
 
         if ($body === false) {
-            return ['status' => $status > 0 ? $status : null, 'body' => '', 'error' => $err !== '' ? $err : 'curl_exec failed'];
+            return [
+                'status' => $status > 0 ? $status : null,
+                'body' => '',
+                'error' => $err !== '' ? $err : 'curl_exec failed',
+                'retry_after' => $retryAfter,
+            ];
         }
 
-        return ['status' => $status > 0 ? $status : null, 'body' => (string) $body, 'error' => null];
+        return [
+            'status' => $status > 0 ? $status : null,
+            'body' => (string) $body,
+            'error' => null,
+            'retry_after' => $retryAfter,
+        ];
     }
 
     /**
@@ -675,6 +871,7 @@ if (PHP_SAPI === 'cli' && isset($_SERVER['SCRIPT_FILENAME']) && realpath($_SERVE
         'order-id::',
         'account-id::',
         'shipping-id::',
+        'max-seconds::',
         'output::',
         'skip-api',
     ]);
@@ -683,6 +880,7 @@ if (PHP_SAPI === 'cli' && isset($_SERVER['SCRIPT_FILENAME']) && realpath($_SERVE
     $orderId = isset($opts['order-id']) && trim((string) $opts['order-id']) !== '' ? trim((string) $opts['order-id']) : '2000020071514656';
     $accountId = isset($opts['account-id']) && ctype_digit((string) $opts['account-id']) ? (int) $opts['account-id'] : 1;
     $shippingId = isset($opts['shipping-id']) && trim((string) $opts['shipping-id']) !== '' ? trim((string) $opts['shipping-id']) : null;
+    $maxSeconds = isset($opts['max-seconds']) && ctype_digit((string) $opts['max-seconds']) ? (int) $opts['max-seconds'] : 30;
     $outputPath = isset($opts['output']) ? trim((string) $opts['output']) : null;
     $skipApi = array_key_exists('skip-api', $opts);
 
@@ -707,10 +905,9 @@ if (PHP_SAPI === 'cli' && isset($_SERVER['SCRIPT_FILENAME']) && realpath($_SERVE
     $db = \Illuminate\Support\Facades\DB::class;
     $schema = \Illuminate\Support\Facades\Schema::class;
 
-    // 1) Lectura estrictamente SELECT de BD local
+    // 1) Lectura estrictamente SELECT de BD local (buscando por order_id para validar pertenencia de cuenta)
     $orderModel = \App\Models\MeliOrder::query()
         ->where('order_id', $orderId)
-        ->when($accountId > 0, fn ($q) => $q->where('meli_account_id', $accountId))
         ->first();
 
     $localData = [
@@ -755,56 +952,60 @@ if (PHP_SAPI === 'cli' && isset($_SERVER['SCRIPT_FILENAME']) && realpath($_SERVE
             'shipping_raw_sanitized' => $shipRaw !== [] ? ReventaOrderReadOnlyDiagnostic::sanitizeShipmentPayload($shipRaw) : null,
         ];
 
-        $localData['items'] = $db::table('meli_order_items')
-            ->where('meli_order_id', $orderModel->id)
-            ->get(['id', 'item_id', 'sku', 'title', 'quantity', 'unit_price'])
-            ->map(static fn ($r) => (array) $r)
-            ->all();
-
-        if ($schema::hasTable('financial_source_events')) {
-            $localData['financial_events'] = $db::table('financial_source_events')
-                ->where(function ($q) use ($orderModel, $orderId): void {
-                    $q->where('meli_order_id', $orderModel->id)
-                        ->orWhere('order_id', $orderId);
-                })
-                ->orderBy('id')
-                ->get([
-                    'id',
-                    'source',
-                    'event_role',
-                    'event_category',
-                    'movement_type',
-                    'movement_subtype',
-                    'amount_cents',
-                    'raw_amount_cents',
-                    'currency_id',
-                    'event_date',
-                    'accounting_period',
-                    'reconciliation_status',
-                    'payload',
-                ])
-                ->map(static function ($r): array {
-                    $arr = (array) $r;
-                    if (is_string($arr['payload'] ?? null)) {
-                        $decoded = json_decode($arr['payload'], true);
-                        $arr['payload'] = is_array($decoded) ? ReventaOrderReadOnlyDiagnostic::stripPiiRecursive($decoded) : null;
-                    }
-
-                    return $arr;
-                })
-                ->all();
-        }
-
-        if ($schema::hasTable('meli_order_financial_reconciliations')) {
-            $rec = $db::table('meli_order_financial_reconciliations')
+        if ((int) ($orderModel->meli_account_id ?? 0) === $accountId) {
+            $localData['items'] = $db::table('meli_order_items')
                 ->where('meli_order_id', $orderModel->id)
-                ->first();
-            if ($rec !== null) {
-                $recArr = (array) $rec;
-                if (is_string($recArr['summary_meta'] ?? null)) {
-                    $recArr['summary_meta'] = json_decode($recArr['summary_meta'], true);
+                ->get(['id', 'item_id', 'sku', 'title', 'quantity', 'unit_price'])
+                ->map(static fn ($r) => (array) $r)
+                ->all();
+
+            if ($schema::hasTable('financial_source_events')) {
+                $localData['financial_events'] = $db::table('financial_source_events')
+                    ->where('meli_account_id', $accountId)
+                    ->where(function ($q) use ($orderModel, $orderId): void {
+                        $q->where('meli_order_id', $orderModel->id)
+                            ->orWhere('order_id', $orderId);
+                    })
+                    ->orderBy('id')
+                    ->get([
+                        'id',
+                        'source',
+                        'event_role',
+                        'event_category',
+                        'movement_type',
+                        'movement_subtype',
+                        'amount_cents',
+                        'raw_amount_cents',
+                        'currency_id',
+                        'event_date',
+                        'accounting_period',
+                        'reconciliation_status',
+                        'payload',
+                    ])
+                    ->map(static function ($r): array {
+                        $arr = (array) $r;
+                        if (is_string($arr['payload'] ?? null)) {
+                            $decoded = json_decode($arr['payload'], true);
+                            $arr['payload'] = is_array($decoded) ? ReventaOrderReadOnlyDiagnostic::stripPiiRecursive($decoded) : null;
+                        }
+
+                        return $arr;
+                    })
+                    ->all();
+            }
+
+            if ($schema::hasTable('meli_order_financial_reconciliations')) {
+                $rec = $db::table('meli_order_financial_reconciliations')
+                    ->where('meli_account_id', $accountId)
+                    ->where('meli_order_id', $orderModel->id)
+                    ->first();
+                if ($rec !== null) {
+                    $recArr = (array) $rec;
+                    if (is_string($recArr['summary_meta'] ?? null)) {
+                        $recArr['summary_meta'] = json_decode($recArr['summary_meta'], true);
+                    }
+                    $localData['reconciliation'] = $recArr;
                 }
-                $localData['reconciliation'] = $recArr;
             }
         }
     }
@@ -816,23 +1017,27 @@ if (PHP_SAPI === 'cli' && isset($_SERVER['SCRIPT_FILENAME']) && realpath($_SERVE
         $localData['tax_profile'] = $tp !== null ? (array) $tp : null;
     }
 
-    // 2) Obtener access_token vigente sin refrescar jamás
+    // 2) Obtener access_token vigente y meli_user_id de la cuenta autorizada sin refrescar jamás
     $accessToken = null;
-    if (! $skipApi) {
-        $account = \App\Models\MeliAccount::query()->find($accountId);
-        if ($account === null) {
-            $localData['account_token_status'] = 'account_not_found';
-        } elseif (! filled($account->access_token)) {
-            $localData['account_token_status'] = 'missing_access_token';
-        } elseif ($account->expires_at !== null && $account->expires_at->isPast()) {
-            $localData['account_token_status'] = 'expired_not_refreshed_readonly';
-        } else {
-            $localData['account_token_status'] = 'valid';
-            $accessToken = (string) $account->access_token;
+    $expectedSellerUserId = null;
+    $account = \App\Models\MeliAccount::query()->find($accountId);
+    if ($account === null) {
+        $localData['account_token_status'] = 'account_not_found';
+    } else {
+        $expectedSellerUserId = filled($account->meli_user_id) ? trim((string) $account->meli_user_id) : null;
+        if (! $skipApi) {
+            if (! filled($account->access_token)) {
+                $localData['account_token_status'] = 'missing_access_token';
+            } elseif ($account->expires_at !== null && $account->expires_at->isPast()) {
+                $localData['account_token_status'] = 'expired_not_refreshed_readonly';
+            } else {
+                $localData['account_token_status'] = 'valid';
+                $accessToken = (string) $account->access_token;
+            }
         }
     }
 
-    $diagnostic = new ReventaOrderReadOnlyDiagnostic();
+    $diagnostic = new ReventaOrderReadOnlyDiagnostic(maxSeconds: $maxSeconds);
     $report = $diagnostic->run(
         orderId: $orderId,
         accountId: $accountId,
@@ -840,6 +1045,7 @@ if (PHP_SAPI === 'cli' && isset($_SERVER['SCRIPT_FILENAME']) && realpath($_SERVE
         accessToken: $accessToken,
         skipApi: $skipApi || $accessToken === null,
         localData: $localData,
+        expectedSellerUserId: $expectedSellerUserId,
     );
 
     $json = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)."\n";
