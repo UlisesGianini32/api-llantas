@@ -317,14 +317,14 @@ class ProfitabilityRealTaxNormalizationTest extends TestCase
             'created_at' => Carbon::parse('2026-11-09 18:00:00'),
         ]);
 
-        // Caso A: Evento histórico OTHER sin evidencia raw (como producción previa), pero ya re-sincronizado con tax_iva limpio
+        // Caso A: Evento histórico OTHER con tax_id explícito, ya re-sincronizado con tax_iva limpio del mismo tax_id
         $legacyOther = FinancialSourceEvent::query()->create([
             'meli_account_id' => $acc->id,
             'meli_order_id' => $order->id,
             'order_id' => '9855200003',
             'payment_id' => '187629133117',
             'source' => FinancialSourceEvent::SOURCE_ML_BILLING,
-            'external_event_id' => 'tax:1:9855200003:187629133117:other:default:orig',
+            'external_event_id' => "tax:{$acc->id}:9855200003:187629133117:other:default:orig",
             'idempotency_key' => hash('sha256', 'legacy-other-orig'),
             'event_role' => FinancialSourceEvent::ROLE_AUTHORITATIVE,
             'event_category' => 'unclassified',
@@ -334,7 +334,7 @@ class ProfitabilityRealTaxNormalizationTest extends TestCase
             'raw_amount_cents' => 10763,
             'currency_id' => 'MXN',
             'reconciliation_status' => 'unclassified',
-            'payload' => ['concept' => 'other', 'entity' => 'default', 'original_amount' => 107.63],
+            'payload' => ['concept' => 'other', 'tax_id' => 'TAX-IVA-9855200003', 'entity' => 'default', 'original_amount' => 107.63],
         ]);
 
         FinancialSourceEvent::query()->create([
@@ -343,7 +343,7 @@ class ProfitabilityRealTaxNormalizationTest extends TestCase
             'order_id' => '9855200003',
             'payment_id' => '187629133117',
             'source' => FinancialSourceEvent::SOURCE_ML_BILLING,
-            'external_event_id' => 'tax:1:9855200003:187629133117:iva:iva:orig',
+            'external_event_id' => "tax:{$acc->id}:9855200003:187629133117:id:TAX-IVA-9855200003:orig",
             'idempotency_key' => hash('sha256', 'clean-iva-orig'),
             'event_role' => FinancialSourceEvent::ROLE_AUTHORITATIVE,
             'event_category' => 'tax_iva',
@@ -353,7 +353,7 @@ class ProfitabilityRealTaxNormalizationTest extends TestCase
             'raw_amount_cents' => 10763,
             'currency_id' => 'MXN',
             'reconciliation_status' => 'reconciled',
-            'payload' => ['concept' => 'iva', 'raw_tax_evidence' => ['mov_financial_entity' => 'iva']],
+            'payload' => ['concept' => 'iva', 'tax_id' => 'TAX-IVA-9855200003', 'raw_tax_evidence' => ['mov_financial_entity' => 'iva']],
         ]);
 
         // Caso B: Evento OTHER con evidencia fiscal real ISR preservada -> reclasificación directa
@@ -363,7 +363,7 @@ class ProfitabilityRealTaxNormalizationTest extends TestCase
             'order_id' => '9855200003',
             'payment_id' => '187629133117',
             'source' => FinancialSourceEvent::SOURCE_ML_BILLING,
-            'external_event_id' => 'tax:1:9855200003:187629133117:other:isr_old:orig',
+            'external_event_id' => "tax:{$acc->id}:9855200003:187629133117:other:isr_old:orig",
             'idempotency_key' => hash('sha256', 'legacy-isr-evid'),
             'event_role' => FinancialSourceEvent::ROLE_AUTHORITATIVE,
             'event_category' => 'unclassified',
@@ -376,8 +376,19 @@ class ProfitabilityRealTaxNormalizationTest extends TestCase
             'payload' => ['concept' => 'other', 'raw_tax_evidence' => ['mov_financial_entity' => 'isr']],
         ]);
 
-        // 1. Dry-run: 0 escrituras
-        Artisan::call('profitability:repair-misclassified-taxes', ['--order-id' => '9855200003', '--dry-run' => true]);
+        // 1. Por defecto PROFITABILITY_TAX_REPAIR_ENABLED=false: dry-run permitido, ejecución real bloqueada
+        $this->assertFalse((bool) config('profitability.tax_repair_enabled'));
+        $this->assertNotSame(0, Artisan::call('profitability:repair-misclassified-taxes', [
+            '--account-id' => (string) $acc->id,
+            '--order-id' => '9855200003',
+        ]));
+
+        // Dry-run: 0 escrituras aun con la bandera en false
+        $this->assertSame(0, Artisan::call('profitability:repair-misclassified-taxes', [
+            '--account-id' => (string) $acc->id,
+            '--order-id' => '9855200003',
+            '--dry-run' => true,
+        ]));
         $dryOut = json_decode(Artisan::output(), true);
         $this->assertTrue($dryOut['dry_run']);
         $this->assertSame(2, $dryOut['scanned']);
@@ -386,9 +397,13 @@ class ProfitabilityRealTaxNormalizationTest extends TestCase
         $this->assertSame('unclassified', $legacyOther->fresh()->reconciliation_status);
         $this->assertSame('unclassified', $repairableIsr->fresh()->event_category);
 
-        // 2. Ejecución real: no borra filas, superseder duplicado y reclasifica ISR
+        // 2. Habilitar bandera explícitamente para ejecución real: no borra filas, superseder duplicado por tax_id y reclasifica ISR
+        config()->set('profitability.tax_repair_enabled', true);
         $totalBefore = FinancialSourceEvent::query()->count();
-        Artisan::call('profitability:repair-misclassified-taxes', ['--order-id' => '9855200003']);
+        $this->assertSame(0, Artisan::call('profitability:repair-misclassified-taxes', [
+            '--account-id' => (string) $acc->id,
+            '--order-id' => '9855200003',
+        ]));
         $realOut = json_decode(Artisan::output(), true);
         $this->assertFalse($realOut['dry_run']);
         $this->assertSame(1, $realOut['superseded_duplicates']);
@@ -407,7 +422,10 @@ class ProfitabilityRealTaxNormalizationTest extends TestCase
         $this->assertSame(0, $rec->unclassified_events_count);
 
         // 3. Idempotencia: segunda corrida procesa 0 eventos
-        Artisan::call('profitability:repair-misclassified-taxes', ['--order-id' => '9855200003']);
+        $this->assertSame(0, Artisan::call('profitability:repair-misclassified-taxes', [
+            '--account-id' => (string) $acc->id,
+            '--order-id' => '9855200003',
+        ]));
         $secondOut = json_decode(Artisan::output(), true);
         $this->assertSame(0, $secondOut['scanned']);
     }
@@ -500,6 +518,8 @@ class ProfitabilityRealTaxNormalizationTest extends TestCase
      */
     public function test_repair_command_hardening_canonical_resync_scope_locks_and_approved_period_guard(): void
     {
+        config()->set('profitability.tax_repair_enabled', true);
+
         $admin = $this->createUser();
         $acc = $this->createAccount($admin, '855600001', 'CuentaRepairC');
 
@@ -511,7 +531,7 @@ class ProfitabilityRealTaxNormalizationTest extends TestCase
             'created_at' => Carbon::parse('2026-11-10 10:00:00'),
         ]);
 
-        // Evento legado clasificado como OTHER pero con evidencia real de ISR
+        // Evento legado TAX_WITHHOLDING + TAX_REFUND clasificados como OTHER pero con evidencia real de ISR
         $legacyIsr = FinancialSourceEvent::query()->create([
             'meli_account_id' => $acc->id,
             'meli_order_id' => $order->id,
@@ -535,36 +555,72 @@ class ProfitabilityRealTaxNormalizationTest extends TestCase
             'revision_number' => 1,
             'payload' => ['raw_tax_evidence' => ['mov_financial_entity' => 'isr', 'mov_detail' => 'tax_withholding']],
         ]);
+        $legacyIsrRefund = FinancialSourceEvent::query()->create([
+            'meli_account_id' => $acc->id,
+            'meli_order_id' => $order->id,
+            'order_id' => '9855600001',
+            'payment_id' => '7770001',
+            'source' => FinancialSourceEvent::SOURCE_ML_BILLING,
+            'external_event_id' => "tax:{$acc->id}:9855600001:7770001:other:default:refund:cum:500",
+            'idempotency_key' => hash('sha256', 'legacy-other-isr-refund-9855600001'),
+            'event_role' => FinancialSourceEvent::ROLE_AUTHORITATIVE,
+            'event_category' => 'unclassified',
+            'movement_type' => 'TAX_REFUND',
+            'movement_subtype' => 'OTHER',
+            'amount_cents' => 500,
+            'raw_amount_cents' => 500,
+            'currency_id' => 'MXN',
+            'currency_source' => 'billing_payload',
+            'event_date' => null,
+            'accounting_period' => null,
+            'observed_at' => now(),
+            'reconciliation_status' => 'unclassified',
+            'revision_number' => 1,
+            'payload' => [
+                'cumulative_refunded_cents' => 500,
+                'raw_tax_evidence' => ['mov_financial_entity' => 'isr', 'mov_detail' => 'tax_withholding'],
+            ],
+        ]);
 
-        // 1) Rechazo de --account-id inválido y cuenta inexistente (sin ampliar alcance)
-        $this->assertNotSame(0, Artisan::call('profitability:repair-misclassified-taxes', ['--account-id' => 'abc']));
-        $this->assertNotSame(0, Artisan::call('profitability:repair-misclassified-taxes', ['--account-id' => '999999']));
-        $this->assertNotSame(0, Artisan::call('profitability:repair-misclassified-taxes', ['--order-id' => '   ']));
+        // 1) Exigir --account-id y --order-id obligatorios y rechazar pedidos inexistentes
+        $this->assertNotSame(0, Artisan::call('profitability:repair-misclassified-taxes'));
+        $this->assertNotSame(0, Artisan::call('profitability:repair-misclassified-taxes', ['--account-id' => (string) $acc->id]));
+        $this->assertNotSame(0, Artisan::call('profitability:repair-misclassified-taxes', ['--order-id' => '9855600001']));
+        $this->assertNotSame(0, Artisan::call('profitability:repair-misclassified-taxes', ['--account-id' => 'abc', '--order-id' => '9855600001']));
+        $this->assertNotSame(0, Artisan::call('profitability:repair-misclassified-taxes', ['--account-id' => '999999', '--order-id' => '9855600001']));
+        $this->assertNotSame(0, Artisan::call('profitability:repair-misclassified-taxes', ['--account-id' => (string) $acc->id, '--order-id' => '999999999999']));
         $this->assertSame('unclassified', $legacyIsr->fresh()->event_category);
 
         // 2) Exclusión compartida con MeliFinancialEventSyncService
         $heldLock = Cache::lock("profitability:sync-financial-events:account:{$acc->id}", 60);
         $this->assertTrue($heldLock->get());
         try {
-            $exitLocked = Artisan::call('profitability:repair-misclassified-taxes', ['--account-id' => (string) $acc->id]);
+            $exitLocked = Artisan::call('profitability:repair-misclassified-taxes', [
+                '--account-id' => (string) $acc->id,
+                '--order-id' => '9855600001',
+            ]);
             $this->assertNotSame(0, $exitLocked);
             $this->assertSame('unclassified', $legacyIsr->fresh()->event_category);
         } finally {
             $heldLock->release();
         }
 
-        // 3) Reparar -> reclasifica con identidad canónica exacta
+        // 3) Reparar -> reclasifica withholding (:orig) y refund (:refund:cum:500) con identidad canónica unificada
         $this->assertSame(0, Artisan::call('profitability:repair-misclassified-taxes', [
             '--account-id' => (string) $acc->id,
             '--order-id' => '9855600001',
         ]));
 
         $repaired = $legacyIsr->fresh();
+        $repairedRefund = $legacyIsrRefund->fresh();
         $this->assertSame('tax_isr', $repaired->event_category);
         $this->assertSame('reconciled', $repaired->reconciliation_status);
         $this->assertSame("tax:{$acc->id}:9855600001:7770001:isr:isr:orig", $repaired->external_event_id);
+        $this->assertSame('tax_isr', $repairedRefund->event_category);
+        $this->assertSame('reconciled', $repairedRefund->reconciliation_status);
+        $this->assertSame("tax:{$acc->id}:9855600001:7770001:isr:isr:refund:cum:500", $repairedRefund->external_event_id);
 
-        // 4) Resincronizar contra Billing real -> 0 eventos duplicados (idempotency_key canónica coincide)
+        // 4) Resincronizar contra Billing real (withholding + refund) -> 0 eventos duplicados
         Http::fake([
             'https://api.mercadolibre.com/billing/integration/group/ML/order/details*' => Http::response([
                 'results' => [[
@@ -579,7 +635,7 @@ class ProfitabilityRealTaxNormalizationTest extends TestCase
                             'mov_detail' => 'tax_withholding',
                             'mov_financial_entity' => 'isr',
                             'original_amount' => 13.45,
-                            'refunded_amount' => 0,
+                            'refunded_amount' => 5.00,
                         ]],
                     ]],
                 ]],
@@ -602,7 +658,7 @@ class ProfitabilityRealTaxNormalizationTest extends TestCase
         ]));
         $secondStats = json_decode(Artisan::output(), true);
         $this->assertSame(0, $secondStats['scanned']);
-        $this->assertSame(1, FinancialSourceEvent::query()->where('meli_order_id', $order->id)->count());
+        $this->assertSame(2, FinancialSourceEvent::query()->where('meli_order_id', $order->id)->count());
 
         // 6) Protección de periodo aprobado (MonthlyClose aprobado no debe modificarse)
         $approvedOrder = MeliOrder::query()->create([

@@ -15,6 +15,8 @@ return [
 
     'return_restock_enabled' => (bool) env('PROFITABILITY_RETURN_RESTOCK_ENABLED', false),
 
+    'tax_repair_enabled' => (bool) env('PROFITABILITY_TAX_REPAIR_ENABLED', false),
+
     /*
     |--------------------------------------------------------------------------
     | Zona horaria contable para cortes de cierres mensuales (YYYY-MM)

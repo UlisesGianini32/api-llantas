@@ -783,7 +783,8 @@ class ProfitabilityReventaModalityTest extends TestCase
         $row = app(ProfitabilityService::class)->calculateOrderProfitability($order->fresh());
 
         $this->assertSame(MeliSaleModalityClassifier::MODALITY_REVENTA, $row['sale_modality']);
-        $this->assertSame(MeliSaleModalityClassifier::CONFIDENCE_CONFIRMED, $row['sale_modality_confidence']);
+        // Clasificación combinada B2B de un único pedido real permanece provisional (probable), no universalmente confirmada
+        $this->assertSame(MeliSaleModalityClassifier::CONFIDENCE_PROBABLE, $row['sale_modality_confidence']);
         $this->assertSame('api_b2b_reventa_combined', $row['sale_modality_source']);
 
         // Precio histórico desde shipping_raw.order_cost (1128.50), NO precio actual del item (1137.70)

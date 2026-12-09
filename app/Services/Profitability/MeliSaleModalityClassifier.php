@@ -237,12 +237,13 @@ class MeliSaleModalityClassifier
                 $combinedSignals[] = 'local_publication:resale_enabled';
             }
 
-            // 2a. Evidencia confirmada: B2B + sin comisión en orden + shipment.order_cost > total_amount
-            //     (patrón real verificado en 2000020071514656: 1128.50 > 866.15 con b2b + buy_equals_pay + sale_fee=null)
+            // 2a. Evidencia combinada B2B observada en producción (2000020071514656: 1128.50 > 866.15 con b2b + sale_fee=null).
+            //     Por haberse verificado en un único pedido real, se clasifica como REVENTA PROBABLE (provisional),
+            //     evitando doble descuento pero manteniéndola pendiente de conciliación financiera definitiva.
             if ($hasShipmentOrderCostDivergence) {
                 return $this->buildResult(
                     modality: self::MODALITY_REVENTA,
-                    confidence: self::CONFIDENCE_CONFIRMED,
+                    confidence: self::CONFIDENCE_PROBABLE,
                     source: 'api_b2b_reventa_combined',
                     listingPrice: $listingPrice,
                     orderPaidAmount: $orderPaidAmount,
