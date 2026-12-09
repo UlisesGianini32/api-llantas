@@ -54,9 +54,11 @@ class MeliOrderReconciliationCalculator
         $absorbedReventaEvents = $events->filter(fn (FinancialSourceEvent $e) => $e->source === FinancialSourceEvent::SOURCE_ML_BILLING
             && $e->reconciliation_status === 'absorbed_by_ml_reventa');
 
+        // Billing vacío (results_count=0) NO equivale a liquidación confirmada en REVENTA.
+        // Solo se considera confirmado por Billing cuando existen eventos reales de Billing (autoritativos o absorbed_by_ml_reventa).
         $reventaBillingConfirmed = $isReventa
             && ! $hasIncompleteSourceData
-            && (($extraMeta['billing_empty'] ?? false) === true || $absorbedReventaEvents->isNotEmpty() || $events->contains(fn (FinancialSourceEvent $e) => $e->source === FinancialSourceEvent::SOURCE_ML_BILLING));
+            && ($absorbedReventaEvents->isNotEmpty() || $events->contains(fn (FinancialSourceEvent $e) => $e->source === FinancialSourceEvent::SOURCE_ML_BILLING));
 
         $hasBillingCommission = $cvEvents->isNotEmpty() || $bvEvents->isNotEmpty();
         $commissionOriginalCents = $hasBillingCommission
@@ -211,6 +213,7 @@ class MeliOrderReconciliationCalculator
 
         $summaryMeta = array_merge([
             'sale_modality' => $modalityInfo['modality'],
+            'sale_modality_confidence' => $modalityInfo['confidence'],
             'sale_modality_source' => $modalityInfo['source'],
             'reventa_charges_included_in_net' => $isReventa,
             'absorbed_ml_reventa_events_count' => $absorbedReventaEvents->count(),

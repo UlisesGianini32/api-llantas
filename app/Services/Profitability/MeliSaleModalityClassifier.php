@@ -4,15 +4,24 @@ namespace App\Services\Profitability;
 
 use App\Models\MeliOrder;
 use App\Models\MeliOrderFinancialReconciliation;
+use App\Models\MeliPublication;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * Clasifica de forma determinística y de solo lectura la modalidad de venta de una orden ML:
  * - conventional: venta tradicional 3P (comisión y envío descontados sobre venta bruta).
  * - reventa: venta modalidad REVENTA de Mercado Libre (ingreso del vendedor ya neto de comisión/envío a cargo de ML).
- * - pending_classification: señales ambiguas o contradictorias sin marcador verificable de la API.
+ * - pending_classification: señales ambiguas o contradictorias sin confirmación suficiente.
+ *
+ * Basado en evidencia real de producción México (pedido 2000020071514656):
+ * - Orders: tags=['b2b','catalog',...], context.flows=['catalog','b2b'], buying_mode='buy_equals_pay',
+ *   order_items[0].sale_fee=null, payments[0].marketplace_fee=null, total_amount=paid_amount=866.15.
+ * - Shipment local/API: order_cost=1128.50 (> total_amount=866.15), shipping_option.list_cost=110.
+ * - Item local (corroboración opcional): tags incluye 'resale_enabled' (sin usar nunca item.price actual ni HTTP).
  *
  * Regla de integridad (H6):
- * Jamás usa el SKU, el RFC ni una diferencia aislada de importes como único criterio de identificación.
+ * Jamás usa el SKU, el RFC, b2b aislado, resale_enabled aislado ni una diferencia de importes aislada
+ * como único criterio de identificación.
  */
 class MeliSaleModalityClassifier
 {
@@ -21,6 +30,12 @@ class MeliSaleModalityClassifier
     public const MODALITY_REVENTA = 'reventa';
 
     public const MODALITY_PENDING_CLASSIFICATION = 'pending_classification';
+
+    public const CONFIDENCE_CONFIRMED = 'confirmed';
+
+    public const CONFIDENCE_PROBABLE = 'probable';
+
+    public const CONFIDENCE_AMBIGUOUS = 'ambiguous';
 
     /** @var list<string> */
     private const EXPLICIT_REVENTA_TOKENS = [
@@ -38,21 +53,28 @@ class MeliSaleModalityClassifier
     ];
 
     /** @var list<string> */
-    private const AMBIGUOUS_RESALE_ADJACENT_TOKENS = [
+    private const B2B_TOKENS = [
         'b2b',
+    ];
+
+    /** @var list<string> */
+    private const AMBIGUOUS_RESALE_ADJACENT_TOKENS = [
         '1p',
         'first_party',
         'wholesale_resale',
     ];
 
     /**
+     * @param  array<string, mixed>|null  $localPublicationMeta  Metadatos locales persistidos de la publicación (sin HTTP).
      * @return array{
      *   modality: string,
+     *   confidence: string,
      *   label: string,
      *   source: string,
      *   revenue_basis: string,
      *   revenue_basis_label: string,
      *   listing_price: ?float,
+     *   order_paid_amount: ?float,
      *   buyer_paid_amount: ?float,
      *   seller_revenue: float,
      *   ml_borne_commission: ?float,
@@ -66,21 +88,23 @@ class MeliSaleModalityClassifier
         MeliOrder $order,
         ?MeliOrderFinancialReconciliation $reconciliation = null,
         ?float $resolvedGrossSale = null,
+        ?array $localPublicationMeta = null,
     ): array {
         $raw = is_array($order->raw) ? $order->raw : [];
         $shippingRaw = is_array($order->shipping_raw) ? $order->shipping_raw : [];
         $recMeta = is_array($reconciliation?->summary_meta) ? $reconciliation->summary_meta : [];
 
         $sellerRevenue = $resolvedGrossSale ?? $this->resolveBaseOrderAmount($order, $raw);
-        $listingPrice = $this->extractListingPrice($raw, $order);
-        $buyerPaidAmount = $this->extractBuyerPaidAmount($raw);
+        $listingPrice = $this->extractHistoricalListingPrice($raw, $shippingRaw);
+        $orderPaidAmount = $this->extractOrderPaidAmount($raw);
+        $explicitBuyerPaidAmount = $this->extractExplicitBuyerPaidAmount($raw);
         $mlBorneCommission = $this->extractMlBorneCommission($raw);
-        $mlBorneShipping = $this->extractMlBorneShipping($raw);
+        $mlBorneShipping = $this->extractMlBorneShipping($raw, $shippingRaw);
 
         $signals = [];
         $explicitSource = null;
 
-        // 1. Señales verificables directas de la API de órdenes / contexto / tags / metadatos estructurados
+        // 1. Señales explícitas directas de modalidad REVENTA
         $orderTags = $this->normalizeStringList($raw['tags'] ?? []);
         foreach ($orderTags as $tag) {
             if (in_array($tag, self::EXPLICIT_REVENTA_TOKENS, true)) {
@@ -109,9 +133,11 @@ class MeliSaleModalityClassifier
             if ($val === 'pending_classification') {
                 return $this->buildResult(
                     modality: self::MODALITY_PENDING_CLASSIFICATION,
+                    confidence: self::CONFIDENCE_AMBIGUOUS,
                     source: 'explicit_pending_classification',
                     listingPrice: $listingPrice,
-                    buyerPaidAmount: $buyerPaidAmount,
+                    orderPaidAmount: $orderPaidAmount,
+                    buyerPaidAmount: $explicitBuyerPaidAmount,
                     sellerRevenue: $sellerRevenue,
                     mlBorneCommission: $mlBorneCommission,
                     mlBorneShipping: $mlBorneShipping,
@@ -145,17 +171,21 @@ class MeliSaleModalityClassifier
             }
         }
 
-        if (($recMeta['sale_modality'] ?? null) === self::MODALITY_REVENTA) {
+        if (($recMeta['sale_modality'] ?? null) === self::MODALITY_REVENTA && ($recMeta['sale_modality_confidence'] ?? null) === self::CONFIDENCE_CONFIRMED) {
             $signals[] = 'reconciliation_meta:reventa';
-            $explicitSource ??= 'ml_billing_reconciliation';
+            $explicitSource ??= (is_string($recMeta['sale_modality_source'] ?? null) && $recMeta['sale_modality_source'] !== '')
+                ? $recMeta['sale_modality_source']
+                : 'ml_billing_reconciliation';
         }
 
         if ($explicitSource !== null) {
             return $this->buildResult(
                 modality: self::MODALITY_REVENTA,
+                confidence: self::CONFIDENCE_CONFIRMED,
                 source: $explicitSource,
                 listingPrice: $listingPrice,
-                buyerPaidAmount: $buyerPaidAmount,
+                orderPaidAmount: $orderPaidAmount,
+                buyerPaidAmount: $explicitBuyerPaidAmount,
                 sellerRevenue: $sellerRevenue,
                 mlBorneCommission: $mlBorneCommission,
                 mlBorneShipping: $mlBorneShipping,
@@ -163,30 +193,117 @@ class MeliSaleModalityClassifier
             );
         }
 
-        // 2. Detección de ambigüedad (sin marcador verificable de REVENTA, pero con señales contradictorias
-        //    que impiden clasificarla con seguridad como convencional).
+        // 2. Señales combinadas reales de Mercado Libre México (evidencia pedido 2000020071514656):
+        //    - Contexto B2B (tags/context.flows contiene 'b2b')
+        //    - buying_mode === 'buy_equals_pay'
+        //    - Sin comisión positiva al vendedor (sale_fee=null|0 y marketplace_fee=null|0, sin CV positivo en Billing)
+        //    - Precio histórico del envío (shipping_raw.order_cost) estrictamente mayor que total_amount
+        //    - Corroboración opcional local de publicación (resale_enabled en BD local, sin HTTP)
         $hasBillingCommission = $reconciliation !== null && $reconciliation->commission_net_cents !== null && $reconciliation->commission_net_cents > 0;
         $hasPositiveSaleFee = $this->hasPositiveSaleFee($raw);
+        $hasNullOrZeroFees = ! $hasBillingCommission && ! $hasPositiveSaleFee && $this->hasOrderFeeStructureWithoutPositiveFee($raw);
         $hasExplicitZeroSaleFee = $this->hasExplicitZeroSaleFee($raw);
-        $hasAdjacentToken = $this->hasAnyToken($orderTags, self::AMBIGUOUS_RESALE_ADJACENT_TOKENS)
-            || $this->hasAnyToken($contextFlows, self::AMBIGUOUS_RESALE_ADJACENT_TOKENS);
 
-        $hasSubstantialPaidDifference = $buyerPaidAmount !== null
+        $hasB2bTag = $this->hasAnyToken($orderTags, self::B2B_TOKENS);
+        $hasB2bFlow = $this->hasAnyToken($contextFlows, self::B2B_TOKENS);
+        $hasB2bSignal = $hasB2bTag || $hasB2bFlow;
+
+        $buyingMode = $this->normalizeScalar($raw['buying_mode'] ?? null);
+        $isBuyEqualsPay = $buyingMode === 'buy_equals_pay';
+
+        $shipmentOrderCost = $this->extractShipmentOrderCost($shippingRaw, $raw);
+        $hasShipmentOrderCostDivergence = $shipmentOrderCost !== null
             && $sellerRevenue > 0
-            && ($buyerPaidAmount - $sellerRevenue) > 1.00;
-        $hasSubstantialListingDifference = $listingPrice !== null
-            && $sellerRevenue > 0
-            && ($listingPrice - $sellerRevenue) > 1.00;
+            && ($shipmentOrderCost - $sellerRevenue) > 1.00;
 
-        if (! $hasBillingCommission && ! $hasPositiveSaleFee) {
-            $ambiguousSignals = [];
+        $hasLocalResaleEnabled = $this->hasLocalPublicationResaleEnabled($order, $localPublicationMeta);
 
-            if ($hasAdjacentToken) {
-                $ambiguousSignals[] = 'adjacent_b2b_or_1p_token_without_reventa_confirmation';
+        if ($hasB2bSignal && $hasNullOrZeroFees) {
+            $combinedSignals = [];
+            if ($hasB2bTag) {
+                $combinedSignals[] = 'order_tag:b2b';
+            }
+            if ($hasB2bFlow) {
+                $combinedSignals[] = 'context_flow:b2b';
+            }
+            if ($isBuyEqualsPay) {
+                $combinedSignals[] = 'buying_mode:buy_equals_pay';
+            }
+            $combinedSignals[] = 'order_fees:null_or_zero';
+            if ($hasShipmentOrderCostDivergence) {
+                $combinedSignals[] = 'shipment_order_cost_gt_total_amount';
+            }
+            if ($hasLocalResaleEnabled) {
+                $combinedSignals[] = 'local_publication:resale_enabled';
             }
 
-            // sale_fee === 0 explícito en API + diferencia estructural respecto a precio de publicación o pago comprador
-            // (nunca por diferencia de importes sola, siempre combinada con sale_fee === 0 explícito en API)
+            // 2a. Evidencia confirmada: B2B + sin comisión en orden + shipment.order_cost > total_amount
+            //     (patrón real verificado en 2000020071514656: 1128.50 > 866.15 con b2b + buy_equals_pay + sale_fee=null)
+            if ($hasShipmentOrderCostDivergence) {
+                return $this->buildResult(
+                    modality: self::MODALITY_REVENTA,
+                    confidence: self::CONFIDENCE_CONFIRMED,
+                    source: 'api_b2b_reventa_combined',
+                    listingPrice: $listingPrice,
+                    orderPaidAmount: $orderPaidAmount,
+                    buyerPaidAmount: $explicitBuyerPaidAmount,
+                    sellerRevenue: $sellerRevenue,
+                    mlBorneCommission: $mlBorneCommission,
+                    mlBorneShipping: $mlBorneShipping,
+                    signals: $combinedSignals,
+                );
+            }
+
+            // 2b. Evidencia probable: B2B + buy_equals_pay + sin comisión + publicación local con resale_enabled
+            //     (cuando aún no se ha sincronizado shipping_raw.order_cost)
+            if ($isBuyEqualsPay && $hasLocalResaleEnabled) {
+                return $this->buildResult(
+                    modality: self::MODALITY_REVENTA,
+                    confidence: self::CONFIDENCE_PROBABLE,
+                    source: 'api_b2b_buy_equals_pay_local_resale_enabled',
+                    listingPrice: $listingPrice,
+                    orderPaidAmount: $orderPaidAmount,
+                    buyerPaidAmount: $explicitBuyerPaidAmount,
+                    sellerRevenue: $sellerRevenue,
+                    mlBorneCommission: $mlBorneCommission,
+                    mlBorneShipping: $mlBorneShipping,
+                    signals: $combinedSignals,
+                );
+            }
+
+            // 2c. B2B sin comisión en orden pero SIN divergencia de order_cost ni corroboración resale_enabled:
+            //     No asumir automáticamente REVENTA ni aplicar hipótesis 15% convencional -> pending_classification
+            return $this->buildResult(
+                modality: self::MODALITY_PENDING_CLASSIFICATION,
+                confidence: self::CONFIDENCE_AMBIGUOUS,
+                source: 'b2b_unconfirmed_reventa',
+                listingPrice: $listingPrice,
+                orderPaidAmount: $orderPaidAmount,
+                buyerPaidAmount: $explicitBuyerPaidAmount,
+                sellerRevenue: $sellerRevenue,
+                mlBorneCommission: $mlBorneCommission,
+                mlBorneShipping: $mlBorneShipping,
+                signals: $combinedSignals,
+            );
+        }
+
+        // 3. Otras señales ambiguas sin confirmación (sin B2B/reventa explícito ni comisión positiva)
+        if (! $hasBillingCommission && ! $hasPositiveSaleFee) {
+            $ambiguousSignals = [];
+            $hasAdjacentToken = $this->hasAnyToken($orderTags, self::AMBIGUOUS_RESALE_ADJACENT_TOKENS)
+                || $this->hasAnyToken($contextFlows, self::AMBIGUOUS_RESALE_ADJACENT_TOKENS);
+
+            if ($hasAdjacentToken) {
+                $ambiguousSignals[] = 'adjacent_1p_token_without_reventa_confirmation';
+            }
+
+            $hasSubstantialPaidDifference = $orderPaidAmount !== null
+                && $sellerRevenue > 0
+                && ($orderPaidAmount - $sellerRevenue) > 1.00;
+            $hasSubstantialListingDifference = $listingPrice !== null
+                && $sellerRevenue > 0
+                && ($listingPrice - $sellerRevenue) > 1.00;
+
             if ($hasExplicitZeroSaleFee && ($hasSubstantialPaidDifference || $hasSubstantialListingDifference)) {
                 $ambiguousSignals[] = 'explicit_zero_sale_fee_with_price_divergence';
             }
@@ -194,9 +311,11 @@ class MeliSaleModalityClassifier
             if ($ambiguousSignals !== []) {
                 return $this->buildResult(
                     modality: self::MODALITY_PENDING_CLASSIFICATION,
+                    confidence: self::CONFIDENCE_AMBIGUOUS,
                     source: 'ambiguous_api_signals',
                     listingPrice: $listingPrice,
-                    buyerPaidAmount: $buyerPaidAmount,
+                    orderPaidAmount: $orderPaidAmount,
+                    buyerPaidAmount: $explicitBuyerPaidAmount,
                     sellerRevenue: $sellerRevenue,
                     mlBorneCommission: $mlBorneCommission,
                     mlBorneShipping: $mlBorneShipping,
@@ -205,16 +324,23 @@ class MeliSaleModalityClassifier
             }
         }
 
-        // 3. Venta convencional por defecto (total compatibilidad histórica)
+        // 4. Venta convencional (incluye ventas B2B convencionales con sale_fee > 0 o CV en Billing)
+        $convSignals = [];
+        if ($hasB2bSignal) {
+            $convSignals[] = 'b2b_with_seller_commission';
+        }
+
         return $this->buildResult(
             modality: self::MODALITY_CONVENTIONAL,
+            confidence: self::CONFIDENCE_CONFIRMED,
             source: $hasBillingCommission || $hasPositiveSaleFee ? 'conventional_api_charges' : 'conventional_default',
             listingPrice: $listingPrice,
-            buyerPaidAmount: $buyerPaidAmount,
+            orderPaidAmount: $orderPaidAmount,
+            buyerPaidAmount: $orderPaidAmount,
             sellerRevenue: $sellerRevenue,
             mlBorneCommission: null,
             mlBorneShipping: null,
-            signals: [],
+            signals: $convSignals,
         );
     }
 
@@ -224,8 +350,10 @@ class MeliSaleModalityClassifier
      */
     private function buildResult(
         string $modality,
+        string $confidence,
         string $source,
         ?float $listingPrice,
+        ?float $orderPaidAmount,
         ?float $buyerPaidAmount,
         float $sellerRevenue,
         ?float $mlBorneCommission,
@@ -234,9 +362,10 @@ class MeliSaleModalityClassifier
     ): array {
         $isReventa = $modality === self::MODALITY_REVENTA;
 
-        $label = match ($modality) {
-            self::MODALITY_REVENTA => 'Reventa ML',
-            self::MODALITY_PENDING_CLASSIFICATION => 'Pendiente clasificación',
+        $label = match (true) {
+            $isReventa && $confidence === self::CONFIDENCE_PROBABLE => 'Reventa ML (probable)',
+            $isReventa => 'Reventa ML',
+            $modality === self::MODALITY_PENDING_CLASSIFICATION => 'Pendiente clasificación',
             default => 'Convencional',
         };
 
@@ -254,12 +383,15 @@ class MeliSaleModalityClassifier
 
         return [
             'modality' => $modality,
+            'confidence' => $confidence,
             'label' => $label,
             'source' => $source,
             'revenue_basis' => $revenueBasis,
             'revenue_basis_label' => $revenueBasisLabel,
             'listing_price' => $listingPrice,
-            'buyer_paid_amount' => $buyerPaidAmount,
+            'order_paid_amount' => $orderPaidAmount,
+            // En REVENTA nunca usar paid_amount (866.15) como importe pagado por el comprador final (1217.76)
+            'buyer_paid_amount' => $isReventa ? $buyerPaidAmount : ($buyerPaidAmount ?? $orderPaidAmount),
             'seller_revenue' => round(max(0.0, $sellerRevenue), 2),
             'ml_borne_commission' => $mlBorneCommission,
             'ml_borne_shipping' => $mlBorneShipping,
@@ -283,9 +415,13 @@ class MeliSaleModalityClassifier
     }
 
     /**
+     * Extrae el precio histórico de publicación desde metadatos de la orden o shipment.order_cost.
+     * JAMÁS usa el precio actual de la publicación (item.price).
+     *
      * @param  array<string, mixed>  $raw
+     * @param  array<string, mixed>  $shippingRaw
      */
-    private function extractListingPrice(array $raw, MeliOrder $order): ?float
+    private function extractHistoricalListingPrice(array $raw, array $shippingRaw): ?float
     {
         foreach ([
             'resale_details.listing_price',
@@ -318,23 +454,38 @@ class MeliSaleModalityClassifier
             }
         }
 
+        // Evidencia histórica real del envío (ej. shipping_raw.order_cost = 1128.50)
+        return $this->extractShipmentOrderCost($shippingRaw, $raw);
+    }
+
+    /**
+     * @param  array<string, mixed>  $shippingRaw
+     * @param  array<string, mixed>  $raw
+     */
+    private function extractShipmentOrderCost(array $shippingRaw, array $raw): ?float
+    {
+        foreach ([
+            data_get($shippingRaw, 'order_cost'),
+            data_get($raw, 'shipping.order_cost'),
+        ] as $candidate) {
+            if (is_numeric($candidate) && (float) $candidate > 0) {
+                return round((float) $candidate, 2);
+            }
+        }
+
         return null;
     }
 
     /**
+     * Importe pagado registrado en la orden del vendedor (raw.paid_amount / payments[].transaction_amount).
+     *
      * @param  array<string, mixed>  $raw
      */
-    private function extractBuyerPaidAmount(array $raw): ?float
+    private function extractOrderPaidAmount(array $raw): ?float
     {
-        foreach ([
-            'resale_details.buyer_paid_amount',
-            'reventa_details.buyer_paid_amount',
-            'paid_amount',
-        ] as $key) {
-            $val = data_get($raw, $key);
-            if (is_numeric($val) && (float) $val > 0) {
-                return round((float) $val, 2);
-            }
+        $paid = data_get($raw, 'paid_amount');
+        if (is_numeric($paid) && (float) $paid > 0) {
+            return round((float) $paid, 2);
         }
 
         $payments = data_get($raw, 'payments', []);
@@ -364,6 +515,26 @@ class MeliSaleModalityClassifier
     }
 
     /**
+     * Importe explícito pagado por el comprador final (solo cuando está documentado por separado en REVENTA).
+     *
+     * @param  array<string, mixed>  $raw
+     */
+    private function extractExplicitBuyerPaidAmount(array $raw): ?float
+    {
+        foreach ([
+            'resale_details.buyer_paid_amount',
+            'reventa_details.buyer_paid_amount',
+        ] as $key) {
+            $val = data_get($raw, $key);
+            if (is_numeric($val) && (float) $val > 0) {
+                return round((float) $val, 2);
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * @param  array<string, mixed>  $raw
      */
     private function extractMlBorneCommission(array $raw): ?float
@@ -385,8 +556,9 @@ class MeliSaleModalityClassifier
 
     /**
      * @param  array<string, mixed>  $raw
+     * @param  array<string, mixed>  $shippingRaw
      */
-    private function extractMlBorneShipping(array $raw): ?float
+    private function extractMlBorneShipping(array $raw, array $shippingRaw): ?float
     {
         foreach ([
             'resale_details.ml_shipping',
@@ -396,6 +568,13 @@ class MeliSaleModalityClassifier
         ] as $key) {
             $val = data_get($raw, $key);
             if (is_numeric($val) && (float) $val >= 0) {
+                return round((float) $val, 2);
+            }
+        }
+
+        foreach (['shipping_option.list_cost', 'lead_time.list_cost'] as $shipKey) {
+            $val = data_get($shippingRaw, $shipKey);
+            if (is_numeric($val) && (float) $val > 0) {
                 return round((float) $val, 2);
             }
         }
@@ -423,6 +602,54 @@ class MeliSaleModalityClassifier
     }
 
     /**
+     * Verifica que la orden contenga order_items o payments donde sale_fee / marketplace_fee
+     * están explícitamente presentes como null o 0 (nunca > 0).
+     *
+     * @param  array<string, mixed>  $raw
+     */
+    private function hasOrderFeeStructureWithoutPositiveFee(array $raw): bool
+    {
+        $items = (array) data_get($raw, 'order_items', []);
+        $payments = (array) data_get($raw, 'payments', []);
+
+        if ($items === [] && $payments === []) {
+            return false;
+        }
+
+        $sawNullOrZeroFee = false;
+
+        foreach ($items as $oi) {
+            if (! is_array($oi)) {
+                continue;
+            }
+            if (array_key_exists('sale_fee', $oi)) {
+                if (is_numeric($oi['sale_fee']) && (float) $oi['sale_fee'] > 0) {
+                    return false;
+                }
+                if ($oi['sale_fee'] === null || (is_numeric($oi['sale_fee']) && (float) $oi['sale_fee'] == 0.0)) {
+                    $sawNullOrZeroFee = true;
+                }
+            }
+        }
+
+        foreach ($payments as $p) {
+            if (! is_array($p)) {
+                continue;
+            }
+            if (array_key_exists('marketplace_fee', $p)) {
+                if (is_numeric($p['marketplace_fee']) && (float) $p['marketplace_fee'] > 0) {
+                    return false;
+                }
+                if ($p['marketplace_fee'] === null || (is_numeric($p['marketplace_fee']) && (float) $p['marketplace_fee'] == 0.0)) {
+                    $sawNullOrZeroFee = true;
+                }
+            }
+        }
+
+        return $sawNullOrZeroFee;
+    }
+
+    /**
      * @param  array<string, mixed>  $raw
      */
     private function hasExplicitZeroSaleFee(array $raw): bool
@@ -447,6 +674,69 @@ class MeliSaleModalityClassifier
         }
 
         return $sawExplicitZero;
+    }
+
+    /**
+     * Corrobora únicamente contra metadatos locales persistidos de la publicación (CERO HTTP).
+     *
+     * @param  array<string, mixed>|null  $localPublicationMeta
+     */
+    private function hasLocalPublicationResaleEnabled(MeliOrder $order, ?array $localPublicationMeta = null): bool
+    {
+        if (is_array($localPublicationMeta)) {
+            $pubTags = $this->normalizeStringList($localPublicationMeta['tags'] ?? []);
+            if (in_array('resale_enabled', $pubTags, true)) {
+                return true;
+            }
+        }
+
+        // Revisar si raw de la orden ya trae item.tags persistido localmente
+        $raw = is_array($order->raw) ? $order->raw : [];
+        foreach ((array) data_get($raw, 'order_items', []) as $oi) {
+            if (is_array($oi)) {
+                $itemTags = $this->normalizeStringList(data_get($oi, 'item.tags', []));
+                if (in_array('resale_enabled', $itemTags, true)) {
+                    return true;
+                }
+            }
+        }
+
+        // Opcionalmente revisar tabla local meli_publications si tiene columna raw/tags (solo lectura BD)
+        try {
+            if (! Schema::hasTable('meli_publications') || ! Schema::hasColumn('meli_publications', 'raw')) {
+                return false;
+            }
+
+            $itemIds = [];
+            if ($order->relationLoaded('items')) {
+                foreach ($order->items as $it) {
+                    $mlm = trim((string) $it->item_id);
+                    if ($mlm !== '') {
+                        $itemIds[] = $mlm;
+                    }
+                }
+            }
+            if ($itemIds === []) {
+                return false;
+            }
+
+            $pubs = MeliPublication::query()
+                ->whereIn('mlm', array_values(array_unique($itemIds)))
+                ->when($order->meli_account_id !== null, fn ($q) => $q->where('meli_account_id', $order->meli_account_id))
+                ->get(['id', 'raw']);
+
+            foreach ($pubs as $pub) {
+                $pRaw = is_array($pub->raw) ? $pub->raw : [];
+                $pTags = $this->normalizeStringList($pRaw['tags'] ?? []);
+                if (in_array('resale_enabled', $pTags, true)) {
+                    return true;
+                }
+            }
+        } catch (\Throwable) {
+            return false;
+        }
+
+        return false;
     }
 
     /**

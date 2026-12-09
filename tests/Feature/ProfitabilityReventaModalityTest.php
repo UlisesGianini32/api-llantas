@@ -678,4 +678,194 @@ class ProfitabilityReventaModalityTest extends TestCase
         $this->assertStringContainsString('866.15', $csv);
         $this->assertStringContainsString('214.97', $csv);
     }
+
+    /**
+     * Prueba con fixture real sanitizado del diagnóstico productivo (PASO 5.5.6 — pedido 2000020071514656):
+     * - tags=['b2b','catalog','paid','not_delivered'], context.flows=['catalog','b2b'], buying_mode='buy_equals_pay'
+     * - sale_fee=null, marketplace_fee=null, full_unit_price=null, taxes.amount=null, payments[0].taxes_amount=0
+     * - total_amount=866.15, paid_amount=866.15 (NO es el pago del comprador final 1217.76)
+     * - shipping_raw.order_cost=1128.50, shipping_option.list_cost=110, senders[0].cost=110
+     * - Billing HTTP 200 results_count=0 (vacío NO equivale a conciliado ni a impuestos $0 definitivos)
+     * - Utilidad operativa estimada: 21497 centavos ($214.97), pendiente de conciliación y NO elegible para liquidación.
+     */
+    public function test_real_production_diagnostic_fixture_2000020071514656_reventa_confirmed(): void
+    {
+        config()->set('syscom.meli_recibes_estimate.shipping_absorb_mxn', 110.0);
+
+        $admin = $this->createAdmin();
+        $account = $this->createAccountWithConventionalTaxProfile($admin);
+
+        $order = MeliOrder::query()->create([
+            'meli_account_id' => $account->id,
+            'order_id' => '2000020071514656',
+            'status' => 'paid',
+            'shipping_id' => '48766992061',
+            'shipping_status' => 'ready_to_ship',
+            'shipping_raw' => [
+                'id' => 48766992061,
+                'order_cost' => 1128.50,
+                'shipping_option' => ['cost' => 0, 'list_cost' => 110],
+                'lead_time' => ['cost' => 0, 'list_cost' => 110],
+            ],
+            'seller_shipping_cost' => 110.00,
+            'seller_shipping_cost_source' => 'api_costs',
+            'seller_shipping_cost_raw' => [
+                'senders' => [['cost' => 110, 'save' => 110, 'discounts' => [['type' => 'mandatory', 'promoted_amount' => 110]]]],
+                'receiver' => ['cost' => 0],
+            ],
+            'syscom_order_folio' => 'SYS-REAL-225956',
+            'syscom_order_raw' => [
+                'resumen' => ['moneda' => 'MXN', 'fecha_creacion' => '2026-12-08T12:00:00-07:00'],
+                'totales' => ['subtotal' => 561.36, 'iva' => 89.82, 'total' => 651.18],
+            ],
+            'raw' => [
+                'id' => 2000020071514656,
+                'status' => 'paid',
+                'currency_id' => 'MXN',
+                'buying_mode' => 'buy_equals_pay',
+                'total_amount' => 866.15,
+                'paid_amount' => 866.15,
+                'tags' => ['b2b', 'catalog', 'paid', 'not_delivered'],
+                'context' => [
+                    'channel' => 'marketplace',
+                    'site' => 'MLM',
+                    'flows' => ['catalog', 'b2b'],
+                ],
+                'taxes' => ['amount' => null],
+                'order_items' => [
+                    [
+                        'item' => ['id' => 'MLM5959997090', 'seller_sku' => 'SYSCOM-225956'],
+                        'quantity' => 1,
+                        'unit_price' => 866.15,
+                        'full_unit_price' => null,
+                        'sale_fee' => null,
+                    ],
+                ],
+                'payments' => [
+                    [
+                        'id' => 7700112233,
+                        'status' => 'approved',
+                        'transaction_amount' => 866.15,
+                        'marketplace_fee' => null,
+                        'shipping_cost' => 0,
+                        'taxes_amount' => 0,
+                    ],
+                ],
+                'shipping' => ['id' => 48766992061],
+            ],
+            'created_at' => Carbon::parse('2026-12-08 12:00:00'),
+        ]);
+        MeliOrderItem::query()->create([
+            'meli_order_id' => $order->id,
+            'item_id' => 'MLM5959997090',
+            'sku' => 'SYSCOM-225956',
+            'title' => 'Producto Real Reventa',
+            'quantity' => 1,
+            'unit_price' => 866.15,
+        ]);
+
+        // Sincronizar Billing vacío (HTTP 200, results=[]) + shipment costs (senders[0].cost=110)
+        Http::fake([
+            'https://api.mercadolibre.com/billing/integration/group/ML/order/details*' => Http::response(['results' => []], 200),
+            'https://api.mercadolibre.com/shipments/48766992061/costs*' => Http::response([
+                'senders' => [['cost' => 110, 'save' => 110]],
+                'receiver' => ['cost' => 0],
+            ], 200),
+        ]);
+
+        app(MeliFinancialEventSyncService::class)->sync([
+            'account' => $account->id,
+            'order_id' => $order->order_id,
+            'max' => 5,
+            'delay_ms' => 0,
+        ]);
+
+        $row = app(ProfitabilityService::class)->calculateOrderProfitability($order->fresh());
+
+        $this->assertSame(MeliSaleModalityClassifier::MODALITY_REVENTA, $row['sale_modality']);
+        $this->assertSame(MeliSaleModalityClassifier::CONFIDENCE_CONFIRMED, $row['sale_modality_confidence']);
+        $this->assertSame('api_b2b_reventa_combined', $row['sale_modality_source']);
+
+        // Precio histórico desde shipping_raw.order_cost (1128.50), NO precio actual del item (1137.70)
+        $this->assertEquals(1128.50, $row['listing_price']);
+        // paid_amount (866.15) es el pago de la orden del vendedor, NO el del comprador final
+        $this->assertEquals(866.15, $row['order_paid_amount']);
+        $this->assertNull($row['buyer_paid_amount']);
+        $this->assertEquals(866.15, $row['seller_revenue']);
+
+        // Sin doble descuento del 15% ni de los $110 informativos de senders[0].cost
+        $this->assertEquals(0.0, $row['meli_fee']);
+        $this->assertFalse($row['meli_fee_is_hypothesis']);
+        $this->assertSame('reventa_included', $row['meli_fee_source']);
+        $this->assertEquals(0.0, $row['shipping_fee']);
+        $this->assertSame('reventa_ml_borne', $row['shipping_cost_status']);
+
+        // NO asume retenciones IVA/ISR = $0 definitivas por payments.taxes_amount=0 ni Billing vacío
+        $this->assertSame('reventa_pending_tax_evidence', $row['tax_status']);
+        $this->assertNull($row['taxes_fee']);
+        $this->assertNull($row['meli_net_received']);
+        $this->assertNull($row['net_profit']);
+
+        // Utilidad operativa estimada exacta: 866.15 - 651.18 = 214.97 (21497 centavos), NO conciliada
+        $this->assertEquals(214.97, $row['operating_profit_estimated']);
+        $this->assertSame(21497, $row['operating_profit_estimated_cents']);
+        $this->assertTrue($row['is_pending_reconciliation']);
+        $this->assertNotSame(OrderConsolidatedEconomicsService::QUALITY_CONCILIADA, $row['consolidated']['quality_state']);
+        $this->assertNull($row['consolidated']['operating_profit_reconciled_cents']);
+    }
+
+    /**
+     * Valida distinción entre:
+     * - B2B no confirmada como reventa (sin order_cost > total_amount ni resale_enabled) -> pending_classification (ambiguous)
+     * - B2B con sale_fee > 0 -> conventional (confirmed)
+     * - Publicación con resale_enabled aislada en venta con sale_fee > 0 -> conventional (resale_enabled solo NO fuerza reventa)
+     */
+    public function test_b2b_unconfirmed_vs_b2b_conventional_vs_resale_enabled_alone(): void
+    {
+        $admin = $this->createAdmin();
+        $account = $this->createAccountWithConventionalTaxProfile($admin);
+        $classifier = new MeliSaleModalityClassifier();
+
+        // 1) B2B sin comisión pero SIN order_cost divergente ni resale_enabled -> pending_classification
+        $b2bUnconfirmed = MeliOrder::query()->create([
+            'meli_account_id' => $account->id,
+            'order_id' => '2000020071515001',
+            'status' => 'paid',
+            'raw' => [
+                'buying_mode' => 'buy_equals_pay',
+                'total_amount' => 866.15,
+                'paid_amount' => 866.15,
+                'tags' => ['b2b', 'paid'],
+                'context' => ['flows' => ['b2b']],
+                'order_items' => [['unit_price' => 866.15, 'sale_fee' => null]],
+                'payments' => [['transaction_amount' => 866.15, 'marketplace_fee' => null]],
+            ],
+            'shipping_raw' => ['order_cost' => 866.15],
+        ]);
+        $res1 = $classifier->classify($b2bUnconfirmed);
+        $this->assertSame(MeliSaleModalityClassifier::MODALITY_PENDING_CLASSIFICATION, $res1['modality']);
+        $this->assertSame(MeliSaleModalityClassifier::CONFIDENCE_AMBIGUOUS, $res1['confidence']);
+
+        // 2) B2B + buy_equals_pay + sale_fee=null + publicación local resale_enabled (sin order_cost aún) -> reventa (probable)
+        $res2 = $classifier->classify($b2bUnconfirmed, null, null, ['tags' => ['resale_enabled']]);
+        $this->assertSame(MeliSaleModalityClassifier::MODALITY_REVENTA, $res2['modality']);
+        $this->assertSame(MeliSaleModalityClassifier::CONFIDENCE_PROBABLE, $res2['confidence']);
+
+        // 3) B2B convencional con sale_fee > 0 -> conventional (confirmed)
+        $b2bConventional = MeliOrder::query()->create([
+            'meli_account_id' => $account->id,
+            'order_id' => '2000020071515002',
+            'status' => 'paid',
+            'raw' => [
+                'buying_mode' => 'buy_it_now',
+                'total_amount' => 1128.50,
+                'tags' => ['b2b', 'paid'],
+                'context' => ['flows' => ['b2b']],
+                'order_items' => [['unit_price' => 1128.50, 'sale_fee' => 152.35]],
+            ],
+        ]);
+        $res3 = $classifier->classify($b2bConventional, null, null, ['tags' => ['resale_enabled']]);
+        $this->assertSame(MeliSaleModalityClassifier::MODALITY_CONVENTIONAL, $res3['modality']);
+        $this->assertSame(MeliSaleModalityClassifier::CONFIDENCE_CONFIRMED, $res3['confidence']);
+    }
 }
