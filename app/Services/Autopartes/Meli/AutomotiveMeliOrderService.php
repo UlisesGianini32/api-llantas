@@ -65,7 +65,8 @@ class AutomotiveMeliOrderService
         };
 
         $processed = [];
-        foreach (array_values($orderJson['order_items']) as $idx => $line) {
+        $seenSignatures = [];
+        foreach (array_values($orderJson['order_items']) as $line) {
             if (! is_array($line) || ! is_array($line['item'] ?? null)) {
                 continue;
             }
@@ -76,8 +77,20 @@ class AutomotiveMeliOrderService
             $variationId = isset($line['item']['variation_id']) && $line['item']['variation_id'] !== null
                 ? (string) $line['item']['variation_id']
                 : null;
+            $sellerSku = trim((string) ($line['item']['seller_sku'] ?? ($line['item']['seller_custom_field'] ?? '')));
             $qty = max(1, (int) ($line['quantity'] ?? 1));
-            $itemKey = "{$mlmId}:".($variationId ?: '0').":line{$idx}";
+
+            // P0-06: Identidad estable de partida independiente del orden en el array
+            $remoteLineId = trim((string) ($line['id'] ?? ''));
+            if ($remoteLineId !== '') {
+                $itemKey = "{$mlmId}:id:{$remoteLineId}";
+            } else {
+                $baseSig = "{$mlmId}:".($variationId ?: '0').':sku:'.($sellerSku !== '' ? $sellerSku : 'none');
+                $seenSignatures[$baseSig] = ($seenSignatures[$baseSig] ?? 0) + 1;
+                $itemKey = $seenSignatures[$baseSig] === 1
+                    ? $baseSig
+                    : "{$baseSig}#{$seenSignatures[$baseSig]}";
+            }
 
             $order = $this->processOrderEvent([
                 'meli_account_id' => (int) $account->getKey(),
@@ -185,18 +198,7 @@ class AutomotiveMeliOrderService
 
     private function handlePaidAndReserve(AutomotiveMeliOrder $order): AutomotiveMeliOrder
     {
-        if ($order->dispatched_at !== null || $order->reserved_from_quota) {
-            return $order->fresh();
-        }
-
-        $this->reservationService->commitQuotaForOrder($order);
-        $order->refresh();
-        $order->paid_at = $order->paid_at ?? now();
-        $order->order_status = AutomotiveMeliOrder::STATUS_RESERVED;
-        $order->appendEvent('paid_and_reserved', ['quantity' => $order->quantity]);
-        $order->save();
-
-        return $order->fresh();
+        return $this->reservationService->commitOrderPaymentAtomically($order);
     }
 
     private function handleDispatch(AutomotiveMeliOrder $order, ?User $actor, bool $physicalDispatchConfirmed): AutomotiveMeliOrder

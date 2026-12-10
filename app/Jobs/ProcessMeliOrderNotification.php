@@ -97,11 +97,22 @@ class ProcessMeliOrderNotification implements ShouldQueue
                     app(\App\Services\Autopartes\Meli\AutomotiveMeliOrderService::class)
                         ->syncOrderFromMercadoLibre($account, $orderId);
                 } catch (\Throwable $autopartesException) {
+                    $sanitizedAutoErr = $healthStore->sanitize($autopartesException->getMessage());
                     Log::channel('meli_orders')->warning('MELI WEBHOOK: fallo aislado en hook de Autopartes HMO', [
                         'order_id' => $orderId,
                         'meli_account_id' => $account->id,
-                        'error' => $healthStore->sanitize($autopartesException->getMessage()),
+                        'error' => $sanitizedAutoErr,
                     ]);
+                    // P0-07: Persistir fallo para recuperación idempotente y alertas sin afectar otros módulos
+                    try {
+                        app(\App\Services\Autopartes\Meli\AutomotiveMeliOrderRecoveryService::class)
+                            ->recordFailure($account, (string) $orderId, $sanitizedAutoErr);
+                    } catch (\Throwable $persistErr) {
+                        Log::channel('meli_orders')->error('MELI WEBHOOK: no se pudo persistir fallo HMO para recuperación', [
+                            'order_id' => $orderId,
+                            'error' => $healthStore->sanitize($persistErr->getMessage()),
+                        ]);
+                    }
                 }
             }
 

@@ -7,6 +7,7 @@ use App\Http\Controllers\Autopartes\InventoryController;
 use App\Http\Controllers\Autopartes\MeliAiController;
 use App\Http\Controllers\Autopartes\MeliController;
 use App\Http\Controllers\Autopartes\MeliMediaController;
+use App\Http\Controllers\Autopartes\MeliOrderOperationsController;
 use App\Http\Controllers\Autopartes\MeliPublishController;
 use App\Http\Controllers\Autopartes\MovementController;
 use App\Http\Controllers\Autopartes\PosController;
@@ -128,4 +129,10 @@ Route::middleware(['auth', RequireAutopartesEnabled::class])->prefix('autopartes
     Route::post('/mercado-libre/publicaciones/{publication}/pausar', [MeliPublishController::class, 'pause'])->name('meli.publications.pause');
     Route::post('/mercado-libre/publicaciones/{publication}/reconciliar', [MeliPublishController::class, 'reconcile'])->name('meli.publications.reconcile');
     Route::post('/mercado-libre/stock/sincronizar', [MeliPublishController::class, 'syncStock'])->name('meli.stock.sync');
+
+    // Fase 5.1: Operación real de pedidos HMO (despacho físico, devoluciones idempotentes y recuperación)
+    Route::get('/mercado-libre/pedidos', [MeliOrderOperationsController::class, 'index'])->name('meli.orders.index');
+    Route::post('/mercado-libre/pedidos/{order}/despachar', [MeliOrderOperationsController::class, 'confirmDispatch'])->name('meli.orders.dispatch');
+    Route::post('/mercado-libre/pedidos/{order}/devolucion', [MeliOrderOperationsController::class, 'confirmReturn'])->name('meli.orders.return');
+    Route::post('/mercado-libre/pedidos/recuperar/{failure}', [MeliOrderOperationsController::class, 'retryFailure'])->name('meli.orders.recover');
 });

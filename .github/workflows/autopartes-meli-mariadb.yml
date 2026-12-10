@@ -15,20 +15,20 @@ concurrency:
 
 jobs:
   mariadb-10-5-29-validation:
-    name: MariaDB 10.5.29 Migrations, Regression & Multiprocess Concurrency
+    name: PHP 8.4 + MariaDB 10.5.29 Migrations, Regression & Multiprocess Concurrency
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     services:
       mariadb:
         image: mariadb:10.5.29
         env:
-          MARIADB_ROOT_PASSWORD: testing_isolated_pw
+          MARIADB_ROOT_PASSWORD: root_isolated_ci_pw
           MARIADB_DATABASE: autopartes_core_test
         ports:
           - 33079:3306
         options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -ptesting_isolated_pw --silent"
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot_isolated_ci_pw --silent"
           --health-interval=10s
           --health-timeout=5s
           --health-retries=5
@@ -38,18 +38,18 @@ jobs:
       APP_KEY: base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
       DB_CONNECTION: mysql
       DB_HOST: 127.0.0.1
-      DB_PORT: 33079
+      DB_PORT: "33079"
       DB_DATABASE: autopartes_core_test
-      DB_USERNAME: root
-      DB_PASSWORD: testing_isolated_pw
-      AUTOPARTES_DB_CONNECTION: mysql
-      AUTOPARTES_DB_HOST: 127.0.0.1
-      AUTOPARTES_DB_PORT: 33079
-      AUTOPARTES_DB_DATABASE: autopartes_hmo_test
-      AUTOPARTES_DB_USERNAME: root
-      AUTOPARTES_DB_PASSWORD: testing_isolated_pw
+      DB_USERNAME: core_test_user
+      DB_PASSWORD: core_test_user_pw
+      DB_AUTOPARTES_CONNECTION: mysql
+      DB_AUTOPARTES_HOST: 127.0.0.1
+      DB_AUTOPARTES_PORT: "33079"
+      DB_AUTOPARTES_DATABASE: autopartes_hmo_test
+      DB_AUTOPARTES_USERNAME: autopartes_test_user
+      DB_AUTOPARTES_PASSWORD: autopartes_test_user_pw
       AUTOPARTES_MARIADB_TEST_ENABLED: "true"
-      CACHE_STORE: array
+      CACHE_STORE: file
       QUEUE_CONNECTION: sync
       SESSION_DRIVER: array
 
@@ -57,44 +57,106 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup PHP 8.2
+      - name: Setup PHP 8.4 with required composer.lock extensions
         uses: shivammathur/setup-php@v2
         with:
-          php-version: "8.2"
-          extensions: pdo_mysql, mbstring, xml, bcmath, gd, curl, json
+          php-version: "8.4"
+          extensions: pdo_mysql, pdo_sqlite, mbstring, xml, bcmath, gd, curl, json, zip, fileinfo, iconv, dom, simplexml, xmlreader, xmlwriter
           coverage: none
 
-      - name: Install Composer dependencies
-        run: composer install --no-interaction --prefer-dist --no-progress
-
-      - name: Verify MariaDB 10.5.29 & create disposable testing schemas
+      - name: Verify PHP version & install Composer dependencies (exact lock, no ignore-platform-reqs)
         run: |
-          mysql -h 127.0.0.1 -P 33079 -uroot -ptesting_isolated_pw -e "
+          php -v
+          composer install --no-interaction --prefer-dist --no-progress
+          composer check-platform-reqs
+
+      - name: Provision isolated MariaDB 10.5.29 testing schemas and dedicated SQL users
+        run: |
+          mysql -h 127.0.0.1 -P 33079 -uroot -proot_isolated_ci_pw -e "
             SELECT VERSION() AS mariadb_version;
             CREATE DATABASE IF NOT EXISTS autopartes_core_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
             CREATE DATABASE IF NOT EXISTS autopartes_hmo_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
             CREATE DATABASE IF NOT EXISTS autopartes_hmo_upgrade_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+            CREATE USER IF NOT EXISTS 'core_test_user'@'%' IDENTIFIED BY 'core_test_user_pw';
+            CREATE USER IF NOT EXISTS 'autopartes_test_user'@'%' IDENTIFIED BY 'autopartes_test_user_pw';
+
+            GRANT ALL PRIVILEGES ON autopartes_core_test.* TO 'core_test_user'@'%';
+            GRANT ALL PRIVILEGES ON autopartes_hmo_test.* TO 'autopartes_test_user'@'%';
+            GRANT ALL PRIVILEGES ON autopartes_hmo_upgrade_test.* TO 'autopartes_test_user'@'%';
+            FLUSH PRIVILEGES;
             SHOW DATABASES LIKE 'autopartes_%_test';
           "
 
-      - name: Run fresh core + autopartes migrations (000001..000011) on MariaDB 10.5.29
+      - name: Verify Laravel effective connections, MariaDB 10.5.29 exact version & AutopartesConnectionGuard
+        run: |
+          php -r '
+            require "vendor/autoload.php";
+            $app = require "bootstrap/app.php";
+            $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+
+            $core = Illuminate\Support\Facades\DB::connection();
+            $auto = Illuminate\Support\Facades\DB::connection("autopartes");
+
+            $coreVer = $core->selectOne("SELECT VERSION() AS v, DATABASE() AS db, CURRENT_USER() AS u");
+            $autoVer = $auto->selectOne("SELECT VERSION() AS v, DATABASE() AS db, CURRENT_USER() AS u");
+
+            $info = [
+              "core" => [
+                "driver" => $core->getDriverName(),
+                "host" => config("database.connections." . config("database.default") . ".host"),
+                "port" => config("database.connections." . config("database.default") . ".port"),
+                "database" => $coreVer->db,
+                "user" => $coreVer->u,
+                "version" => $coreVer->v,
+              ],
+              "autopartes" => [
+                "driver" => $auto->getDriverName(),
+                "host" => config("database.connections.autopartes.host"),
+                "port" => config("database.connections.autopartes.port"),
+                "database" => $autoVer->db,
+                "user" => $autoVer->u,
+                "version" => $autoVer->v,
+              ],
+            ];
+            echo json_encode($info, JSON_PRETTY_PRINT) . PHP_EOL;
+
+            if (!str_contains((string) $autoVer->v, "10.5.29")) {
+              fwrite(STDERR, "ERROR: Se requiere MariaDB 10.5.29 exacta, detectada: {$autoVer->v}\n");
+              exit(1);
+            }
+            if ($coreVer->db === $autoVer->db || $coreVer->u === $autoVer->u) {
+              fwrite(STDERR, "ERROR: Core y Autopartes deben usar bases y usuarios SQL separados.\n");
+              exit(1);
+            }
+            App\Support\AutopartesConnectionGuard::assertDedicatedConnectionSafe();
+            App\Support\AutopartesConnectionGuard::assertRuntimeIsolation(verifyGrants: true);
+            echo "GUARD_AND_MARIADB_10_5_29_VERIFIED\n";
+          '
+
+      - name: Run fresh core + autopartes migrations (000001..000012) on MariaDB 10.5.29
         run: |
           php artisan migrate --force
           php artisan migrate --database=autopartes --path=database/migrations/autopartes --force
 
-      - name: Verify additive upgrade path from pre-Fase-1 (000006) to Fase-5 (000011)
+      - name: Verify additive upgrade path from pre-Fase-1 (000006) to Fase-5.1 (000012)
         env:
-          AUTOPARTES_DB_DATABASE: autopartes_hmo_upgrade_test
+          DB_AUTOPARTES_DATABASE: autopartes_hmo_upgrade_test
         run: |
           for f in database/migrations/autopartes/*00000[1-6]_*.php; do
             php artisan migrate --database=autopartes --path="$f" --force
           done
           php artisan migrate --database=autopartes --path=database/migrations/autopartes --force
 
-      - name: Run real multiprocess concurrency tests on MariaDB 10.5.29
+      - name: Run effective MariaDB 10.5.29 integration & regression test suite
+        run: php artisan test tests/Feature/AutopartesMeliMariaDbRegressionTest.php --stop-on-failure
+
+      - name: Run 10-scenario real multiprocess concurrency tests on MariaDB 10.5.29
         run: php artisan test tests/Feature/AutopartesMeliMariaDbConcurrencyTest.php --stop-on-failure
 
-      - name: Run full Autopartes Mercado Libre Phase 1-5 regression suite
+      - name: Run SQLite isolated functional regression suite (Phases 1-5 + nav + scanner)
+        env:
+          AUTOPARTES_MARIADB_TEST_ENABLED: "false"
         run: >-
           php artisan test
           tests/Feature/AutopartesMeliPhase5StabilizationTest.php

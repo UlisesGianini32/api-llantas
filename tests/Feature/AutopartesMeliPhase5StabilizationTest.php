@@ -16,6 +16,8 @@ use App\Models\AutomotiveMeliChannelQuota;
 use App\Models\AutomotiveMeliDraft;
 use App\Models\AutomotiveMeliMediaCandidate;
 use App\Models\AutomotiveMeliOrder;
+use App\Models\AutomotiveMeliOrderReturnReceipt;
+use App\Models\AutomotiveMeliOrderSyncFailure;
 use App\Models\AutomotiveMeliPublication;
 use App\Models\AutomotiveMeliQuotaLocation;
 use App\Models\AutomotivePart;
@@ -67,6 +69,7 @@ class AutopartesMeliPhase5StabilizationTest extends TestCase
         '2026_12_09_000009_add_phase3_media_and_global_quota_tables.php',
         '2026_12_09_000010_add_phase4_publications_quotas_and_orders_tables.php',
         '2026_12_09_000011_add_phase5_location_reservations_and_order_items_tables.php',
+        '2026_12_09_000012_add_phase5_1_return_receipts_and_order_recovery_tables.php',
     ];
 
     private AutomotiveBranch $hmo;
@@ -557,6 +560,7 @@ class AutopartesMeliPhase5StabilizationTest extends TestCase
 
         // Timeout remoto durante reduceActivePublicationQuotaSafely -> conserva reserva local intacta (sigue en 3)
         Http::fake([
+            'https://api.mercadolibre.com/orders/search*' => Http::response(['results' => []], 200),
             'https://api.mercadolibre.com/items/MLM-ACTIVE-07' => Http::sequence()
                 ->pushFailedConnection('cURL error 28: Timeout on PUT /items')
                 ->push(['id' => 'MLM-ACTIVE-07', 'available_quantity' => 1, 'status' => 'active'], 200),
@@ -664,6 +668,160 @@ class AutopartesMeliPhase5StabilizationTest extends TestCase
         $liveBatch = $syncSvc->syncBatch($this->hmo, $this->account1, [$retriedPub->id], $this->publisher, false);
         $this->assertTrue($liveBatch[0]['ok'] ?? false);
         $this->assertSame(1, $liveBatch[0]['synced_quantity'] ?? null, 'Nunca debe incrementar remotamente a 2 con política conservadora.');
+    }
+
+    public function test_p0_05_p0_07_p0_08_p0_09_partial_return_idempotency_recovery_rbac_endpoints_and_safe_reduction(): void
+    {
+        AutomotiveInventoryBalance::create([
+            'branch_id' => $this->hmo->id,
+            'automotive_part_id' => $this->ph5536->id,
+            'automotive_location_id' => $this->loc1->id,
+            'physical_quantity' => 10,
+            'reserved_quantity' => 0,
+        ]);
+
+        $pub = AutomotiveMeliPublication::create([
+            'automotive_part_id' => $this->ph5536->id,
+            'branch_id' => $this->hmo->id,
+            'meli_account_id' => $this->account1->id,
+            'seller_id' => '7001001',
+            'mlm_id' => 'MLM-F51-OP',
+            'stable_sku' => 'HMO-PH5536-F51',
+            'published_price_mxn' => '289.00',
+            'published_quantity' => 4,
+            'allocated_quota' => 4,
+            'local_status' => AutomotiveMeliPublication::STATUS_PUBLISHED,
+            'idempotency_key' => 'idem-f51-op',
+        ]);
+
+        /** @var AutomotiveMeliReservationService $resSvc */
+        $resSvc = app(AutomotiveMeliReservationService::class);
+        $resSvc->allocateChannelQuota($this->hmo, $this->ph5536, $this->account1->id, 4, $this->publisher, $pub);
+
+        // P0-07: Webhook HMO falla tras agotar reintentos HTTP -> persiste en automotive_meli_order_sync_failures
+        Http::fake([
+            'https://api.mercadolibre.com/orders/20000510001' => Http::sequence()
+                ->push(['error' => 'upstream_503'], 503)
+                ->push(['error' => 'upstream_503'], 503)
+                ->push(['error' => 'upstream_503'], 503)
+                ->push([
+                    'id' => 20000510001,
+                    'status' => 'paid',
+                    'order_items' => [
+                        ['id' => 'item-line-99', 'item' => ['id' => 'MLM-F51-OP', 'seller_sku' => 'HMO-PH5536-F51'], 'quantity' => 3],
+                    ],
+                ], 200),
+            'https://api.mercadolibre.com/orders/search*' => Http::response([
+                'results' => [['id' => 20000519999]],
+            ], 200),
+        ]);
+
+        $ordersMock = Mockery::mock(MeliOrderSyncService::class);
+        $ordersMock->shouldReceive('makeApiUserForAccount')->once()->andReturn($this->publisher);
+        $ordersMock->shouldReceive('syncOrderById')->once();
+        $healthMock = Mockery::mock(MeliOrderSyncHealthStore::class);
+        $healthMock->shouldReceive('recordWebhookEvent')->with('processed')->once();
+        $healthMock->shouldReceive('sanitize')->andReturnUsing(fn ($m) => (string) $m);
+
+        (new ProcessMeliOrderNotification([
+            'resource' => '/orders/20000510001',
+            'user_id' => '7001001',
+            'topic' => 'orders_v2',
+        ]))->handle($ordersMock, $healthMock);
+
+        $failure = AutomotiveMeliOrderSyncFailure::where('meli_order_id', '20000510001')->firstOrFail();
+        $this->assertSame(AutomotiveMeliOrderSyncFailure::STATUS_PENDING_RECOVERY, $failure->status);
+        $this->assertTrue($failure->has_unreserved_paid_alert);
+
+        // P0-09: Con fallo pendiente de recuperación, la reducción de cupo se BLOQUEA y conserva reserva
+        try {
+            $resSvc->reduceActivePublicationQuotaSafely($this->hmo, $this->ph5536, $pub, $this->account1, 1, $this->publisher);
+            $this->fail('Debió bloquear reducción mientras existe un fallo de sincronización pendiente.');
+        } catch (ValidationException $e) {
+            $this->assertStringContainsString('pendientes de recuperación', $e->getMessage());
+        }
+
+        // Comando dry-run reporta 1 fallo pendiente sin modificarlo
+        $this->artisan('autopartes:meli-recover-orders')->assertExitCode(0);
+        $this->assertSame(AutomotiveMeliOrderSyncFailure::STATUS_PENDING_RECOVERY, $failure->fresh()->status);
+
+        // P0-07 + P0-08: Reintento manual por endpoint operativo autorizado
+        $this->actingAs($this->publisher)
+            ->postJson("/autopartes/HMO/mercado-libre/pedidos/recuperar/{$failure->id}")
+            ->assertOk()
+            ->assertJsonPath('result.ok', true)
+            ->assertJsonPath('failure.status', AutomotiveMeliOrderSyncFailure::STATUS_RECOVERED);
+
+        $order = AutomotiveMeliOrder::where('meli_order_id', '20000510001')->firstOrFail();
+        $this->assertSame('MLM-F51-OP:id:item-line-99', $order->order_item_key);
+
+        // P0-09: Aunque ya no haya fallos locales, si ML reporta venta remota no conciliada (20000519999), bloquea reducción
+        try {
+            $resSvc->reduceActivePublicationQuotaSafely($this->hmo, $this->ph5536, $pub->fresh(), $this->account1, 3, $this->publisher);
+            $this->fail('Debió bloquear reducción ante venta remota no conciliada.');
+        } catch (ValidationException $e) {
+            $this->assertStringContainsString('20000519999', $e->getMessage());
+        }
+
+        // P0-08: Usuario SIN permiso recibe 403 en endpoint real de despacho
+        $unauthorized = User::factory()->withoutTwoFactor()->create(['role' => User::ROLE_BRANCH_RESTRICTED, 'name' => 'Sin Permiso']);
+        $this->grantCapabilities($unauthorized, $this->hmo, [BranchCatalogAccess::MELI_VIEW]);
+        $this->actingAs($unauthorized)
+            ->postJson("/autopartes/HMO/mercado-libre/pedidos/{$order->id}/despachar", [
+                'physical_dispatch_confirmed' => true,
+                'quantity' => 3,
+            ])
+            ->assertForbidden();
+
+        // Operador autorizado despacha físicamente (10 -> 7)
+        $this->actingAs($this->publisher)
+            ->postJson("/autopartes/HMO/mercado-libre/pedidos/{$order->id}/despachar", [
+                'physical_dispatch_confirmed' => true,
+                'quantity' => 3,
+            ])
+            ->assertOk()
+            ->assertJsonPath('order.dispatched_quantity', 3);
+        $this->assertSame(7, app(AutomotiveStockService::class)->branchPhysicalStock($this->ph5536, $this->hmo));
+
+        // P0-05: Devolución parcial de 1 unidad con receipt_key='REC-A' (7 -> 8)
+        $this->actingAs($this->publisher)
+            ->postJson("/autopartes/HMO/mercado-libre/pedidos/{$order->id}/devolucion", [
+                'physically_received' => true,
+                'condition_ok' => true,
+                'returned_quantity' => 1,
+                'return_receipt_key' => 'REC-A',
+                'return_case_id' => 'CASE-F51',
+            ])
+            ->assertOk()
+            ->assertJsonPath('order.returned_quantity', 1);
+        $this->assertSame(8, app(AutomotiveStockService::class)->branchPhysicalStock($this->ph5536, $this->hmo));
+
+        // Reenvío exacto de 'REC-A' cuando aún faltan 2 unidades por devolver -> IDEMPOTENTE (sigue en 8, NO sube a 9!)
+        $this->actingAs($this->publisher)
+            ->postJson("/autopartes/HMO/mercado-libre/pedidos/{$order->id}/devolucion", [
+                'physically_received' => true,
+                'condition_ok' => true,
+                'returned_quantity' => 1,
+                'return_receipt_key' => 'REC-A',
+                'return_case_id' => 'CASE-F51',
+            ])
+            ->assertOk()
+            ->assertJsonPath('order.returned_quantity', 1);
+        $this->assertSame(8, app(AutomotiveStockService::class)->branchPhysicalStock($this->ph5536, $this->hmo));
+        $this->assertSame(1, AutomotiveMeliOrderReturnReceipt::where('order_id', $order->id)->count());
+
+        // Nueva recepción legítima distinta 'REC-B' -> sube 8 -> 9
+        $this->actingAs($this->publisher)
+            ->postJson("/autopartes/HMO/mercado-libre/pedidos/{$order->id}/devolucion", [
+                'physically_received' => true,
+                'condition_ok' => true,
+                'returned_quantity' => 1,
+                'return_receipt_key' => 'REC-B',
+                'return_case_id' => 'CASE-F51',
+            ])
+            ->assertOk()
+            ->assertJsonPath('order.returned_quantity', 2);
+        $this->assertSame(9, app(AutomotiveStockService::class)->branchPhysicalStock($this->ph5536, $this->hmo));
     }
 
     private function preparePublishablePart(AutomotivePart $part, string $channelPriceMxn, bool $conditionVerified = true): AutomotiveMeliDraft

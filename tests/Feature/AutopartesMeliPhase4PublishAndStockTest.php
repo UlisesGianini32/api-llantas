@@ -61,6 +61,7 @@ class AutopartesMeliPhase4PublishAndStockTest extends TestCase
         '2026_12_09_000009_add_phase3_media_and_global_quota_tables.php',
         '2026_12_09_000010_add_phase4_publications_quotas_and_orders_tables.php',
         '2026_12_09_000011_add_phase5_location_reservations_and_order_items_tables.php',
+        '2026_12_09_000012_add_phase5_1_return_receipts_and_order_recovery_tables.php',
     ];
 
     private AutomotiveBranch $hmo;
