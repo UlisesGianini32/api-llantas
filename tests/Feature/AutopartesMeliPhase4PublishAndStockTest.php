@@ -60,6 +60,7 @@ class AutopartesMeliPhase4PublishAndStockTest extends TestCase
         '2026_12_09_000008_add_phase2_ai_and_commercial_validation_tables.php',
         '2026_12_09_000009_add_phase3_media_and_global_quota_tables.php',
         '2026_12_09_000010_add_phase4_publications_quotas_and_orders_tables.php',
+        '2026_12_09_000011_add_phase5_location_reservations_and_order_items_tables.php',
     ];
 
     private AutomotiveBranch $hmo;
@@ -324,7 +325,7 @@ class AutopartesMeliPhase4PublishAndStockTest extends TestCase
             ->assertOk()
             ->assertJsonPath('preview.eligible', true)
             ->assertJsonPath('preview.stock.physical_stock', 62)
-            ->assertJsonPath('preview.estimates.is_estimate', true);
+            ->assertJsonPath('preview.costs.status', 'pending_official_lookup');
         Http::assertNothingSent();
 
         // 2. Publicación individual simulada (PH5536, 2 unidades) + bloqueo de duplicado + pausa
@@ -452,6 +453,7 @@ class AutopartesMeliPhase4PublishAndStockTest extends TestCase
             'mlm_id' => 'MLM-ORD-TEST',
             'quantity' => 1,
             'event' => 'dispatched',
+            'physical_dispatch_confirmed' => true,
         ], $this->publisher);
 
         $this->assertSame(61, $stockSvc->branchPhysicalStock($this->ph5536, $this->hmo));
@@ -600,6 +602,10 @@ class AutopartesMeliPhase4PublishAndStockTest extends TestCase
             'verified_brand' => 'MARCA_VERIFICADA',
             'commercial_mpn' => $part->manufacturer_part_number,
             'commercial_description' => 'Descripción técnica verificada de '.$part->code,
+            'condition' => 'new',
+            'condition_verified' => true,
+            'condition_verified_by' => $this->publisher->id,
+            'condition_verified_at' => now(),
             'channel_price_mxn' => $channelPriceMxn,
             'channel_price_approved_by' => $this->publisher->id,
             'channel_price_approved_at' => now(),

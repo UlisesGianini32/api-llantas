@@ -100,6 +100,8 @@ return [
             FILTER_VALIDATE_BOOLEAN
         ),
         'stock_sync_enabled' => filter_var(env('AUTOPARTES_MELI_STOCK_SYNC_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'stock_sync_allow_remote_increase' => filter_var(env('AUTOPARTES_MELI_STOCK_SYNC_ALLOW_INCREASE', false), FILTER_VALIDATE_BOOLEAN),
+        'reconciliation_window_minutes' => max(5, (int) env('AUTOPARTES_MELI_RECONCILIATION_WINDOW_MINUTES', 30)),
         'orders_processing_enabled' => filter_var(env('AUTOPARTES_MELI_ORDERS_PROCESSING_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
         'pilot_codes' => array_values(array_filter(array_map('trim', explode(',', (string) env('AUTOPARTES_MELI_PILOT_CODES', 'PH5536,PH5526,R-836'))))),
     ],

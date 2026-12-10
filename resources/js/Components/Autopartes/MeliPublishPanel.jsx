@@ -210,15 +210,25 @@ export default function MeliPublishPanel({
                             <div className="font-bold">{preview.stock?.meli_allocated_quota ?? 0}</div>
                         </div>
                         <div className="rounded bg-white p-2 dark:bg-neutral-900">
-                            <div className="text-[10px] text-slate-500">Comisión est. (~{preview.estimates?.commission_rate_pct}%)</div>
-                            <div className="font-bold">${preview.estimates?.estimated_commission_mxn ?? '—'} MXN</div>
+                            <div className="text-[10px] text-slate-500">Comisión ML</div>
+                            <div className="font-bold">
+                                {preview.costs?.commission_mxn !== null && preview.costs?.commission_mxn !== undefined
+                                    ? `$${preview.costs.commission_mxn} MXN`
+                                    : 'Pendiente consulta oficial'}
+                            </div>
                         </div>
                         <div className="rounded bg-white p-2 dark:bg-neutral-900">
-                            <div className="text-[10px] text-slate-500">Envío estimado</div>
-                            <div className="font-bold">${preview.estimates?.estimated_shipping_mxn ?? '—'} MXN</div>
+                            <div className="text-[10px] text-slate-500">Envío ML</div>
+                            <div className="font-bold">
+                                {preview.costs?.shipping_mxn !== null && preview.costs?.shipping_mxn !== undefined
+                                    ? `$${preview.costs.shipping_mxn} MXN`
+                                    : 'Pendiente consulta oficial'}
+                            </div>
                         </div>
                     </div>
-                    <p className="text-[11px] italic text-slate-500">{preview.estimates?.note}</p>
+                    <p className="text-[11px] italic text-slate-500">
+                        {preview.costs?.note || 'Costos de comisión y envío pendientes de consulta oficial a Mercado Libre. Vista previa local; no sustituye validación oficial de ML.'}
+                    </p>
                 </div>
             )}
         </div>

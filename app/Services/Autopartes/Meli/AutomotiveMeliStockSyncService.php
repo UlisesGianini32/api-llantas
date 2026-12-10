@@ -69,8 +69,18 @@ class AutomotiveMeliStockSyncService
                 ->where('publication_id', $pub->getKey())
                 ->first();
 
-            // Nunca incrementar por encima del cupo asignado autorizado
-            $targetAvailable = $quota ? $quota->availableInChannel() : 0;
+            // P1-04: Estrategia conservadora frente a ventas concurrentes.
+            // Bloquear incrementos automáticos remotos durante el piloto (allow_remote_increase=false).
+            $localTarget = $quota ? $quota->availableInChannel() : 0;
+            $allowIncrease = (bool) config('autopartes.meli.stock_sync_allow_remote_increase', false);
+            $remoteCurrent = (int) $pub->published_quantity;
+
+            if (! $allowIncrease && $localTarget > $remoteCurrent) {
+                $targetAvailable = $remoteCurrent;
+            } else {
+                $targetAvailable = $localTarget;
+            }
+
             $shouldPause = $targetAvailable <= 0;
 
             if ($dryRun) {
@@ -79,6 +89,7 @@ class AutomotiveMeliStockSyncService
                     'mlm_id' => $pub->mlm_id,
                     'dry_run' => true,
                     'target_available_quantity' => $targetAvailable,
+                    'increase_blocked' => ! $allowIncrease && $localTarget > $remoteCurrent,
                     'target_status' => $shouldPause ? 'paused' : 'active',
                 ];
 

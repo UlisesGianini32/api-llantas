@@ -85,6 +85,26 @@ class ProcessMeliOrderNotification implements ShouldQueue
             $orders->syncOrderById($apiUser, $orderId);
             $healthStore->recordWebhookEvent('processed');
 
+            // P0-05: Hook mínimo y aislado para pedidos de Autopartes HMO (protegido por feature flags;
+            // nunca altera ni interrumpe el procesamiento de SYSCOM, llantas o belleza).
+            if (
+                config('autopartes.enabled', false)
+                && config('autopartes.meli.enabled', false)
+                && config('autopartes.meli.orders_processing_enabled', false)
+                && ! config('autopartes.block_external_channels', false)
+            ) {
+                try {
+                    app(\App\Services\Autopartes\Meli\AutomotiveMeliOrderService::class)
+                        ->syncOrderFromMercadoLibre($account, $orderId);
+                } catch (\Throwable $autopartesException) {
+                    Log::channel('meli_orders')->warning('MELI WEBHOOK: fallo aislado en hook de Autopartes HMO', [
+                        'order_id' => $orderId,
+                        'meli_account_id' => $account->id,
+                        'error' => $healthStore->sanitize($autopartesException->getMessage()),
+                    ]);
+                }
+            }
+
             Log::channel('meli_orders')->info('MELI WEBHOOK: orders_v2 procesado', [
                 'order_id' => $orderId,
                 'meli_account_id' => $account->id,

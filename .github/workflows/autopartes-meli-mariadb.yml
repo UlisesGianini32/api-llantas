@@ -1,0 +1,114 @@
+name: Autopartes ML MariaDB 10.5.29 Validation
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/autopartes-hmo-meli
+  pull_request:
+    branches:
+      - deploy/autopartes-hmo-r6
+
+concurrency:
+  group: autopartes-meli-mariadb-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mariadb-10-5-29-validation:
+    name: MariaDB 10.5.29 Migrations, Regression & Multiprocess Concurrency
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      mariadb:
+        image: mariadb:10.5.29
+        env:
+          MARIADB_ROOT_PASSWORD: testing_isolated_pw
+          MARIADB_DATABASE: autopartes_core_test
+        ports:
+          - 33079:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -ptesting_isolated_pw --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    env:
+      APP_ENV: testing
+      APP_KEY: base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+      DB_CONNECTION: mysql
+      DB_HOST: 127.0.0.1
+      DB_PORT: 33079
+      DB_DATABASE: autopartes_core_test
+      DB_USERNAME: root
+      DB_PASSWORD: testing_isolated_pw
+      AUTOPARTES_DB_CONNECTION: mysql
+      AUTOPARTES_DB_HOST: 127.0.0.1
+      AUTOPARTES_DB_PORT: 33079
+      AUTOPARTES_DB_DATABASE: autopartes_hmo_test
+      AUTOPARTES_DB_USERNAME: root
+      AUTOPARTES_DB_PASSWORD: testing_isolated_pw
+      AUTOPARTES_MARIADB_TEST_ENABLED: "true"
+      CACHE_STORE: array
+      QUEUE_CONNECTION: sync
+      SESSION_DRIVER: array
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.2"
+          extensions: pdo_mysql, mbstring, xml, bcmath, gd, curl, json
+          coverage: none
+
+      - name: Install Composer dependencies
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Verify MariaDB 10.5.29 & create disposable testing schemas
+        run: |
+          mysql -h 127.0.0.1 -P 33079 -uroot -ptesting_isolated_pw -e "
+            SELECT VERSION() AS mariadb_version;
+            CREATE DATABASE IF NOT EXISTS autopartes_core_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+            CREATE DATABASE IF NOT EXISTS autopartes_hmo_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+            CREATE DATABASE IF NOT EXISTS autopartes_hmo_upgrade_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+            SHOW DATABASES LIKE 'autopartes_%_test';
+          "
+
+      - name: Run fresh core + autopartes migrations (000001..000011) on MariaDB 10.5.29
+        run: |
+          php artisan migrate --force
+          php artisan migrate --database=autopartes --path=database/migrations/autopartes --force
+
+      - name: Verify additive upgrade path from pre-Fase-1 (000006) to Fase-5 (000011)
+        env:
+          AUTOPARTES_DB_DATABASE: autopartes_hmo_upgrade_test
+        run: |
+          for f in database/migrations/autopartes/*00000[1-6]_*.php; do
+            php artisan migrate --database=autopartes --path="$f" --force
+          done
+          php artisan migrate --database=autopartes --path=database/migrations/autopartes --force
+
+      - name: Run real multiprocess concurrency tests on MariaDB 10.5.29
+        run: php artisan test tests/Feature/AutopartesMeliMariaDbConcurrencyTest.php --stop-on-failure
+
+      - name: Run full Autopartes Mercado Libre Phase 1-5 regression suite
+        run: >-
+          php artisan test
+          tests/Feature/AutopartesMeliPhase5StabilizationTest.php
+          tests/Feature/AutopartesMeliPhase4PublishAndStockTest.php
+          tests/Feature/AutopartesMeliPhase3MediaAndHardeningTest.php
+          tests/Feature/AutopartesMeliPhase2AiTest.php
+          tests/Feature/AutopartesMeliPhase1PanelTest.php
+          tests/Feature/AutopartesGlobalHamburgerNavigationTest.php
+          tests/Feature/AutopartesMobileAndGunScanningTest.php
+
+      - name: Setup Node 20 & verify JS tests + Vite build
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: npm ci
+      - run: node --test tests/Unit/autopartesLayoutNavigation.test.js tests/Unit/autopartesReceptionModal.test.js tests/Unit/autopartesImageNormalizer.test.js
+      - run: npm run build

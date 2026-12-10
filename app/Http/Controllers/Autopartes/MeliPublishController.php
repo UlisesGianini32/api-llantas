@@ -175,8 +175,18 @@ class MeliPublishController extends Controller
         $user = $request->user();
         $this->access->authorize($user, $branch, BranchCatalogAccess::MELI_RECONCILE);
 
+        $validated = $request->validate([
+            'confirm_release_after_window' => 'nullable|boolean',
+        ]);
+
         $account = MeliAccount::query()->findOrFail($publication->meli_account_id);
-        $updated = $this->publishService->reconcilePublication($branch, $publication, $account, $user);
+        $updated = $this->publishService->reconcilePublication(
+            $branch,
+            $publication,
+            $account,
+            $user,
+            (bool) ($validated['confirm_release_after_window'] ?? false)
+        );
 
         return response()->json(['ok' => true, 'publication' => $updated]);
     }

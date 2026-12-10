@@ -20,12 +20,15 @@ use Illuminate\Validation\ValidationException;
 use Throwable;
 
 /**
- * PASO 4.1, 4.3, 4.5 & 4.9: Publicador exclusivo de Autopartes Hermosillo en Mercado Libre.
+ * PASO 4.1–4.5 + P0-04 + P1-02, P1-03, P1-05 & P1-06:
+ * Publicador exclusivo de Autopartes Hermosillo en Mercado Libre.
  *
- * - Reconstruye y valida payloads estrictamente en backend desde registros autorizados.
- * - Exige precio específico de canal aprobado (nunca asume automáticamente el precio POS).
- * - Máquina de estados anti-duplicados (draft -> validated -> publishing -> published | partially_published | unknown_result | reconciliation_required | error | paused).
- * - Nunca reintenta ciegamente POST /items ante timeout o resultado desconocido.
+ * - P0-04: Persiste MLM ID inmediatamente tras POST /items (antes de descripción) y conserva cupo
+ *   dentro de la ventana de reconciliación ante búsquedas vacías.
+ * - P1-02: Elimina presunción automática de condition=new; exige condición explícita y verificada.
+ * - P1-03: Reutiliza registros en estado 'error' preservando auditoría; protege validated/publishing/paused/unknown contra duplicados.
+ * - P1-05: Elimina estimaciones fijas (13.5%, 17.5%, $110); reporta costos como pendientes de consulta oficial ML.
+ * - P1-06: Valida payload completo (sin SELLER_SKU duplicado, peso/dimensiones, tienda oficial, aprobación ligada a versión exacta).
  */
 class AutomotiveMeliPublishService
 {
@@ -36,10 +39,6 @@ class AutomotiveMeliPublishService
         private readonly AutomotiveMeliReservationService $reservationService,
     ) {}
 
-    /**
-     * Aprueba explícitamente un precio comercial específico para el canal Mercado Libre MXN.
-     * No modifica FormulaEngine, price_rules ni el precio POS.
-     */
     public function approveChannelPrice(
         AutomotiveBranch $branch,
         AutomotivePart $part,
@@ -84,7 +83,7 @@ class AutomotiveMeliPublishService
     }
 
     /**
-     * PASO 4.3: Vista previa completa y reconstrucción de payload en backend (cero escrituras).
+     * PASO 4.3 + P1-02 + P1-05 + P1-06: Vista previa local (cero escrituras).
      *
      * @return array<string, mixed>
      */
@@ -113,7 +112,14 @@ class AutomotiveMeliPublishService
         $blockingReasons = $eval['blocking_reasons'];
         $warnings = [];
 
-        // Precio específico de canal ML aprobado (nunca asumir automáticamente el precio POS)
+        // P1-02: Condición física explícita y verificada (nunca presumir condition='new' automáticamente)
+        $condition = trim((string) ($draft?->condition ?? ''));
+        $conditionVerified = (bool) ($draft?->condition_verified ?? false);
+        if ($condition === '' || ! $conditionVerified) {
+            $blockingReasons[] = 'La condición física del producto debe confirmarse y verificarse explícitamente antes de publicar (no se presume new automáticamente).';
+        }
+
+        // Precio específico de canal ML aprobado
         $channelPrice = ($draft && $draft->channel_price_mxn !== null && (float) $draft->channel_price_mxn > 0 && $draft->channel_price_approved_by !== null)
             ? round((float) $draft->channel_price_mxn, 2)
             : null;
@@ -147,12 +153,9 @@ class AutomotiveMeliPublishService
         }
 
         $listingType = (string) ($draft?->listing_type_id ?: 'gold_special');
-        $commissionRate = $listingType === 'gold_pro' ? 0.175 : 0.135;
-        $estimatedCommission = $channelPrice !== null ? round($channelPrice * $commissionRate, 2) : null;
-        $estimatedShipping = $channelPrice !== null && $channelPrice >= 299 ? 110.00 : 0.00;
-
         $stableSku = $this->buildStableSku($branch, $part);
 
+        // P1-06: Construir atributos evitando duplicados (incluyendo SELLER_SKU)
         $attributes = is_array($draft?->attributes_json) ? array_values($draft->attributes_json) : [];
         if (filled($draft?->verified_brand) && ! $this->hasAttributeId($attributes, 'BRAND')) {
             $attributes[] = ['id' => 'BRAND', 'value_name' => (string) $draft->verified_brand];
@@ -166,7 +169,25 @@ class AutomotiveMeliPublishService
         if ($draft?->gtin_verified && filled($draft->universal_code) && ! $this->hasAttributeId($attributes, 'GTIN')) {
             $attributes[] = ['id' => 'GTIN', 'value_name' => (string) $draft->universal_code];
         }
-        $attributes[] = ['id' => 'SELLER_SKU', 'value_name' => $stableSku];
+        if (! $this->hasAttributeId($attributes, 'SELLER_SKU')) {
+            $attributes[] = ['id' => 'SELLER_SKU', 'value_name' => $stableSku];
+        }
+
+        // Incluir peso y dimensiones de paquete en payload si fueron capturados (P1-06)
+        $packageAttrs = [
+            'PACKAGE_WEIGHT' => $draft?->package_weight_grams ? $draft->package_weight_grams.' g' : null,
+            'PACKAGE_LENGTH' => $draft?->package_length_cm ? $draft->package_length_cm.' cm' : null,
+            'PACKAGE_WIDTH' => $draft?->package_width_cm ? $draft->package_width_cm.' cm' : null,
+            'PACKAGE_HEIGHT' => $draft?->package_height_cm ? $draft->package_height_cm.' cm' : null,
+        ];
+        foreach ($packageAttrs as $attrId => $attrVal) {
+            if ($attrVal !== null && ! $this->hasAttributeId($attributes, $attrId)) {
+                $attributes[] = ['id' => $attrId, 'value_name' => $attrVal];
+            }
+        }
+
+        $pictureIds = $usablePictures->map(static fn (AutomotiveMeliMediaCandidate $p): string => (string) $p->picture_id)->values()->all();
+        $picturesHash = hash('sha256', (string) json_encode($pictureIds));
 
         $payload = [
             'title' => (string) ($draft?->commercial_title ?? ''),
@@ -175,13 +196,14 @@ class AutomotiveMeliPublishService
             'currency_id' => 'MXN',
             'available_quantity' => max(0, $quantityToAllocate),
             'buying_mode' => 'buy_it_now',
-            'condition' => (string) ($draft?->condition ?: 'new'),
+            'condition' => $condition,
             'listing_type_id' => $listingType,
             'seller_custom_field' => $stableSku,
-            'pictures' => $usablePictures->map(static fn (AutomotiveMeliMediaCandidate $p): array => ['id' => (string) $p->picture_id])->values()->all(),
+            'pictures' => array_map(static fn (string $id): array => ['id' => $id], $pictureIds),
             'attributes' => $attributes,
         ];
 
+        // Tienda oficial solo si está autorizada en la cuenta ML
         if ($account->official_store_id !== null) {
             $payload['official_store_id'] = (int) $account->official_store_id;
         }
@@ -199,9 +221,17 @@ class AutomotiveMeliPublishService
         $blockingReasons = array_values(array_unique($blockingReasons));
 
         return [
+            'validation_mode' => 'local_preview_only',
             'eligible' => $blockingReasons === [],
             'blocking_reasons' => $blockingReasons,
             'warnings' => $warnings,
+            'approval_binding' => [
+                'draft_version' => (int) ($draft?->draft_version ?? 1),
+                'meli_account_id' => $accountId,
+                'channel_price_mxn' => $channelPrice !== null ? number_format($channelPrice, 2, '.', '') : null,
+                'pictures_hash' => $picturesHash,
+                'quantity_to_allocate' => $quantityToAllocate,
+            ],
             'account' => [
                 'id' => $accountId,
                 'nickname' => (string) $account->nickname,
@@ -210,12 +240,12 @@ class AutomotiveMeliPublishService
             ],
             'stable_sku' => $stableSku,
             'channel_price_mxn' => $channelPrice !== null ? number_format($channelPrice, 2, '.', '') : null,
-            'estimates' => [
-                'is_estimate' => true,
-                'note' => 'Estimaciones comerciales aproximadas; los importes reales dependen de la facturación de Mercado Libre.',
-                'commission_rate_pct' => round($commissionRate * 100, 2),
-                'estimated_commission_mxn' => $estimatedCommission,
-                'estimated_shipping_mxn' => $estimatedShipping,
+            // P1-05: Sin estimaciones fijas (13.5%, 17.5%, $110). Mostrar estado pendiente de consulta oficial.
+            'costs' => [
+                'status' => 'pending_official_lookup',
+                'commission_mxn' => null,
+                'shipping_mxn' => null,
+                'note' => 'Costo pendiente de consultar mediante endpoints oficiales de Mercado Libre según categoría, precio, tipo de publicación, peso y dimensiones. No usar estimaciones no verificadas para aprobar rentabilidad.',
             ],
             'stock' => $stock,
             'quantity_to_allocate' => $quantityToAllocate,
@@ -231,7 +261,8 @@ class AutomotiveMeliPublishService
     }
 
     /**
-     * PASO 4.5: Publicación individual controlada con máquina de estados anti-duplicados.
+     * P0-04 & P1-03: Publicación individual con reutilización segura de registros en 'error',
+     * protección transaccional contra duplicados y persistencia inmediata del MLM ID antes de descripción.
      */
     public function publishSingle(
         AutomotiveBranch $branch,
@@ -256,32 +287,54 @@ class AutomotiveMeliPublishService
         $accountId = (int) $account->getKey();
         $stableSku = (string) $preview['stable_sku'];
         $idemKey = trim((string) ($idempotencyKey ?: "pub:{$branch->code}:{$accountId}:{$part->getKey()}:".Str::uuid()));
+        $binding = $preview['approval_binding'];
 
-        // Prevención estricta de duplicados por idempotency_key o publicación activa/ambigua del mismo SKU
-        $existing = AutomotiveMeliPublication::query()
-            ->where('idempotency_key', $idemKey)
-            ->orWhere(static function ($q) use ($branch, $accountId, $stableSku): void {
-                $q->where('branch_id', $branch->getKey())
-                    ->where('meli_account_id', $accountId)
-                    ->where('stable_sku', $stableSku)
-                    ->whereIn('local_status', [
-                        AutomotiveMeliPublication::STATUS_PUBLISHING,
-                        AutomotiveMeliPublication::STATUS_PUBLISHED,
-                        AutomotiveMeliPublication::STATUS_PARTIALLY_PUBLISHED,
-                        AutomotiveMeliPublication::STATUS_UNKNOWN_RESULT,
-                        AutomotiveMeliPublication::STATUS_RECONCILIATION_REQUIRED,
+        // P1-03: Bloqueo transaccional y reutilización segura de registro en estado 'error'
+        $publication = AutopartesModel::transaction(function () use ($branch, $part, $account, $accountId, $stableSku, $preview, $quantityToAllocate, $idemKey, $binding, $actor): AutomotiveMeliPublication {
+            $byIdem = AutomotiveMeliPublication::query()
+                ->where('idempotency_key', $idemKey)
+                ->lockForUpdate()
+                ->first();
+
+            if ($byIdem) {
+                throw ValidationException::withMessages([
+                    'publish' => "Clave de idempotencia ya utilizada en publicación id={$byIdem->id} (estado={$byIdem->local_status}).",
+                ]);
+            }
+
+            $existing = AutomotiveMeliPublication::query()
+                ->where('branch_id', $branch->getKey())
+                ->where('meli_account_id', $accountId)
+                ->where('stable_sku', $stableSku)
+                ->lockForUpdate()
+                ->first();
+
+            if ($existing) {
+                // Proteger TODOS los estados activos/ambiguos/pausados contra duplicados
+                if ($existing->local_status !== AutomotiveMeliPublication::STATUS_ERROR) {
+                    throw ValidationException::withMessages([
+                        'publish' => "Publicación duplicada bloqueada: ya existe un registro en estado [{$existing->local_status}] para {$stableSku} (id={$existing->id}).",
                     ]);
-            })
-            ->first();
+                }
 
-        if ($existing) {
-            throw ValidationException::withMessages([
-                'publish' => "Publicación duplicada bloqueada: ya existe un registro en estado [{$existing->local_status}] para {$stableSku} (id={$existing->id}).",
-            ]);
-        }
+                // Reutilizar registro fallido ('error') preservando historial en audit_log_json
+                $existing->published_price_mxn = $preview['channel_price_mxn'];
+                $existing->published_quantity = $quantityToAllocate;
+                $existing->listing_type_id = (string) $preview['payload']['listing_type_id'];
+                $existing->local_status = AutomotiveMeliPublication::STATUS_VALIDATED;
+                $existing->idempotency_key = $idemKey;
+                $existing->last_error = null;
+                $existing->partial_failures_json = [];
+                $existing->payload_snapshot_json = $preview['payload'];
+                $existing->approved_draft_version = (int) $binding['draft_version'];
+                $existing->approved_pictures_hash = (string) $binding['pictures_hash'];
+                $existing->updated_by = (int) $actor->getKey();
+                $existing->appendAudit('retry_revalidated_from_error', (int) $actor->getKey(), ['quantity' => $quantityToAllocate]);
+                $existing->save();
 
-        // 1. Crear publicación en estado validated -> asignar cupo exclusivo -> pasar a publishing
-        $publication = AutopartesModel::transaction(function () use ($branch, $part, $account, $accountId, $stableSku, $preview, $quantityToAllocate, $idemKey, $actor): AutomotiveMeliPublication {
+                return $existing;
+            }
+
             $pub = AutomotiveMeliPublication::create([
                 'automotive_part_id' => $part->getKey(),
                 'branch_id' => $branch->getKey(),
@@ -295,6 +348,8 @@ class AutomotiveMeliPublishService
                 'listing_type_id' => (string) $preview['payload']['listing_type_id'],
                 'local_status' => AutomotiveMeliPublication::STATUS_VALIDATED,
                 'idempotency_key' => $idemKey,
+                'approved_draft_version' => (int) $binding['draft_version'],
+                'approved_pictures_hash' => (string) $binding['pictures_hash'],
                 'payload_snapshot_json' => $preview['payload'],
                 'created_by' => (int) $actor->getKey(),
                 'updated_by' => (int) $actor->getKey(),
@@ -316,11 +371,13 @@ class AutomotiveMeliPublishService
             throw $e;
         }
 
+        $windowMinutes = max(5, (int) config('autopartes.meli.reconciliation_window_minutes', 30));
         $publication->local_status = AutomotiveMeliPublication::STATUS_PUBLISHING;
+        $publication->reconciliation_window_until = now()->addMinutes($windowMinutes);
         $publication->appendAudit('publishing_started', (int) $actor->getKey());
         $publication->save();
 
-        // 2. Enviar POST /items con 1 solo intento (NUNCA reintentar automáticamente si hay timeout)
+        // Enviar POST /items con 1 solo intento (NUNCA reintentar automáticamente si hay timeout)
         try {
             $this->apiClient->ensureFreshAccessToken($account, false);
             $response = $this->apiClient->request(
@@ -333,7 +390,6 @@ class AutomotiveMeliPublishService
                 1
             );
         } catch (ConnectionException $e) {
-            // Timeout o caída de red -> resultado desconocido, requiere reconciliación (NO repetir POST /items)
             $publication->local_status = AutomotiveMeliPublication::STATUS_UNKNOWN_RESULT;
             $publication->last_error = 'Timeout/error de conexión en POST /items: '.$e->getMessage();
             $publication->appendAudit('unknown_result_timeout', (int) $actor->getKey(), ['error' => $e->getMessage()]);
@@ -359,8 +415,8 @@ class AutomotiveMeliPublishService
                 return $publication->fresh();
             }
 
-            // Error determinista 4xx -> liberar cupo y marcar error
-            $this->reservationService->allocateChannelQuota($branch, $part, $accountId, 0, $actor, $publication);
+            // Error determinista 4xx -> liberar cupo (confirmado no creado) y marcar error
+            $this->reservationService->allocateChannelQuota($branch, $part, $accountId, 0, $actor, $publication, true);
             $publication->local_status = AutomotiveMeliPublication::STATUS_ERROR;
             $publication->last_error = $e->getMessage();
             $publication->appendAudit('publish_error_4xx', (int) $actor->getKey(), ['http_status' => $status, 'error' => $e->getMessage()]);
@@ -379,6 +435,29 @@ class AutomotiveMeliPublishService
             return $publication->fresh();
         }
 
+        // P0-04: Persistir MLM ID INMEDIATAMENTE antes de intentar descripción u operaciones posteriores
+        AutopartesModel::transaction(function () use ($publication, $branch, $part, $accountId, $mlmId, $response, $actor): void {
+            $publication->mlm_id = $mlmId;
+            $publication->catalog_product_id = $response->json('catalog_product_id') ?: null;
+            $publication->user_product_id = $response->json('user_product_id') ?: null;
+            $publication->remote_status = (string) ($response->json('status') ?: 'active');
+            $publication->local_status = AutomotiveMeliPublication::STATUS_PUBLISHED;
+            $publication->last_synced_at = now();
+            $publication->appendAudit('mlm_id_persisted', (int) $actor->getKey(), ['mlm_id' => $mlmId]);
+            $publication->save();
+
+            AutomotiveMeliDraft::query()
+                ->where('automotive_part_id', $part->getKey())
+                ->where('branch_id', $branch->getKey())
+                ->where('meli_account_scope', $accountId)
+                ->update([
+                    'publish_status' => AutomotiveMeliDraft::PUBLISH_PUBLISHED,
+                    'mlm_id' => $mlmId,
+                    'ml_permalink' => $response->json('permalink') ?: null,
+                ]);
+        });
+
+        // Paso posterior: descripción (si falla, MLM ID ya está seguro en BD y pasa a partially_published)
         $partialFailures = [];
         $description = trim((string) ($preview['description'] ?? ''));
         if ($description !== '') {
@@ -397,45 +476,35 @@ class AutomotiveMeliPublishService
             }
         }
 
-        $finalStatus = $partialFailures === []
-            ? AutomotiveMeliPublication::STATUS_PUBLISHED
-            : AutomotiveMeliPublication::STATUS_PARTIALLY_PUBLISHED;
-
-        AutopartesModel::transaction(function () use ($publication, $branch, $part, $accountId, $mlmId, $response, $partialFailures, $finalStatus, $actor): void {
-            $publication->mlm_id = $mlmId;
-            $publication->catalog_product_id = $response->json('catalog_product_id') ?: null;
-            $publication->user_product_id = $response->json('user_product_id') ?: null;
-            $publication->remote_status = (string) ($response->json('status') ?: 'active');
-            $publication->local_status = $finalStatus;
+        if ($partialFailures !== []) {
+            $publication->local_status = AutomotiveMeliPublication::STATUS_PARTIALLY_PUBLISHED;
             $publication->partial_failures_json = $partialFailures;
-            $publication->last_synced_at = now();
-            $publication->last_error = $partialFailures !== [] ? $partialFailures[0]['error'] : null;
-            $publication->appendAudit($finalStatus, (int) $actor->getKey(), ['mlm_id' => $mlmId]);
+            $publication->last_error = $partialFailures[0]['error'];
+            $publication->appendAudit('partially_published', (int) $actor->getKey(), ['failures' => $partialFailures]);
             $publication->save();
 
             AutomotiveMeliDraft::query()
                 ->where('automotive_part_id', $part->getKey())
                 ->where('branch_id', $branch->getKey())
                 ->where('meli_account_scope', $accountId)
-                ->update([
-                    'publish_status' => AutomotiveMeliDraft::PUBLISH_PUBLISHED,
-                    'mlm_id' => $mlmId,
-                    'ml_permalink' => $response->json('permalink') ?: null,
-                    'last_error' => $partialFailures !== [] ? $partialFailures[0]['error'] : null,
-                ]);
-        });
+                ->update(['last_error' => $partialFailures[0]['error']]);
+        }
 
         return $publication->fresh();
     }
 
     /**
-     * PASO 4.5: Reconcilia una publicación en estado unknown_result / reconciliation_required consultando ML por seller_sku.
+     * P0-04: Reconciliación segura de publicaciones ambiguas.
+     * - Si la búsqueda por seller_sku devuelve 0 resultados, CONSERVA el cupo mientras la ventana
+     *   de reconciliación esté abierta (o si no hay confirmación explícita de liberación).
+     * - Actualiza consistentemente publicación y borrador al recuperar el MLM ID.
      */
     public function reconcilePublication(
         AutomotiveBranch $branch,
         AutomotiveMeliPublication $publication,
         MeliAccount $account,
         User $actor,
+        bool $confirmReleaseAfterWindow = false,
     ): AutomotiveMeliPublication {
         AutopartesConnectionGuard::assertDedicatedConnectionSafe();
         if ((int) $publication->branch_id !== (int) $branch->getKey() || (int) $publication->meli_account_id !== (int) $account->getKey()) {
@@ -457,21 +526,36 @@ class AutomotiveMeliPublishService
 
         $results = $searchRes->json('results');
         $foundIds = is_array($results) ? array_values(array_filter(array_map('strval', $results))) : [];
+        $publication->reconciliation_attempts = ((int) $publication->reconciliation_attempts) + 1;
 
         if (count($foundIds) === 1) {
             $mlmId = $foundIds[0];
             $itemRes = $this->apiClient->request($account, 'get', '/items/'.urlencode($mlmId), [], true, [], 2);
             $remoteStatus = (string) ($itemRes->json('status') ?: 'active');
 
-            $publication->mlm_id = $mlmId;
-            $publication->remote_status = $remoteStatus;
-            $publication->local_status = $remoteStatus === 'paused'
-                ? AutomotiveMeliPublication::STATUS_PAUSED
-                : AutomotiveMeliPublication::STATUS_PUBLISHED;
-            $publication->last_synced_at = now();
-            $publication->last_error = null;
-            $publication->appendAudit('reconciled_recovered', (int) $actor->getKey(), ['mlm_id' => $mlmId, 'remote_status' => $remoteStatus]);
-            $publication->save();
+            AutopartesModel::transaction(function () use ($publication, $branch, $account, $mlmId, $remoteStatus, $itemRes, $actor): void {
+                $publication->mlm_id = $mlmId;
+                $publication->remote_status = $remoteStatus;
+                $publication->local_status = $remoteStatus === 'paused'
+                    ? AutomotiveMeliPublication::STATUS_PAUSED
+                    : AutomotiveMeliPublication::STATUS_PUBLISHED;
+                $publication->last_synced_at = now();
+                $publication->reconciled_at = now();
+                $publication->last_error = null;
+                $publication->appendAudit('reconciled_recovered', (int) $actor->getKey(), ['mlm_id' => $mlmId, 'remote_status' => $remoteStatus]);
+                $publication->save();
+
+                AutomotiveMeliDraft::query()
+                    ->where('automotive_part_id', $publication->automotive_part_id)
+                    ->where('branch_id', $branch->getKey())
+                    ->where('meli_account_scope', (int) $account->getKey())
+                    ->update([
+                        'publish_status' => AutomotiveMeliDraft::PUBLISH_PUBLISHED,
+                        'mlm_id' => $mlmId,
+                        'ml_permalink' => $itemRes->json('permalink') ?: null,
+                        'last_error' => null,
+                    ]);
+            });
 
             return $publication->fresh();
         }
@@ -485,21 +569,36 @@ class AutomotiveMeliPublishService
             return $publication->fresh();
         }
 
-        // 0 resultados en ML: confirmado no creado -> liberar cupo y marcar error conciliado
+        // P0-04: 0 resultados -> NO liberar cupo automáticamente mientras la ventana esté vigente o sin confirmación explícita
+        $windowStillOpen = $publication->reconciliation_window_until !== null && $publication->reconciliation_window_until->isFuture();
+        if ($windowStillOpen || ! $confirmReleaseAfterWindow) {
+            $publication->local_status = AutomotiveMeliPublication::STATUS_RECONCILIATION_REQUIRED;
+            $publication->last_synced_at = now();
+            $publication->last_error = $windowStillOpen
+                ? 'Búsqueda temporalmente vacía dentro de la ventana de reconciliación; cupo conservado hasta confirmar.'
+                : 'Búsqueda vacía tras ventana de reconciliación; requiere confirmación humana explícita para liberar el cupo.';
+            $publication->appendAudit('reconcile_empty_quota_retained', (int) $actor->getKey(), [
+                'attempt' => $publication->reconciliation_attempts,
+                'window_still_open' => $windowStillOpen,
+            ]);
+            $publication->save();
+
+            return $publication->fresh();
+        }
+
+        // Ventana vencida + confirmación humana explícita -> liberar cupo y marcar error conciliado
         $part = AutomotivePart::query()->findOrFail($publication->automotive_part_id);
-        $this->reservationService->allocateChannelQuota($branch, $part, (int) $account->getKey(), 0, $actor, $publication);
+        $this->reservationService->allocateChannelQuota($branch, $part, (int) $account->getKey(), 0, $actor, $publication, true);
         $publication->local_status = AutomotiveMeliPublication::STATUS_ERROR;
-        $publication->last_error = 'Reconciliado: no existe publicación en Mercado Libre para SKU '.$publication->stable_sku.'. Cupo liberado.';
+        $publication->last_error = 'Reconciliado tras ventana con confirmación humana: no existe publicación remota. Cupo liberado.';
         $publication->last_synced_at = now();
-        $publication->appendAudit('reconciled_not_found', (int) $actor->getKey());
+        $publication->reconciled_at = now();
+        $publication->appendAudit('reconciled_confirmed_not_found', (int) $actor->getKey());
         $publication->save();
 
         return $publication->fresh();
     }
 
-    /**
-     * Pausa una publicación existente en Mercado Libre.
-     */
     public function pausePublication(
         AutomotiveBranch $branch,
         AutomotiveMeliPublication $publication,
@@ -541,8 +640,6 @@ class AutomotiveMeliPublishService
     }
 
     /**
-     * PASO 4.9: Publicación masiva confirmada (lote máx 5, idempotencia individual).
-     *
      * @param  list<array{part_id: int, quantity: int, idempotency_key?: string}>  $items
      * @return array{results: list<array<string, mixed>>}
      */

@@ -5,41 +5,51 @@ namespace App\Services\Autopartes\Meli;
 use App\Models\AutomotiveBranch;
 use App\Models\AutomotiveInventoryBalance;
 use App\Models\AutomotiveInventoryMovement;
+use App\Models\AutomotiveLocation;
 use App\Models\AutomotiveMeliChannelQuota;
 use App\Models\AutomotiveMeliOrder;
 use App\Models\AutomotiveMeliPublication;
+use App\Models\AutomotiveMeliQuotaLocation;
 use App\Models\AutomotivePart;
 use App\Models\AutopartesModel;
+use App\Models\MeliAccount;
 use App\Models\User;
 use App\Services\Autopartes\AutomotiveStockService;
+use App\Services\MercadoLibre\MeliAccountAccessService;
+use App\Services\MercadoLibre\MeliAccountApiClient;
 use App\Support\AutopartesConnectionGuard;
 use Illuminate\Validation\ValidationException;
+use RuntimeException;
+use Throwable;
 
 /**
- * PASO 4.6: Servicio transaccional de cupos exclusivos y reservas de Autopartes HMO para Mercado Libre.
+ * PASO 4.6 + P0-01, P0-02, P0-03, P0-06 & P0-07:
+ * Servicio transaccional de cupos y reservas de Autopartes HMO con trazabilidad exacta por ubicación.
  *
- * - Opera exclusivamente sobre la conexión dedicada `autopartes` y existencias físicas reales (nunca Qty del Excel).
- * - Separa stock físico, reservas locales, cupos asignados a Mercado Libre, compromisos de pedidos ML
- *   y stock disponible para POS / otras cuentas.
- * - Al convertir un cupo en compromiso de pedido ML, NO duplica el descuento en reserved_quantity.
- * - Registra salidas físicas y devoluciones confirmadas en el kardex inmutable `automotive_inventory_movements`.
+ * Invariantes estrictos (nunca ocultados con max(0)):
+ * - physical_quantity >= 0
+ * - reserved_quantity >= 0
+ * - reserved_quantity <= physical_quantity
+ * - order_committed_quantity <= allocated_quantity
+ * - SUM(meli_quota_locations.allocated_quantity en loc) <= balance.reserved_quantity en loc
  */
 class AutomotiveMeliReservationService
 {
     public function __construct(
         private readonly AutomotiveStockService $stockService,
+        private readonly MeliAccountApiClient $apiClient,
+        private readonly MeliAccountAccessService $accountAccess,
     ) {}
 
     /**
-     * Resumen completo de stock segregado por canal para una autoparte en la sucursal.
-     *
      * @return array{
      *     physical_stock: int,
      *     total_reserved_stock: int,
      *     meli_allocated_quota: int,
      *     meli_order_committed: int,
      *     other_local_reservations: int,
-     *     available_for_pos_and_other_channels: int
+     *     available_for_pos_and_other_channels: int,
+     *     by_location: list<array<string, int>>
      * }
      */
     public function stockBreakdown(AutomotiveBranch $branch, AutomotivePart $part): array
@@ -48,30 +58,39 @@ class AutomotiveMeliReservationService
         $summary = $this->stockService->stockSummaryForPartIds($branch, [(int) $part->getKey()]);
         $stock = $summary[(int) $part->getKey()] ?? ['physical' => 0, 'reserved' => 0, 'available' => 0];
 
-        $quotaRow = AutomotiveMeliChannelQuota::query()
+        $locRows = AutomotiveMeliQuotaLocation::query()
             ->where('branch_id', $branch->getKey())
             ->where('automotive_part_id', $part->getKey())
-            ->where('status', AutomotiveMeliChannelQuota::STATUS_ACTIVE)
-            ->selectRaw('COALESCE(SUM(allocated_quantity), 0) as allocated, COALESCE(SUM(order_committed_quantity), 0) as committed')
-            ->first();
+            ->selectRaw('automotive_location_id, COALESCE(SUM(allocated_quantity), 0) as allocated, COALESCE(SUM(order_committed_quantity), 0) as committed')
+            ->groupBy('automotive_location_id')
+            ->get();
 
-        $allocated = (int) ($quotaRow->allocated ?? 0);
-        $committed = (int) ($quotaRow->committed ?? 0);
-        $otherReserved = max(0, $stock['reserved'] - $allocated);
+        $allocated = (int) $locRows->sum('allocated');
+        $committed = (int) $locRows->sum('committed');
+
+        if ($allocated > $stock['reserved']) {
+            throw new RuntimeException("Invariante violado en {$branch->code} part={$part->getKey()}: reservas ML ({$allocated}) superan reservas totales ({$stock['reserved']}).");
+        }
 
         return [
             'physical_stock' => $stock['physical'],
             'total_reserved_stock' => $stock['reserved'],
             'meli_allocated_quota' => $allocated,
             'meli_order_committed' => $committed,
-            'other_local_reservations' => $otherReserved,
+            'other_local_reservations' => $stock['reserved'] - $allocated,
             'available_for_pos_and_other_channels' => $stock['available'],
+            'by_location' => $locRows->map(static fn ($r): array => [
+                'automotive_location_id' => (int) $r->automotive_location_id,
+                'allocated_quantity' => (int) $r->allocated,
+                'order_committed_quantity' => (int) $r->committed,
+            ])->values()->all(),
         ];
     }
 
     /**
-     * Asigna o ajusta de forma atómica el cupo exclusivo de Mercado Libre para una autoparte/cuenta/publicación.
-     * Ejemplo: físico=62, cupo ML=2 -> reserved_quantity=2 -> disponible POS=60.
+     * P0-01, P0-06 & P0-07: Asigna o ajusta cupo exclusivo con trazabilidad exacta por ubicación.
+     * Si la publicación está activa en Mercado Libre, bloquea reducciones locales directas
+     * (exige reduceActivePublicationQuotaSafely() con confirmación remota previa).
      */
     public function allocateChannelQuota(
         AutomotiveBranch $branch,
@@ -80,6 +99,7 @@ class AutomotiveMeliReservationService
         int $targetQuota,
         User $actor,
         ?AutomotiveMeliPublication $publication = null,
+        bool $remoteReductionConfirmed = false,
     ): AutomotiveMeliChannelQuota {
         AutopartesConnectionGuard::assertDedicatedConnectionSafe();
 
@@ -87,13 +107,19 @@ class AutomotiveMeliReservationService
             throw ValidationException::withMessages(['quota' => 'El cupo asignado a Mercado Libre no puede ser negativo.']);
         }
 
-        return AutopartesModel::transaction(function () use ($branch, $part, $meliAccountId, $targetQuota, $actor, $publication): AutomotiveMeliChannelQuota {
+        // P0-06: Validar pertenencia exacta de publication dentro del servicio
+        if ($publication !== null) {
+            $this->assertPublicationMatchesScope($branch, $part, $meliAccountId, $publication);
+        }
+
+        return AutopartesModel::transaction(function () use ($branch, $part, $meliAccountId, $targetQuota, $actor, $publication, $remoteReductionConfirmed): AutomotiveMeliChannelQuota {
             $balances = AutomotiveInventoryBalance::query()
                 ->where('branch_id', $branch->getKey())
                 ->where('automotive_part_id', $part->getKey())
                 ->orderBy('automotive_location_id')
                 ->lockForUpdate()
-                ->get();
+                ->get()
+                ->keyBy('automotive_location_id');
 
             $quota = AutomotiveMeliChannelQuota::query()
                 ->where('branch_id', $branch->getKey())
@@ -114,37 +140,17 @@ class AutomotiveMeliReservationService
 
             $delta = $targetQuota - $currentAllocated;
 
-            if ($delta > 0) {
-                $freeAvailable = $balances->sum(static fn (AutomotiveInventoryBalance $b): int => max(0, (int) $b->physical_quantity - (int) $b->reserved_quantity));
-                if ($freeAvailable < $delta) {
-                    throw ValidationException::withMessages([
-                        'quota' => "Stock físico disponible insuficiente en {$branch->code}: se solicitaron {$delta} unidad(es) adicionales y solo hay {$freeAvailable} libre(s).",
-                    ]);
-                }
-
-                $remaining = $delta;
-                foreach ($balances as $balance) {
-                    $balFree = max(0, (int) $balance->physical_quantity - (int) $balance->reserved_quantity);
-                    if ($balFree <= 0 || $remaining <= 0) {
-                        continue;
-                    }
-                    $take = min($balFree, $remaining);
-                    $balance->reserved_quantity = (int) $balance->reserved_quantity + $take;
-                    $balance->save();
-                    $remaining -= $take;
-                }
-            } elseif ($delta < 0) {
-                $toRelease = abs($delta);
-                foreach ($balances as $balance) {
-                    $balRes = (int) $balance->reserved_quantity;
-                    if ($balRes <= 0 || $toRelease <= 0) {
-                        continue;
-                    }
-                    $giveBack = min($balRes, $toRelease);
-                    $balance->reserved_quantity = $balRes - $giveBack;
-                    $balance->save();
-                    $toRelease -= $giveBack;
-                }
+            // P0-07: Prohibir reducción local directa de una publicación activa sin reducción/pausa remota confirmada
+            if ($delta < 0 && $publication !== null && ! $remoteReductionConfirmed && in_array($publication->local_status, [
+                AutomotiveMeliPublication::STATUS_PUBLISHED,
+                AutomotiveMeliPublication::STATUS_PARTIALLY_PUBLISHED,
+                AutomotiveMeliPublication::STATUS_PUBLISHING,
+                AutomotiveMeliPublication::STATUS_UNKNOWN_RESULT,
+                AutomotiveMeliPublication::STATUS_RECONCILIATION_REQUIRED,
+            ], true)) {
+                throw ValidationException::withMessages([
+                    'quota' => "No se puede liberar localmente el cupo de una publicación en estado [{$publication->local_status}]. Reduzca o pause primero en Mercado Libre.",
+                ]);
             }
 
             if (! $quota) {
@@ -153,17 +159,93 @@ class AutomotiveMeliReservationService
                     'branch_id' => $branch->getKey(),
                     'meli_account_id' => $meliAccountId,
                     'publication_id' => $publication?->getKey(),
-                    'allocated_quantity' => $targetQuota,
+                    'allocated_quantity' => 0,
                     'order_committed_quantity' => 0,
-                    'status' => $targetQuota > 0 ? AutomotiveMeliChannelQuota::STATUS_ACTIVE : AutomotiveMeliChannelQuota::STATUS_RELEASED,
+                    'status' => AutomotiveMeliChannelQuota::STATUS_RELEASED,
                     'updated_by' => (int) $actor->getKey(),
                 ]);
-            } else {
-                $quota->allocated_quantity = $targetQuota;
-                $quota->status = $targetQuota > 0 ? AutomotiveMeliChannelQuota::STATUS_ACTIVE : AutomotiveMeliChannelQuota::STATUS_RELEASED;
-                $quota->updated_by = (int) $actor->getKey();
-                $quota->save();
             }
+
+            $quotaLocs = AutomotiveMeliQuotaLocation::query()
+                ->where('quota_id', $quota->getKey())
+                ->orderBy('automotive_location_id')
+                ->lockForUpdate()
+                ->get()
+                ->keyBy('automotive_location_id');
+
+            if ($delta > 0) {
+                $freeAvailable = $balances->sum(static fn (AutomotiveInventoryBalance $b): int => (int) $b->physical_quantity - (int) $b->reserved_quantity);
+                if ($freeAvailable < $delta) {
+                    throw ValidationException::withMessages([
+                        'quota' => "Stock físico disponible insuficiente en {$branch->code}: se solicitaron {$delta} unidad(es) adicionales y solo hay {$freeAvailable} libre(s).",
+                    ]);
+                }
+
+                $remaining = $delta;
+                foreach ($balances as $locId => $balance) {
+                    $balFree = (int) $balance->physical_quantity - (int) $balance->reserved_quantity;
+                    if ($balFree <= 0 || $remaining <= 0) {
+                        continue;
+                    }
+                    $take = min($balFree, $remaining);
+                    $balance->reserved_quantity = (int) $balance->reserved_quantity + $take;
+                    $balance->save();
+
+                    $locAlloc = $quotaLocs->get($locId);
+                    if (! $locAlloc) {
+                        $locAlloc = AutomotiveMeliQuotaLocation::create([
+                            'quota_id' => $quota->getKey(),
+                            'branch_id' => $branch->getKey(),
+                            'automotive_part_id' => $part->getKey(),
+                            'automotive_location_id' => (int) $locId,
+                            'meli_account_id' => $meliAccountId,
+                            'publication_id' => $publication?->getKey(),
+                            'allocated_quantity' => $take,
+                            'order_committed_quantity' => 0,
+                        ]);
+                        $quotaLocs->put($locId, $locAlloc);
+                    } else {
+                        $locAlloc->allocated_quantity = (int) $locAlloc->allocated_quantity + $take;
+                        $locAlloc->save();
+                    }
+
+                    $this->assertLocationInvariants($balance, $locAlloc);
+                    $remaining -= $take;
+                }
+            } elseif ($delta < 0) {
+                // P0-01: Liberar EXCLUSIVAMENTE unidades trazadas a ESTE cupo/publicación por ubicación (nunca de otros canales)
+                $toRelease = abs($delta);
+                foreach ($quotaLocs as $locId => $locAlloc) {
+                    $releasableInLoc = (int) $locAlloc->allocated_quantity - (int) $locAlloc->order_committed_quantity;
+                    if ($releasableInLoc <= 0 || $toRelease <= 0) {
+                        continue;
+                    }
+                    $giveBack = min($releasableInLoc, $toRelease);
+                    /** @var ?AutomotiveInventoryBalance $balance */
+                    $balance = $balances->get($locId);
+                    if (! $balance || (int) $balance->reserved_quantity < $giveBack) {
+                        throw new RuntimeException("Inconsistencia de reserva en ubicación {$locId} al liberar cupo ML.");
+                    }
+
+                    $balance->reserved_quantity = (int) $balance->reserved_quantity - $giveBack;
+                    $balance->save();
+
+                    $locAlloc->allocated_quantity = (int) $locAlloc->allocated_quantity - $giveBack;
+                    $locAlloc->save();
+
+                    $this->assertLocationInvariants($balance, $locAlloc);
+                    $toRelease -= $giveBack;
+                }
+
+                if ($toRelease !== 0) {
+                    throw new RuntimeException("No se pudieron liberar {$toRelease} unidad(es) del cupo ML {$quota->getKey()} sin afectar reservas de otros canales.");
+                }
+            }
+
+            $quota->allocated_quantity = $targetQuota;
+            $quota->status = $targetQuota > 0 ? AutomotiveMeliChannelQuota::STATUS_ACTIVE : AutomotiveMeliChannelQuota::STATUS_RELEASED;
+            $quota->updated_by = (int) $actor->getKey();
+            $quota->save();
 
             if ($publication !== null) {
                 $publication->allocated_quota = $targetQuota;
@@ -175,7 +257,87 @@ class AutomotiveMeliReservationService
     }
 
     /**
-     * Convierte cupo exclusivo ML en compromiso de pedido ML SIN duplicar el descuento en reserved_quantity.
+     * P0-07: Reducción segura de cupo de una publicación activa en Mercado Libre:
+     * 1. Mantiene reservas locales.
+     * 2. Reduce o pausa disponibilidad remota en ML.
+     * 3. Ante timeout/error, mantiene la reserva local y marca reconciliation_required.
+     * 4. Solo libera localmente tras confirmación remota.
+     */
+    public function reduceActivePublicationQuotaSafely(
+        AutomotiveBranch $branch,
+        AutomotivePart $part,
+        AutomotiveMeliPublication $publication,
+        MeliAccount $account,
+        int $newTargetQuota,
+        User $actor,
+    ): AutomotiveMeliChannelQuota {
+        AutopartesConnectionGuard::assertDedicatedConnectionSafe();
+        $this->assertPublicationMatchesScope($branch, $part, (int) $account->getKey(), $publication);
+        if (! $this->accountAccess->hasAccess($actor, $account)) {
+            abort(403, 'No tiene acceso autorizado a esta cuenta de Mercado Libre.');
+        }
+        if (! (bool) config('autopartes.meli.meli_writes_enabled', false)) {
+            abort(403, 'Las escrituras hacia Mercado Libre están deshabilitadas.');
+        }
+        if (blank($publication->mlm_id)) {
+            throw ValidationException::withMessages(['publication' => 'La publicación no tiene MLM ID para reducir disponibilidad remota.']);
+        }
+
+        $quota = AutomotiveMeliChannelQuota::query()
+            ->where('branch_id', $branch->getKey())
+            ->where('automotive_part_id', $part->getKey())
+            ->where('meli_account_id', (int) $account->getKey())
+            ->where('publication_id', $publication->getKey())
+            ->firstOrFail();
+
+        $committed = (int) $quota->order_committed_quantity;
+        if ($newTargetQuota < $committed) {
+            throw ValidationException::withMessages([
+                'quota' => "No se puede reducir por debajo de las unidades comprometidas en pedidos activos ({$committed}).",
+            ]);
+        }
+
+        $remoteAvailable = $newTargetQuota - $committed;
+        $payload = $remoteAvailable <= 0
+            ? ['status' => 'paused', 'available_quantity' => 0]
+            : ['available_quantity' => $remoteAvailable];
+
+        try {
+            $this->apiClient->request(
+                $account,
+                'put',
+                '/items/'.urlencode((string) $publication->mlm_id),
+                $payload,
+                true,
+                [],
+                1
+            );
+        } catch (Throwable $e) {
+            // Ante timeout o error remoto: CONSERVAR reserva local y exigir reconciliación
+            $publication->local_status = AutomotiveMeliPublication::STATUS_RECONCILIATION_REQUIRED;
+            $publication->last_error = 'Error/timeout al reducir cupo remoto en ML; reserva local conservada: '.$e->getMessage();
+            $publication->appendAudit('quota_reduction_remote_failed', (int) $actor->getKey(), ['target' => $newTargetQuota]);
+            $publication->save();
+
+            throw ValidationException::withMessages([
+                'quota' => 'No se pudo confirmar la reducción remota en Mercado Libre. La reserva local se mantiene intacta hasta reconciliar.',
+            ]);
+        }
+
+        $publication->published_quantity = $remoteAvailable;
+        if ($remoteAvailable <= 0) {
+            $publication->local_status = AutomotiveMeliPublication::STATUS_PAUSED;
+            $publication->remote_status = 'paused';
+        }
+        $publication->last_synced_at = now();
+        $publication->appendAudit('quota_reduced_remotely', (int) $actor->getKey(), ['new_quota' => $newTargetQuota]);
+        $publication->save();
+
+        return $this->allocateChannelQuota($branch, $part, (int) $account->getKey(), $newTargetQuota, $actor, $publication, true);
+    }
+
+    /**
+     * Convierte cupo exclusivo ML en compromiso de pedido ML por ubicación SIN duplicar reserved_quantity.
      */
     public function commitQuotaForOrder(AutomotiveMeliOrder $order): AutomotiveMeliChannelQuota
     {
@@ -196,7 +358,6 @@ class AutomotiveMeliReservationService
                 throw ValidationException::withMessages(['quota' => 'No existe un cupo activo de Mercado Libre para esta publicación.']);
             }
 
-            // Idempotencia: si ya fue reservado desde cupo, no volver a comprometer
             if ($lockedOrder->reserved_from_quota) {
                 return $quota;
             }
@@ -208,7 +369,28 @@ class AutomotiveMeliReservationService
                 ]);
             }
 
-            // Conversión pura: NO incrementa reserved_quantity en automotive_inventory_balances porque el cupo ya estaba reservado.
+            $quotaLocs = AutomotiveMeliQuotaLocation::query()
+                ->where('quota_id', $quota->getKey())
+                ->orderBy('automotive_location_id')
+                ->lockForUpdate()
+                ->get();
+
+            $remaining = $qty;
+            foreach ($quotaLocs as $locAlloc) {
+                $locFreeInQuota = (int) $locAlloc->allocated_quantity - (int) $locAlloc->order_committed_quantity;
+                if ($locFreeInQuota <= 0 || $remaining <= 0) {
+                    continue;
+                }
+                $commit = min($locFreeInQuota, $remaining);
+                $locAlloc->order_committed_quantity = (int) $locAlloc->order_committed_quantity + $commit;
+                $locAlloc->save();
+                $remaining -= $commit;
+            }
+
+            if ($remaining !== 0) {
+                throw new RuntimeException("Inconsistencia de cupo por ubicación al comprometer pedido {$lockedOrder->meli_order_id}.");
+            }
+
             $quota->order_committed_quantity = (int) $quota->order_committed_quantity + $qty;
             $quota->save();
 
@@ -221,47 +403,91 @@ class AutomotiveMeliReservationService
     }
 
     /**
-     * Despacho físico de pedido ML: descuenta physical_quantity y reserved_quantity + registra salida en kardex.
+     * P0-02: Despacho físico estricto de pedido ML.
+     * Exige pago confirmado, reserva comprometida, no cancelado, confirmación física explícita y usuario autorizado.
      */
-    public function dispatchOrderPhysicalOut(AutomotiveMeliOrder $order, ?User $actor = null): AutomotiveMeliOrder
-    {
+    public function dispatchOrderPhysicalOut(
+        AutomotiveMeliOrder $order,
+        User $actor,
+        bool $physicalDispatchConfirmed = false,
+    ): AutomotiveMeliOrder {
         AutopartesConnectionGuard::assertDedicatedConnectionSafe();
+
+        if (! $physicalDispatchConfirmed) {
+            throw ValidationException::withMessages([
+                'dispatch' => 'El despacho físico requiere confirmación explícita de salida física en almacén (no basta un evento remoto).',
+            ]);
+        }
 
         return AutopartesModel::transaction(function () use ($order, $actor): AutomotiveMeliOrder {
             $lockedOrder = AutomotiveMeliOrder::query()->lockForUpdate()->findOrFail($order->getKey());
+
             if ($lockedOrder->dispatched_at !== null) {
                 return $lockedOrder;
             }
+            if ($lockedOrder->cancelled_at !== null || $lockedOrder->order_status === AutomotiveMeliOrder::STATUS_CANCELLED) {
+                throw ValidationException::withMessages(['dispatch' => "No se puede despachar el pedido {$lockedOrder->meli_order_id} porque está cancelado."]);
+            }
+            if ($lockedOrder->paid_at === null) {
+                throw ValidationException::withMessages(['dispatch' => "No se puede despachar el pedido {$lockedOrder->meli_order_id} sin pago confirmado."]);
+            }
+            if (! $lockedOrder->reserved_from_quota || $lockedOrder->reserved_at === null) {
+                throw ValidationException::withMessages(['dispatch' => "No se puede despachar el pedido {$lockedOrder->meli_order_id} sin reserva previamente comprometida."]);
+            }
 
-            $externalKey = "meli_dispatch:{$lockedOrder->meli_account_id}:{$lockedOrder->meli_order_id}";
+            $externalKey = "meli_dispatch:{$lockedOrder->meli_account_id}:{$lockedOrder->meli_order_id}:{$lockedOrder->order_item_key}";
             if (AutomotiveInventoryMovement::query()->where('external_key', $externalKey)->exists()) {
                 return $lockedOrder;
             }
 
             $qty = (int) $lockedOrder->quantity;
-            $balances = AutomotiveInventoryBalance::query()
+            $quota = AutomotiveMeliChannelQuota::query()
                 ->where('branch_id', $lockedOrder->branch_id)
                 ->where('automotive_part_id', $lockedOrder->automotive_part_id)
+                ->where('meli_account_id', $lockedOrder->meli_account_id)
+                ->where('publication_id', $lockedOrder->publication_id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ((int) $quota->order_committed_quantity < $qty || (int) $quota->allocated_quantity < $qty) {
+                throw new RuntimeException("Inconsistencia de cupo comprometido al despachar pedido {$lockedOrder->meli_order_id}.");
+            }
+
+            $quotaLocs = AutomotiveMeliQuotaLocation::query()
+                ->where('quota_id', $quota->getKey())
+                ->where('order_committed_quantity', '>', 0)
                 ->orderBy('automotive_location_id')
                 ->lockForUpdate()
                 ->get();
 
-            $totalPhysical = (int) $balances->sum('physical_quantity');
-            if ($totalPhysical < $qty) {
-                throw ValidationException::withMessages(['stock' => "Existencia física insuficiente para despachar pedido {$lockedOrder->meli_order_id}."]);
-            }
-
             $remaining = $qty;
-            foreach ($balances as $balance) {
-                if ($remaining <= 0 || (int) $balance->physical_quantity <= 0) {
-                    continue;
+            foreach ($quotaLocs as $locAlloc) {
+                if ($remaining <= 0) {
+                    break;
                 }
-                $take = min((int) $balance->physical_quantity, $remaining);
+                $take = min((int) $locAlloc->order_committed_quantity, $remaining);
+                $balance = AutomotiveInventoryBalance::query()
+                    ->where('branch_id', $lockedOrder->branch_id)
+                    ->where('automotive_part_id', $lockedOrder->automotive_part_id)
+                    ->where('automotive_location_id', $locAlloc->automotive_location_id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                if ((int) $balance->physical_quantity < $take || (int) $balance->reserved_quantity < $take) {
+                    throw new RuntimeException("Invariante de balance violado en ubicación {$locAlloc->automotive_location_id} al despachar.");
+                }
+
                 $before = (int) $balance->physical_quantity;
                 $after = $before - $take;
                 $balance->physical_quantity = $after;
-                $balance->reserved_quantity = max(0, (int) $balance->reserved_quantity - $take);
+                $balance->reserved_quantity = (int) $balance->reserved_quantity - $take;
                 $balance->save();
+
+                $locAlloc->allocated_quantity = (int) $locAlloc->allocated_quantity - $take;
+                $locAlloc->order_committed_quantity = (int) $locAlloc->order_committed_quantity - $take;
+                $locAlloc->save();
+
+                $this->assertLocationInvariants($balance, $locAlloc);
 
                 AutomotiveInventoryMovement::create([
                     'branch_id' => $lockedOrder->branch_id,
@@ -274,32 +500,27 @@ class AutomotiveMeliReservationService
                     'reference_type' => 'meli_order',
                     'reference_id' => $lockedOrder->getKey(),
                     'reference' => $lockedOrder->meli_order_id,
-                    'notes' => "Salida física por pedido Mercado Libre {$lockedOrder->meli_order_id} ({$lockedOrder->mlm_id})",
+                    'notes' => "Salida física confirmada pedido ML {$lockedOrder->meli_order_id} ({$lockedOrder->mlm_id})",
                     'external_key' => $remaining === $take ? $externalKey : "{$externalKey}:loc{$balance->automotive_location_id}",
-                    'created_by' => $actor?->getKey(),
+                    'created_by' => (int) $actor->getKey(),
                     'occurred_at' => now(),
                 ]);
 
                 $remaining -= $take;
             }
 
-            $quota = AutomotiveMeliChannelQuota::query()
-                ->where('branch_id', $lockedOrder->branch_id)
-                ->where('automotive_part_id', $lockedOrder->automotive_part_id)
-                ->where('meli_account_id', $lockedOrder->meli_account_id)
-                ->where('publication_id', $lockedOrder->publication_id)
-                ->lockForUpdate()
-                ->first();
-
-            if ($quota) {
-                $quota->allocated_quantity = max(0, (int) $quota->allocated_quantity - $qty);
-                $quota->order_committed_quantity = max(0, (int) $quota->order_committed_quantity - $qty);
-                $quota->save();
+            if ($remaining !== 0) {
+                throw new RuntimeException("No se pudo despachar la cantidad exacta ({$qty}) desde ubicaciones reservadas.");
             }
 
+            $quota->allocated_quantity = (int) $quota->allocated_quantity - $qty;
+            $quota->order_committed_quantity = (int) $quota->order_committed_quantity - $qty;
+            $quota->save();
+
             $lockedOrder->dispatched_at = now();
+            $lockedOrder->dispatched_quantity = $qty;
             $lockedOrder->order_status = AutomotiveMeliOrder::STATUS_DISPATCHED;
-            $lockedOrder->appendEvent('dispatched', ['quantity' => $qty]);
+            $lockedOrder->appendEvent('dispatched_physically', ['quantity' => $qty, 'by' => $actor->getKey()]);
             $lockedOrder->save();
 
             return $lockedOrder->fresh();
@@ -307,7 +528,7 @@ class AutomotiveMeliReservationService
     }
 
     /**
-     * Liberación de reserva por cancelación (idempotente).
+     * P0-01: Liberación de reserva por cancelación con trazabilidad por ubicación (sin afectar otros canales).
      */
     public function releaseOrderCommitment(AutomotiveMeliOrder $order, bool $releaseBackToGeneralStock = false): AutomotiveMeliOrder
     {
@@ -327,26 +548,49 @@ class AutomotiveMeliReservationService
                     ->where('meli_account_id', $lockedOrder->meli_account_id)
                     ->where('publication_id', $lockedOrder->publication_id)
                     ->lockForUpdate()
-                    ->first();
+                    ->firstOrFail();
 
-                if ($quota) {
-                    $quota->order_committed_quantity = max(0, (int) $quota->order_committed_quantity - $qty);
+                $quotaLocs = AutomotiveMeliQuotaLocation::query()
+                    ->where('quota_id', $quota->getKey())
+                    ->where('order_committed_quantity', '>', 0)
+                    ->orderBy('automotive_location_id')
+                    ->lockForUpdate()
+                    ->get();
+
+                $remaining = $qty;
+                foreach ($quotaLocs as $locAlloc) {
+                    if ($remaining <= 0) {
+                        break;
+                    }
+                    $rel = min((int) $locAlloc->order_committed_quantity, $remaining);
+                    $locAlloc->order_committed_quantity = (int) $locAlloc->order_committed_quantity - $rel;
+
                     if ($releaseBackToGeneralStock) {
-                        $quota->allocated_quantity = max(0, (int) $quota->allocated_quantity - $qty);
                         $balance = AutomotiveInventoryBalance::query()
                             ->where('branch_id', $lockedOrder->branch_id)
                             ->where('automotive_part_id', $lockedOrder->automotive_part_id)
-                            ->where('reserved_quantity', '>', 0)
+                            ->where('automotive_location_id', $locAlloc->automotive_location_id)
                             ->lockForUpdate()
-                            ->first();
-                        if ($balance) {
-                            $balance->reserved_quantity = max(0, (int) $balance->reserved_quantity - $qty);
-                            $balance->save();
+                            ->firstOrFail();
+
+                        if ((int) $balance->reserved_quantity < $rel) {
+                            throw new RuntimeException("Inconsistencia de reserva en ubicación {$locAlloc->automotive_location_id} al cancelar.");
                         }
+                        $balance->reserved_quantity = (int) $balance->reserved_quantity - $rel;
+                        $balance->save();
+                        $locAlloc->allocated_quantity = (int) $locAlloc->allocated_quantity - $rel;
+                        $this->assertLocationInvariants($balance, $locAlloc);
                     }
-                    $quota->save();
+
+                    $locAlloc->save();
+                    $remaining -= $rel;
                 }
 
+                $quota->order_committed_quantity = (int) $quota->order_committed_quantity - $qty;
+                if ($releaseBackToGeneralStock) {
+                    $quota->allocated_quantity = (int) $quota->allocated_quantity - $qty;
+                }
+                $quota->save();
                 $lockedOrder->reserved_from_quota = false;
             }
 
@@ -360,30 +604,54 @@ class AutomotiveMeliReservationService
     }
 
     /**
-     * PASO 4.7: Reincorporación física de devolución SOLO tras confirmación física y condición apta.
+     * P0-03: Reincorporación física de devolución (soporta parciales).
+     * Exige salida física previa comprobable y nunca reintegra más unidades de las despachadas.
      */
     public function confirmPhysicalReturnRestock(
         AutomotiveMeliOrder $order,
         bool $physicallyReceived,
         bool $conditionOk,
         User $actor,
+        ?int $returnedQuantity = null,
+        ?int $targetLocationId = null,
+        ?string $returnCaseId = null,
     ): AutomotiveMeliOrder {
         AutopartesConnectionGuard::assertDedicatedConnectionSafe();
 
-        return AutopartesModel::transaction(function () use ($order, $physicallyReceived, $conditionOk, $actor): AutomotiveMeliOrder {
+        return AutopartesModel::transaction(function () use ($order, $physicallyReceived, $conditionOk, $actor, $returnedQuantity, $targetLocationId, $returnCaseId): AutomotiveMeliOrder {
             $lockedOrder = AutomotiveMeliOrder::query()->lockForUpdate()->findOrFail($order->getKey());
-            if ($lockedOrder->return_restocked_at !== null) {
-                return $lockedOrder;
+
+            // P0-03: Exigir salida física previa comprobable
+            if ($lockedOrder->dispatched_at === null || (int) $lockedOrder->dispatched_quantity <= 0) {
+                throw ValidationException::withMessages([
+                    'return' => "No se puede reintegrar inventario del pedido {$lockedOrder->meli_order_id} porque no tiene una salida física previa registrada.",
+                ]);
+            }
+
+            $qtyToReturn = $returnedQuantity ?? ((int) $lockedOrder->dispatched_quantity - (int) $lockedOrder->returned_quantity);
+            if ($qtyToReturn <= 0) {
+                throw ValidationException::withMessages(['returned_quantity' => 'La cantidad a devolver debe ser mayor a 0.']);
+            }
+
+            $alreadyReturned = (int) $lockedOrder->returned_quantity;
+            if (($alreadyReturned + $qtyToReturn) > (int) $lockedOrder->dispatched_quantity) {
+                throw ValidationException::withMessages([
+                    'returned_quantity' => "No se pueden reintegrar más unidades ({$alreadyReturned}+{$qtyToReturn}) de las despachadas ({$lockedOrder->dispatched_quantity}).",
+                ]);
             }
 
             $lockedOrder->return_received_physically = $physicallyReceived;
             $lockedOrder->return_condition_ok = $conditionOk;
+            if ($returnCaseId !== null && trim($returnCaseId) !== '') {
+                $lockedOrder->return_case_id = trim($returnCaseId);
+            }
 
             if (! $physicallyReceived || ! $conditionOk) {
                 $lockedOrder->order_status = AutomotiveMeliOrder::STATUS_RETURNED_PENDING_INSPECTION;
                 $lockedOrder->appendEvent('return_inspection_hold', [
                     'physically_received' => $physicallyReceived,
                     'condition_ok' => $conditionOk,
+                    'quantity' => $qtyToReturn,
                 ]);
                 $lockedOrder->save();
 
@@ -391,11 +659,14 @@ class AutomotiveMeliReservationService
             }
 
             $branch = AutomotiveBranch::query()->findOrFail($lockedOrder->branch_id);
-            $defaultLoc = $branch->ensureDefaultReceptionLocation();
+            $location = $targetLocationId !== null
+                ? AutomotiveLocation::query()->whereKey($targetLocationId)->where('branch_id', $branch->getKey())->firstOrFail()
+                : $branch->ensureDefaultReceptionLocation();
+
             $balance = AutomotiveInventoryBalance::query()
                 ->where('branch_id', $lockedOrder->branch_id)
                 ->where('automotive_part_id', $lockedOrder->automotive_part_id)
-                ->where('automotive_location_id', $defaultLoc->getKey())
+                ->where('automotive_location_id', $location->getKey())
                 ->lockForUpdate()
                 ->first();
 
@@ -403,41 +674,75 @@ class AutomotiveMeliReservationService
                 $balance = AutomotiveInventoryBalance::create([
                     'branch_id' => $lockedOrder->branch_id,
                     'automotive_part_id' => $lockedOrder->automotive_part_id,
-                    'automotive_location_id' => $defaultLoc->getKey(),
+                    'automotive_location_id' => $location->getKey(),
                     'physical_quantity' => 0,
                     'reserved_quantity' => 0,
                 ]);
             }
 
-            $qty = (int) $lockedOrder->quantity;
             $before = (int) $balance->physical_quantity;
-            $after = $before + $qty;
+            $after = $before + $qtyToReturn;
             $balance->physical_quantity = $after;
             $balance->save();
 
+            $newReturnedTotal = $alreadyReturned + $qtyToReturn;
             AutomotiveInventoryMovement::create([
                 'branch_id' => $lockedOrder->branch_id,
                 'automotive_part_id' => $lockedOrder->automotive_part_id,
-                'automotive_location_id' => $defaultLoc->getKey(),
+                'automotive_location_id' => $location->getKey(),
                 'type' => AutomotiveInventoryMovement::RETURN,
-                'quantity' => $qty,
+                'quantity' => $qtyToReturn,
                 'stock_before' => $before,
                 'stock_after' => $after,
                 'reference_type' => 'meli_order_return',
                 'reference_id' => $lockedOrder->getKey(),
                 'reference' => $lockedOrder->meli_order_id,
-                'notes' => "Reincorporación física aprobada por devolución ML {$lockedOrder->meli_order_id}",
-                'external_key' => "meli_return:{$lockedOrder->meli_account_id}:{$lockedOrder->meli_order_id}",
+                'notes' => "Reincorporación física aprobada devolución ML {$lockedOrder->meli_order_id} ({$qtyToReturn} u.)",
+                'external_key' => "meli_return:{$lockedOrder->meli_account_id}:{$lockedOrder->meli_order_id}:{$lockedOrder->order_item_key}:cum{$newReturnedTotal}",
                 'created_by' => (int) $actor->getKey(),
                 'occurred_at' => now(),
             ]);
 
+            $lockedOrder->returned_quantity = $newReturnedTotal;
             $lockedOrder->return_restocked_at = now();
             $lockedOrder->order_status = AutomotiveMeliOrder::STATUS_RETURNED_RESTOCKED;
-            $lockedOrder->appendEvent('return_restocked', ['quantity' => $qty, 'by' => $actor->getKey()]);
+            $lockedOrder->appendEvent('return_restocked', [
+                'quantity' => $qtyToReturn,
+                'cumulative_returned' => $newReturnedTotal,
+                'location_id' => $location->getKey(),
+                'return_case_id' => $lockedOrder->return_case_id,
+                'by' => $actor->getKey(),
+            ]);
             $lockedOrder->save();
 
             return $lockedOrder->fresh();
         });
+    }
+
+    private function assertPublicationMatchesScope(
+        AutomotiveBranch $branch,
+        AutomotivePart $part,
+        int $meliAccountId,
+        AutomotiveMeliPublication $publication,
+    ): void {
+        if ((int) $publication->branch_id !== (int) $branch->getKey()
+            || (int) $publication->automotive_part_id !== (int) $part->getKey()
+            || (int) $publication->meli_account_id !== $meliAccountId) {
+            abort(403, 'La publicación indicada no corresponde a la sucursal, autoparte o cuenta de Mercado Libre.');
+        }
+    }
+
+    private function assertLocationInvariants(AutomotiveInventoryBalance $balance, AutomotiveMeliQuotaLocation $locAlloc): void
+    {
+        $phys = (int) $balance->physical_quantity;
+        $res = (int) $balance->reserved_quantity;
+        $alloc = (int) $locAlloc->allocated_quantity;
+        $comm = (int) $locAlloc->order_committed_quantity;
+
+        if ($phys < 0 || $res < 0 || $res > $phys || $alloc < 0 || $comm < 0 || $comm > $alloc || $alloc > $res) {
+            throw new RuntimeException(
+                "Invariante de inventario violado en ubicación {$balance->automotive_location_id}: phys={$phys}, res={$res}, alloc={$alloc}, comm={$comm}."
+            );
+        }
     }
 }
