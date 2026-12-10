@@ -139,8 +139,12 @@ class GroqAutomotiveAiProvider implements AutomotiveAiProvider
 
         $lastStatus = null;
         $lastError = null;
+        $attempts = 0;
+        $retryAfterSeconds = null;
+        $rateLimitHeaders = [];
 
         for ($attempt = 0; $attempt <= $maxRetries; $attempt++) {
+            $attempts++;
             try {
                 $response = Http::withToken($apiKey)
                     ->acceptJson()
@@ -156,6 +160,9 @@ class GroqAutomotiveAiProvider implements AutomotiveAiProvider
                 return [
                     'status' => 'failed',
                     'http_status' => null,
+                    'http_attempts' => $attempts,
+                    'retry_after_seconds' => null,
+                    'ratelimit_headers' => [],
                     'data' => null,
                     'usage' => ['prompt_tokens' => 0, 'completion_tokens' => 0, 'total_tokens' => 0],
                     'error' => $lastError,
@@ -163,12 +170,20 @@ class GroqAutomotiveAiProvider implements AutomotiveAiProvider
             }
 
             $lastStatus = $response->status();
+            $rateLimitHeaders = $this->extractSafeRateLimitHeaders($response);
+            $retryAfterHeader = $response->header('Retry-After');
+            if (is_string($retryAfterHeader) && is_numeric(trim($retryAfterHeader))) {
+                $retryAfterSeconds = max(1, (int) trim($retryAfterHeader));
+            }
 
             // HTTP 429: detener inmediatamente el lote sin reintentos ciegos.
             if ($lastStatus === 429) {
                 return [
                     'status' => 'rate_limited',
                     'http_status' => 429,
+                    'http_attempts' => $attempts,
+                    'retry_after_seconds' => $retryAfterSeconds ?? 60,
+                    'ratelimit_headers' => $rateLimitHeaders,
                     'data' => null,
                     'usage' => ['prompt_tokens' => 0, 'completion_tokens' => 0, 'total_tokens' => 0],
                     'error' => 'HTTP 429: Cuota o límite de tasa de Groq alcanzado. Lote detenido automáticamente.',
@@ -185,6 +200,9 @@ class GroqAutomotiveAiProvider implements AutomotiveAiProvider
                 return [
                     'status' => 'failed',
                     'http_status' => $lastStatus,
+                    'http_attempts' => $attempts,
+                    'retry_after_seconds' => $retryAfterSeconds,
+                    'ratelimit_headers' => $rateLimitHeaders,
                     'data' => null,
                     'usage' => ['prompt_tokens' => 0, 'completion_tokens' => 0, 'total_tokens' => 0],
                     'error' => "Groq devolvió HTTP {$lastStatus}.",
@@ -204,6 +222,9 @@ class GroqAutomotiveAiProvider implements AutomotiveAiProvider
                 return [
                     'status' => 'failed',
                     'http_status' => $lastStatus,
+                    'http_attempts' => $attempts,
+                    'retry_after_seconds' => $retryAfterSeconds,
+                    'ratelimit_headers' => $rateLimitHeaders,
                     'data' => null,
                     'usage' => $usage,
                     'error' => 'Respuesta vacía del modelo Groq.',
@@ -215,6 +236,9 @@ class GroqAutomotiveAiProvider implements AutomotiveAiProvider
                 return [
                     'status' => 'failed',
                     'http_status' => $lastStatus,
+                    'http_attempts' => $attempts,
+                    'retry_after_seconds' => $retryAfterSeconds,
+                    'ratelimit_headers' => $rateLimitHeaders,
                     'data' => null,
                     'usage' => $usage,
                     'error' => 'La respuesta de Groq no es un JSON válido.',
@@ -224,6 +248,9 @@ class GroqAutomotiveAiProvider implements AutomotiveAiProvider
             return [
                 'status' => 'completed',
                 'http_status' => $lastStatus,
+                'http_attempts' => $attempts,
+                'retry_after_seconds' => $retryAfterSeconds,
+                'ratelimit_headers' => $rateLimitHeaders,
                 'data' => $decoded,
                 'usage' => $usage,
                 'error' => null,
@@ -233,10 +260,37 @@ class GroqAutomotiveAiProvider implements AutomotiveAiProvider
         return [
             'status' => 'failed',
             'http_status' => $lastStatus,
+            'http_attempts' => $attempts,
+            'retry_after_seconds' => $retryAfterSeconds,
+            'ratelimit_headers' => $rateLimitHeaders,
             'data' => null,
             'usage' => ['prompt_tokens' => 0, 'completion_tokens' => 0, 'total_tokens' => 0],
             'error' => $lastError ?? 'Error desconocido al invocar Groq.',
         ];
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    private function extractSafeRateLimitHeaders($response): array
+    {
+        $names = [
+            'x-ratelimit-limit-requests',
+            'x-ratelimit-remaining-requests',
+            'x-ratelimit-reset-requests',
+            'x-ratelimit-limit-tokens',
+            'x-ratelimit-remaining-tokens',
+            'x-ratelimit-reset-tokens',
+        ];
+        $out = [];
+        foreach ($names as $name) {
+            $val = $response->header($name);
+            if (is_string($val) && trim($val) !== '') {
+                $out[$name] = mb_substr(trim($val), 0, 64);
+            }
+        }
+
+        return $out;
     }
 
     private function systemPrompt(): string

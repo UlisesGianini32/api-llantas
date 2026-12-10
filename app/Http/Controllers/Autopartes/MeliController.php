@@ -54,6 +54,9 @@ class MeliController extends Controller
             'canEdit' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_EDIT),
             'canRunAi' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_AI_RUN),
             'canApprove' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_APPROVE),
+            'canManageMedia' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_MEDIA_MANAGE),
+            'canApproveMedia' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_MEDIA_APPROVE),
+            'canUploadMedia' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_MEDIA_UPLOAD),
             'capabilities' => $this->access->capabilities($user, $branch),
         ]);
     }
@@ -90,6 +93,9 @@ class MeliController extends Controller
             'canEdit' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_EDIT),
             'canRunAi' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_AI_RUN),
             'canApprove' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_APPROVE),
+            'canManageMedia' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_MEDIA_MANAGE),
+            'canApproveMedia' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_MEDIA_APPROVE),
+            'canUploadMedia' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_MEDIA_UPLOAD),
             'capabilities' => $this->access->capabilities($user, $branch),
             'backUrl' => route('autopartes.meli.index', array_filter([
                 'branch' => $branch->code,

@@ -68,6 +68,14 @@ final class BranchCatalogAccess
 
     public const MELI_APPROVE = 'automotive.meli.approve';
 
+    public const MELI_MEDIA_VIEW = 'automotive.meli.media.view';
+
+    public const MELI_MEDIA_MANAGE = 'automotive.meli.media.manage';
+
+    public const MELI_MEDIA_APPROVE = 'automotive.meli.media.approve';
+
+    public const MELI_MEDIA_UPLOAD = 'automotive.meli.media.upload';
+
     public const ALL_CAPABILITIES = [
         self::CATALOG_VIEW,
         self::STOCK_VIEW,
@@ -97,6 +105,10 @@ final class BranchCatalogAccess
         self::MELI_EDIT,
         self::MELI_AI_RUN,
         self::MELI_APPROVE,
+        self::MELI_MEDIA_VIEW,
+        self::MELI_MEDIA_MANAGE,
+        self::MELI_MEDIA_APPROVE,
+        self::MELI_MEDIA_UPLOAD,
     ];
 
     public function allows(User $user, AutomotiveBranch $branch, string $catalog, string $capability): bool

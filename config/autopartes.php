@@ -62,13 +62,33 @@ return [
         'ai_daily_request_limit' => max(1, (int) env('AUTOPARTES_MELI_AI_DAILY_REQUEST_LIMIT', 100)),
         'ai_per_minute_request_limit' => max(1, (int) env('AUTOPARTES_MELI_AI_PER_MINUTE_REQUEST_LIMIT', 10)),
         'ai_daily_token_limit' => max(1000, (int) env('AUTOPARTES_MELI_AI_DAILY_TOKEN_LIMIT', 100000)),
+        'ai_per_minute_token_limit' => max(1000, (int) env('AUTOPARTES_MELI_AI_PER_MINUTE_TOKEN_LIMIT', 8000)),
         'ai_max_tokens_per_request' => max(256, min(4096, (int) env('AUTOPARTES_MELI_AI_MAX_TOKENS_PER_REQUEST', 1400))),
+        // P1-04: Identificador lógico global de cuenta/proyecto Groq (NUNCA usar la API key como identificador).
+        'ai_quota_scope_key' => (string) env('AUTOPARTES_MELI_AI_QUOTA_SCOPE_KEY', 'groq_default_free'),
+        'ai_stale_run_timeout_seconds' => max(30, (int) env('AUTOPARTES_MELI_AI_STALE_RUN_TIMEOUT_SECONDS', 180)),
+        'ai_category_metadata_ttl_days' => max(1, (int) env('AUTOPARTES_MELI_CATEGORY_TTL_DAYS', 30)),
         'chatgpt_bridge_enabled' => filter_var(
             env('AUTOPARTES_MELI_CHATGPT_BRIDGE_ENABLED', env('AUTOPARTES_AI_CHATGPT_BRIDGE_ENABLED', false)),
             FILTER_VALIDATE_BOOLEAN
         ),
         'chatgpt_max_import_bytes' => max(4096, (int) env('AUTOPARTES_MELI_CHATGPT_MAX_IMPORT_BYTES', 262144)),
         'categories_enabled' => filter_var(env('AUTOPARTES_MELI_CATEGORIES_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        // PASO 3.10: Banderas separadas de fotografías (todas deshabilitadas por defecto).
+        'media_manager_enabled' => filter_var(
+            env('AUTOPARTES_MELI_MEDIA_MANAGER_ENABLED', env('AUTOPARTES_MELI_MEDIA_ENABLED', false)),
+            FILTER_VALIDATE_BOOLEAN
+        ),
+        'media_external_fetch_enabled' => filter_var(env('AUTOPARTES_MELI_MEDIA_EXTERNAL_FETCH_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'media_upload_enabled' => filter_var(env('AUTOPARTES_MELI_MEDIA_UPLOAD_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'media_allowed_hosts' => array_values(array_filter(array_map(
+            static fn (string $h): string => strtolower(trim($h)),
+            explode(',', (string) env('AUTOPARTES_MELI_MEDIA_ALLOWED_HOSTS', 'http2.mlstatic.com,mla-s1-p.mlstatic.com,mla-s2-p.mlstatic.com'))
+        ))),
+        'media_target_size' => max(500, min(2000, (int) env('AUTOPARTES_MELI_MEDIA_TARGET_SIZE', 1200))),
+        'media_min_dimension' => max(200, min(1200, (int) env('AUTOPARTES_MELI_MEDIA_MIN_DIMENSION', 500))),
+        'media_max_bytes' => max(262144, min(10 * 1024 * 1024, (int) env('AUTOPARTES_MELI_MEDIA_MAX_BYTES', 8 * 1024 * 1024))),
+        'media_max_pixels' => max(1000000, (int) env('AUTOPARTES_MELI_MEDIA_MAX_PIXELS', 25000000)),
         'media_enabled' => filter_var(env('AUTOPARTES_MELI_MEDIA_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
         'publish_enabled' => filter_var(env('AUTOPARTES_MELI_PUBLISH_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
         'bulk_publish_enabled' => filter_var(

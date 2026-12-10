@@ -105,6 +105,7 @@ class AutomotiveAiEnrichmentService
                     'automotive_part_id' => $part->getKey(),
                     'branch_id' => $branch->getKey(),
                     'meli_account_scope' => $accountScope,
+                    'quota_scope' => $this->quotaService->quotaScopeKey(),
                     'provider' => $provider->name(),
                     'model' => $provider->model(),
                     'prompt_version' => $promptVersion,
@@ -189,10 +190,12 @@ class AutomotiveAiEnrichmentService
             } catch (Throwable $e) {
                 $run->update([
                     'status' => AutomotiveAiRun::STATUS_FAILED,
+                    'http_attempts' => max(1, (int) $run->http_attempts),
                     'duration_ms' => max(0, (int) round(microtime(true) * 1000) - $startedAtMs),
                     'error_message' => $e->getMessage(),
                     'finished_at' => now(),
                 ]);
+                $this->quotaService->releaseSlot($run);
                 $draft->update([
                     'ai_status' => AutomotiveMeliDraft::AI_ERROR,
                     'last_error' => $e->getMessage(),
@@ -204,15 +207,20 @@ class AutomotiveAiEnrichmentService
 
             $durationMs = max(0, (int) round(microtime(true) * 1000) - $startedAtMs);
             $usage = $result['usage'] ?? ['prompt_tokens' => 0, 'completion_tokens' => 0, 'total_tokens' => 0];
+            $httpAttempts = max(1, (int) ($result['http_attempts'] ?? 1));
+            $retryAfter = isset($result['retry_after_seconds']) ? (int) $result['retry_after_seconds'] : null;
+            $rateHeaders = is_array($result['ratelimit_headers'] ?? null) ? $result['ratelimit_headers'] : [];
 
             if (($result['status'] ?? 'failed') === 'rate_limited') {
                 $run->update([
                     'status' => AutomotiveAiRun::STATUS_RATE_LIMITED,
                     'http_status' => 429,
+                    'http_attempts' => $httpAttempts,
                     'duration_ms' => $durationMs,
                     'error_message' => $result['error'] ?? 'HTTP 429',
                     'finished_at' => now(),
                 ]);
+                $this->quotaService->releaseSlot($run, $retryAfter ?? 60, $rateHeaders, $result['error'] ?? 'HTTP 429');
                 $draft->update([
                     'ai_status' => AutomotiveMeliDraft::AI_QUOTA_EXHAUSTED,
                     'last_error' => $result['error'] ?? 'HTTP 429',
@@ -233,6 +241,7 @@ class AutomotiveAiEnrichmentService
                 $run->update([
                     'status' => AutomotiveAiRun::STATUS_FAILED,
                     'http_status' => $result['http_status'] ?? null,
+                    'http_attempts' => $httpAttempts,
                     'prompt_tokens' => (int) ($usage['prompt_tokens'] ?? 0),
                     'completion_tokens' => (int) ($usage['completion_tokens'] ?? 0),
                     'total_tokens' => (int) ($usage['total_tokens'] ?? 0),
@@ -240,6 +249,7 @@ class AutomotiveAiEnrichmentService
                     'error_message' => $result['error'] ?? 'Respuesta inválida de IA.',
                     'finished_at' => now(),
                 ]);
+                $this->quotaService->releaseSlot($run, $retryAfter, $rateHeaders);
                 $draft->update([
                     'ai_status' => AutomotiveMeliDraft::AI_ERROR,
                     'last_error' => $result['error'] ?? 'Respuesta inválida de IA.',
@@ -260,6 +270,7 @@ class AutomotiveAiEnrichmentService
             $run->update([
                 'status' => AutomotiveAiRun::STATUS_COMPLETED,
                 'http_status' => $result['http_status'] ?? 200,
+                'http_attempts' => $httpAttempts,
                 'prompt_tokens' => (int) ($usage['prompt_tokens'] ?? 0),
                 'completion_tokens' => (int) ($usage['completion_tokens'] ?? 0),
                 'total_tokens' => (int) ($usage['total_tokens'] ?? 0),
@@ -267,6 +278,7 @@ class AutomotiveAiEnrichmentService
                 'response_payload_json' => $sanitizedResult['clean_payload'],
                 'finished_at' => now(),
             ]);
+            $this->quotaService->releaseSlot($run, $retryAfter, $rateHeaders);
 
             $proposal = $this->storeProposalFromSanitizedOutput(
                 $branch,

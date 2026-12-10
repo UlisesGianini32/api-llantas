@@ -6,6 +6,7 @@ use App\Http\Controllers\Autopartes\ImportController;
 use App\Http\Controllers\Autopartes\InventoryController;
 use App\Http\Controllers\Autopartes\MeliAiController;
 use App\Http\Controllers\Autopartes\MeliController;
+use App\Http\Controllers\Autopartes\MeliMediaController;
 use App\Http\Controllers\Autopartes\MovementController;
 use App\Http\Controllers\Autopartes\PosController;
 use App\Http\Controllers\Autopartes\PriceController;
@@ -101,5 +102,19 @@ Route::middleware(['auth', RequireAutopartesEnabled::class])->prefix('autopartes
     Route::post('/mercado-libre/chatgpt/exportar', [MeliAiController::class, 'exportChatGpt'])->name('meli.chatgpt.export');
     Route::post('/mercado-libre/chatgpt/importar', [MeliAiController::class, 'importChatGpt'])->name('meli.chatgpt.import');
     Route::post('/mercado-libre/{part}/propuestas/{proposal}/revisar', [MeliAiController::class, 'reviewProposal'])->name('meli.proposals.review');
+    Route::post('/mercado-libre/{part}/propuestas/{proposal}/refrescar', [MeliAiController::class, 'refreshProposalDiff'])->name('meli.proposals.refresh');
+    Route::post('/mercado-libre/{part}/contradicciones/resolver', [MeliAiController::class, 'resolveContradiction'])->name('meli.contradictions.resolve');
     Route::post('/mercado-libre/{part}/aprobar', [MeliAiController::class, 'approveDraft'])->name('meli.approve');
+
+    // Fase 3: Motor inteligente de fotografías ($0 USD, sin almacenamiento permanente en Plesk)
+    Route::post('/mercado-libre/fotos/buscar', [MeliMediaController::class, 'searchBatch'])->name('meli.media.search');
+    Route::post('/mercado-libre/fotos/importar-fabricantes', [MeliMediaController::class, 'importManufacturerCsv'])->name('meli.media.import_manufacturers');
+    Route::post('/mercado-libre/fotos/buscar-codigo', [MeliMediaController::class, 'lookupMobilePart'])->name('meli.media.lookup');
+    Route::post('/mercado-libre/{part}/fotos/url', [MeliMediaController::class, 'registerUrl'])->name('meli.media.register_url');
+    Route::post('/mercado-libre/{part}/fotos/cargar', [MeliMediaController::class, 'uploadToMeli'])->name('meli.media.upload');
+    Route::post('/mercado-libre/{part}/fotos/reordenar', [MeliMediaController::class, 'reorder'])->name('meli.media.reorder');
+    Route::post('/mercado-libre/{part}/fotos/{candidate}/aprobar', [MeliMediaController::class, 'approve'])->name('meli.media.approve');
+    Route::post('/mercado-libre/{part}/fotos/{candidate}/rechazar', [MeliMediaController::class, 'reject'])->name('meli.media.reject');
+    Route::post('/mercado-libre/{part}/fotos/{candidate}/principal', [MeliMediaController::class, 'setPrimary'])->name('meli.media.primary');
+    Route::delete('/mercado-libre/{part}/fotos/{candidate}', [MeliMediaController::class, 'destroy'])->name('meli.media.destroy');
 });

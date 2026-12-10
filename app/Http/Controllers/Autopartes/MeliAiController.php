@@ -167,6 +167,8 @@ class MeliAiController extends Controller
             'rejected_fields' => 'array',
             'rejected_fields.*' => 'string|max:64',
             'confirm_stale_override' => 'nullable|boolean',
+            'reviewed_draft_version' => 'nullable|integer|min:1',
+            'field_evidences' => 'nullable|array',
         ]);
 
         $result = $this->proposalReviewService->review(
@@ -176,7 +178,9 @@ class MeliAiController extends Controller
             $validated['approved_fields'] ?? [],
             $validated['rejected_fields'] ?? [],
             (bool) ($validated['confirm_stale_override'] ?? false),
-            $user
+            $user,
+            isset($validated['reviewed_draft_version']) ? (int) $validated['reviewed_draft_version'] : null,
+            $validated['field_evidences'] ?? []
         );
 
         return response()->json([
@@ -185,6 +189,53 @@ class MeliAiController extends Controller
             'applied_fields' => $result['applied_fields'],
             'skipped_approved_fields' => $result['skipped_approved_fields'],
             'draft_version' => $result['draft']->draft_version,
+            'idempotent' => $result['idempotent'],
+        ]);
+    }
+
+    public function refreshProposalDiff(
+        Request $request,
+        AutomotiveBranch $branch,
+        AutomotivePart $part,
+        AutomotiveAiProposal $proposal,
+    ): JsonResponse {
+        abort_unless($this->meliCatalog->isEnabled(), 404);
+
+        $user = $request->user();
+        $this->access->authorize($user, $branch, BranchCatalogAccess::MELI_EDIT);
+
+        $refreshed = $this->proposalReviewService->refreshDiff($branch, $part, $proposal, $user);
+
+        return response()->json(['ok' => true, 'refresh' => $refreshed]);
+    }
+
+    public function resolveContradiction(Request $request, AutomotiveBranch $branch, AutomotivePart $part): JsonResponse
+    {
+        abort_unless($this->meliCatalog->isEnabled(), 404);
+
+        $user = $request->user();
+        $this->access->authorize($user, $branch, BranchCatalogAccess::MELI_EDIT);
+
+        $validated = $request->validate([
+            'meli_account_id' => 'nullable|integer|min:1',
+            'contradiction_index' => 'required|integer|min:0',
+            'resolution_note' => 'required|string|min:5|max:500',
+        ]);
+
+        $meliAccountId = isset($validated['meli_account_id']) ? (int) $validated['meli_account_id'] : null;
+        $draft = $this->proposalReviewService->resolveContradiction(
+            $branch,
+            $part,
+            $meliAccountId,
+            (int) $validated['contradiction_index'],
+            (string) $validated['resolution_note'],
+            $user
+        );
+
+        return response()->json([
+            'ok' => true,
+            'remaining_contradictions' => $draft->ai_contradictions_json ?? [],
+            'draft_version' => $draft->draft_version,
         ]);
     }
 

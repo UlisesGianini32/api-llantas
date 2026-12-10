@@ -88,6 +88,7 @@ class AutomotiveMeliCategoryGateway
         $selectedDetail = null;
         $missingAttributes = [];
         $titleWarnings = [];
+        $gtinRequired = false;
 
         if ($targetCategoryId !== null) {
             if (! preg_match('/^MLM\d+$/', $targetCategoryId)) {
@@ -111,6 +112,9 @@ class AutomotiveMeliCategoryGateway
             );
 
             foreach ($requiredAttrs as $attr) {
+                if (strtoupper($attr['id']) === 'GTIN') {
+                    $gtinRequired = true;
+                }
                 if (! in_array($attr['id'], $existingIds, true)) {
                     $missingAttributes[] = $attr;
                 }
@@ -125,14 +129,17 @@ class AutomotiveMeliCategoryGateway
         // Búsqueda de productos de catálogo oficial ML (solo lectura; registra candidatos de foto sin descargar)
         $catalogProducts = $this->searchCatalogProducts($account, $searchQuery);
 
-        AutopartesModel::transaction(function () use ($branch, $part, $draft, $account, $actor, $candidates, $selectedDetail, $missingAttributes, $catalogProducts, $titleWarnings): void {
+        AutopartesModel::transaction(function () use ($branch, $part, $draft, $account, $actor, $candidates, $selectedDetail, $missingAttributes, $catalogProducts, $titleWarnings, $gtinRequired): void {
             $draft->candidate_categories_json = $candidates;
 
             if ($selectedDetail !== null) {
                 $draft->meli_category_id = $selectedDetail['id'];
                 $draft->meli_category_name = $selectedDetail['name'];
                 $draft->meli_category_path = $selectedDetail['path'];
+                $draft->category_validated_at = now();
                 $draft->missing_attributes_json = $missingAttributes;
+                $draft->attributes_consulted_at = now();
+                $draft->gtin_required = $gtinRequired;
             }
 
             if ($titleWarnings !== []) {

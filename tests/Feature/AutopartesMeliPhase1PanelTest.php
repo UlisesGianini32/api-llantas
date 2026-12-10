@@ -48,6 +48,7 @@ class AutopartesMeliPhase1PanelTest extends TestCase
         '2026_11_12_000006_create_automotive_queue_tables.php',
         '2026_12_08_000007_create_automotive_meli_drafts_table.php',
         '2026_12_09_000008_add_phase2_ai_and_commercial_validation_tables.php',
+        '2026_12_09_000009_add_phase3_media_and_global_quota_tables.php',
     ];
 
     private AutomotiveBranch $hmo;
@@ -294,8 +295,11 @@ class AutopartesMeliPhase1PanelTest extends TestCase
             'branch_id' => $this->hmo->id,
             'meli_account_scope' => 0,
             'commercial_title' => 'Filtro Aceite PH5536',
+            'verified_brand' => 'FRAM',
             'meli_category_id' => 'MLM165702',
             'meli_category_name' => 'Filtros de Aceite',
+            'category_validated_at' => now(),
+            'attributes_consulted_at' => now(),
             'media_count' => 2,
             'media_status' => AutomotiveMeliDraft::MEDIA_READY,
             'commercial_status' => AutomotiveMeliDraft::COMMERCIAL_READY,

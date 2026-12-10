@@ -72,6 +72,11 @@ class AutomotiveMeliCatalogService
             'ai_batch_size' => (int) config('autopartes.meli.ai_batch_size', 5),
             'chatgpt_bridge_enabled' => $enabled && (bool) config('autopartes.meli.chatgpt_bridge_enabled', false),
             'categories_enabled' => $enabled && (bool) config('autopartes.meli.categories_enabled', false),
+            'media_manager_enabled' => $enabled && (bool) config('autopartes.meli.media_manager_enabled', false),
+            'media_external_fetch_enabled' => $enabled && (bool) config('autopartes.meli.media_external_fetch_enabled', false),
+            'media_upload_enabled' => $enabled && (bool) config('autopartes.meli.media_upload_enabled', false),
+            'media_target_size' => (int) config('autopartes.meli.media_target_size', 1200),
+            'media_min_dimension' => (int) config('autopartes.meli.media_min_dimension', 500),
             'media_enabled' => (bool) config('autopartes.meli.media_enabled', false),
             'publish_enabled' => (bool) config('autopartes.meli.publish_enabled', false),
             'bulk_publish_enabled' => (bool) config('autopartes.meli.bulk_publish_enabled', false),
@@ -378,16 +383,33 @@ class AutomotiveMeliCatalogService
             ->where('automotive_part_id', $part->getKey())
             ->where('branch_id', $branch->getKey())
             ->where('meli_account_scope', $accountScope)
-            ->latest('id')
-            ->limit(20)
+            ->orderByDesc('is_primary')
+            ->orderBy('sort_order')
+            ->orderBy('id')
+            ->limit(30)
             ->get()
             ->map(static fn (AutomotiveMeliMediaCandidate $c): array => [
                 'id' => (int) $c->id,
                 'source_type' => (string) $c->source_type,
                 'source_label' => $c->source_label,
                 'source_url' => $c->source_url,
+                'picture_id' => $c->picture_id,
+                'secure_url' => $c->secure_url,
+                'sha256' => $c->sha256,
+                'width' => $c->width,
+                'height' => $c->height,
+                'size_bytes' => $c->size_bytes,
+                'mime_type' => $c->mime_type,
+                'shot_type' => (string) ($c->shot_type ?? 'product'),
                 'identity_note' => $c->identity_note,
+                'authorization_status' => (string) ($c->authorization_status ?? 'pending'),
+                'rights_evidence' => $c->rights_evidence,
                 'review_status' => (string) $c->review_status,
+                'approval_status' => (string) ($c->approval_status ?? 'pending_review'),
+                'sort_order' => (int) ($c->sort_order ?? 0),
+                'is_primary' => (bool) $c->is_primary,
+                'uploaded_at' => $c->uploaded_at?->toIso8601String(),
+                'last_error' => $c->last_error,
             ])
             ->values()
             ->all();
@@ -648,33 +670,41 @@ class AutomotiveMeliCatalogService
     {
         $todayStart = now()->startOfDay();
         $minuteStart = now()->subMinute();
+        $quotaScope = trim((string) config('autopartes.meli.ai_quota_scope_key', 'groq_default_free')) ?: 'groq_default_free';
+
+        $counted = [
+            AutomotiveAiRun::STATUS_RUNNING,
+            AutomotiveAiRun::STATUS_COMPLETED,
+            AutomotiveAiRun::STATUS_RATE_LIMITED,
+            AutomotiveAiRun::STATUS_FAILED,
+        ];
 
         $daily = AutomotiveAiRun::query()
-            ->where('branch_id', $branch->getKey())
+            ->where('quota_scope', $quotaScope)
             ->where('created_at', '>=', $todayStart)
             ->where('cache_hit', false)
-            ->whereIn('status', [
-                AutomotiveAiRun::STATUS_RUNNING,
-                AutomotiveAiRun::STATUS_COMPLETED,
-                AutomotiveAiRun::STATUS_RATE_LIMITED,
-                AutomotiveAiRun::STATUS_FAILED,
-            ])
-            ->selectRaw('COUNT(*) as requests, COALESCE(SUM(total_tokens), 0) as tokens')
+            ->whereIn('status', $counted)
+            ->selectRaw('COALESCE(SUM(CASE WHEN http_attempts > 0 THEN http_attempts ELSE 1 END), 0) as requests, COALESCE(SUM(CASE WHEN total_tokens > 0 THEN total_tokens ELSE reserved_tokens END), 0) as tokens')
             ->first();
 
-        $lastMinuteRequests = AutomotiveAiRun::query()
-            ->where('branch_id', $branch->getKey())
+        $minute = AutomotiveAiRun::query()
+            ->where('quota_scope', $quotaScope)
             ->where('created_at', '>=', $minuteStart)
             ->where('cache_hit', false)
-            ->count();
+            ->whereIn('status', $counted)
+            ->selectRaw('COALESCE(SUM(CASE WHEN http_attempts > 0 THEN http_attempts ELSE 1 END), 0) as requests, COALESCE(SUM(CASE WHEN total_tokens > 0 THEN total_tokens ELSE reserved_tokens END), 0) as tokens')
+            ->first();
 
         return [
+            'quota_scope' => $quotaScope,
             'daily_requests' => (int) ($daily->requests ?? 0),
             'daily_request_limit' => (int) config('autopartes.meli.ai_daily_request_limit', 100),
-            'minute_requests' => (int) $lastMinuteRequests,
+            'minute_requests' => (int) ($minute->requests ?? 0),
             'minute_request_limit' => (int) config('autopartes.meli.ai_per_minute_request_limit', 10),
             'daily_tokens' => (int) ($daily->tokens ?? 0),
             'daily_token_limit' => (int) config('autopartes.meli.ai_daily_token_limit', 100000),
+            'minute_tokens' => (int) ($minute->tokens ?? 0),
+            'minute_token_limit' => (int) config('autopartes.meli.ai_per_minute_token_limit', 8000),
             'budget_policy_usd' => 0.00,
             'budget_policy_note' => 'Política interna configurada en $0.00 USD (no representa saldo verificado de cuenta externa).',
         ];
@@ -710,6 +740,8 @@ class AutomotiveMeliCatalogService
                 'meli_category_id',
                 'meli_category_name',
                 'meli_category_path',
+                'category_validated_at',
+                'attributes_consulted_at',
                 'primary_image_url',
                 'media_count',
                 'media_status',
@@ -768,9 +800,12 @@ class AutomotiveMeliCatalogService
     private function readyConditionSql(): string
     {
         return "(d.meli_category_id IS NOT NULL AND d.meli_category_id <> '' "
+            .'AND d.category_validated_at IS NOT NULL '
+            .'AND d.attributes_consulted_at IS NOT NULL '
+            ."AND d.verified_brand IS NOT NULL AND d.verified_brand <> '' "
             ."AND bs.sale_price_mxn IS NOT NULL AND bs.sale_price_mxn > 0 AND bs.price_status = 'approved' "
             .'AND bs.is_sellable = 1 AND COALESCE(bs.sale_blocked, 0) = 0 '
-            ."AND automotive_parts.identity_status <> 'ambiguous' AND COALESCE(automotive_parts.allow_receipt, 1) = 1 "
+            ."AND automotive_parts.identity_status = 'verified' AND COALESCE(automotive_parts.allow_receipt, 1) = 1 "
             ."AND COALESCE(d.media_count, 0) > 0 AND d.media_status = 'ready' "
             .'AND d.approved_by IS NOT NULL AND d.approved_at IS NOT NULL '
             .'AND COALESCE(d.ai_needs_human_review, 1) = 0 '

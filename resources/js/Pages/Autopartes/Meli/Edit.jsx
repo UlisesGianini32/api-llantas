@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Head, Link, router, useForm, usePage } from '@inertiajs/react'
+import MeliMediaManager from '@/Components/Autopartes/MeliMediaManager'
 import Layout, { baseUrl, button, card, field, secondaryButton } from '../Layout'
 
 function formatMxn(value) {
@@ -30,6 +31,9 @@ export default function Edit({
     canEdit = false,
     canRunAi = false,
     canApprove = false,
+    canManageMedia = false,
+    canApproveMedia = false,
+    canUploadMedia = false,
     capabilities = [],
     backUrl,
 }) {
@@ -390,33 +394,26 @@ export default function Edit({
                     </div>
                 </form>
 
-                {/* Candidatos de fotografías (Paso 2.7 · solo referencia, sin descarga ni subida) */}
-                <div className={card}>
-                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Candidatos de fotografías (preparación Fase 3)</h2>
-                    <p className="mt-0.5 text-xs text-slate-500">Solo registro de referencias y estado de revisión. No se descargan URLs ni se cargan imágenes a Mercado Libre en Fase 2.</p>
-                    {mediaCandidates.length > 0 ? (
-                        <ul className="mt-2 space-y-1 text-xs">
-                            {mediaCandidates.map((c) => (
-                                <li key={c.id} className="rounded border border-slate-200 px-3 py-1.5 dark:border-neutral-700">
-                                    <span className="font-semibold">[{c.source_type}]</span> {c.source_label || c.source_url} — <span className="text-slate-500">{c.review_status}</span>
-                                </li>
-                            ))}
-                        </ul>
-                    ) : (
-                        <p className="mt-2 text-xs text-slate-400">Sin candidatos de fotografías registrados todavía.</p>
-                    )}
-                </div>
+                {/* Motor inteligente de fotografías (Fase 3) */}
+                <MeliMediaManager
+                    branch={branch}
+                    part={part}
+                    draft={draft}
+                    mediaCandidates={mediaCandidates}
+                    selectedAccountId={selectedAccountId}
+                    flags={flags}
+                    canManageMedia={canManageMedia}
+                    canApproveMedia={canApproveMedia}
+                    canUploadMedia={canUploadMedia}
+                />
 
-                {/* Acciones reservadas para Fase 3 */}
+                {/* Acciones reservadas para Fase 4 (publicación real) */}
                 <div className={card}>
-                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Fotografías y publicación real (Fase 3 · deshabilitadas)</h2>
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Publicación real en Mercado Libre (Fase 4 · deshabilitada)</h2>
                     <div className="mt-3 flex flex-wrap gap-2">
                         {[
-                            'Tomar fotografías desde celular (Fase 3)',
-                            'Pegar imágenes desde portapapeles (Fase 3)',
-                            'Normalizar y subir a Mercado Libre (Fase 3)',
-                            'Vista previa de publicación (Fase 3)',
-                            'Publicar individualmente (Fase 3)',
+                            'Vista previa de publicación (Fase 4)',
+                            'Publicar individualmente (Fase 4)',
                         ].map((label) => (
                             <button key={label} type="button" disabled className="cursor-not-allowed rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-400 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-500">
                                 {label}

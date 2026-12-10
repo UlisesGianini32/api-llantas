@@ -94,6 +94,7 @@ export default function Index({
     flags = {},
     canEdit = false,
     canRunAi = false,
+    canManageMedia = false,
     capabilities = [],
 }) {
     const { flash = {} } = usePage().props
@@ -108,6 +109,8 @@ export default function Index({
     const [importFormat, setImportFormat] = useState('json')
     const [importPayload, setImportPayload] = useState('')
     const [copiedPrompt, setCopiedPrompt] = useState(false)
+    const [mobileScanCode, setMobileScanCode] = useState('')
+    const [mobileScanOpen, setMobileScanOpen] = useState(false)
 
     const rows = products?.data || []
     const pageIds = useMemo(() => rows.map((r) => r.id), [rows])
@@ -117,6 +120,7 @@ export default function Index({
     const catActionEnabled = Boolean(flags.categories_enabled) && canEdit && Boolean(selectedAccountId)
     const chatGptExportEnabled = Boolean(flags.chatgpt_bridge_enabled) && canRunAi
     const chatGptImportEnabled = Boolean(flags.chatgpt_bridge_enabled) && canEdit
+    const mediaSearchEnabled = Boolean(flags.media_manager_enabled) && canManageMedia
 
     const navigate = (overrides = {}) => {
         const params = {
@@ -516,11 +520,44 @@ export default function Index({
                             </button>
                             <button
                                 type="button"
+                                disabled={!mediaSearchEnabled || selectedIds.length === 0 || selectedIds.length > 5 || busyAction !== null}
+                                onClick={async () => {
+                                    setBusyAction('media')
+                                    setFeedback(null)
+                                    try {
+                                        const res = await postJson('/mercado-libre/fotos/buscar', {
+                                            part_ids: selectedIds.slice(0, 5),
+                                            meli_account_id: selectedAccountId || null,
+                                        })
+                                        setFeedback({ type: 'success', text: `Búsqueda de fotografías completada para ${res.results?.length || 0} autoparte(s).` })
+                                        router.reload({ preserveScroll: true })
+                                    } catch (err) {
+                                        setFeedback({ type: 'error', text: err.message })
+                                    } finally {
+                                        setBusyAction(null)
+                                    }
+                                }}
+                                title="Buscar candidatos de fotografías para seleccionados (máx. 5)"
+                                className="rounded-md border border-sky-300 bg-white px-2.5 py-1 text-xs font-semibold text-sky-700 hover:bg-sky-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-400 dark:border-sky-800 dark:bg-neutral-900 dark:text-sky-300"
+                            >
+                                Buscar fotos (lote)
+                            </button>
+                            <button
+                                type="button"
+                                disabled={!mediaSearchEnabled}
+                                onClick={() => setMobileScanOpen(true)}
+                                title="Flujo rápido de captura fotográfica desde celular (sin movimientos de inventario)"
+                                className="rounded-md border border-indigo-300 bg-white px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-400 dark:border-indigo-800 dark:bg-neutral-900 dark:text-indigo-300"
+                            >
+                                📷 Captura móvil
+                            </button>
+                            <button
+                                type="button"
                                 disabled
-                                title="Disponible en Fase 3 (Publicación masiva controlada)"
+                                title="Disponible en Fase 4 (Publicación masiva controlada)"
                                 className="cursor-not-allowed rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-400 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-500"
                             >
-                                Publicar seleccionados (Fase 3)
+                                Publicar seleccionados (Fase 4)
                             </button>
                         </div>
                     </div>
@@ -654,8 +691,13 @@ export default function Index({
                                                     >
                                                         Cat.
                                                     </button>
-                                                    <button type="button" disabled title="Fotos · Fase 3" className="cursor-not-allowed rounded border border-slate-200 px-1.5 py-1 text-[10px] text-slate-400 dark:border-neutral-700">Fotos</button>
-                                                    <button type="button" disabled title="Publicar · Fase 3" className="cursor-not-allowed rounded border border-slate-200 px-1.5 py-1 text-[10px] text-slate-400 dark:border-neutral-700">Pub.</button>
+                                                    <Link
+                                                        href={`${row.edit_url}#fotos`}
+                                                        className="rounded border border-emerald-300 px-1.5 py-1 text-[10px] font-medium text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300"
+                                                    >
+                                                        Fotos
+                                                    </Link>
+                                                    <button type="button" disabled title="Publicar · Fase 4" className="cursor-not-allowed rounded border border-slate-200 px-1.5 py-1 text-[10px] text-slate-400 dark:border-neutral-700">Pub.</button>
                                                 </div>
                                             </td>
                                         </tr>
@@ -740,6 +782,58 @@ export default function Index({
                             <button type="submit" disabled={busyAction !== null || !importPayload.trim()} className={button}>
                                 {busyAction === 'import' ? 'Validando...' : 'Validar e importar propuestas'}
                             </button>
+                        </div>
+                    </form>
+                </div>
+            )}
+            {/* Modal Captura rápida móvil por código de barras / MPN */}
+            {mobileScanOpen && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+                    <form
+                        onSubmit={async (e) => {
+                            e.preventDefault()
+                            if (!mobileScanCode.trim()) return
+                            setBusyAction('lookup')
+                            setFeedback(null)
+                            try {
+                                const res = await postJson('/mercado-libre/fotos/buscar-codigo', {
+                                    code: mobileScanCode.trim(),
+                                    meli_account_id: selectedAccountId || null,
+                                })
+                                if (res.matches?.length === 1) {
+                                    router.visit(`${res.matches[0].edit_url}#fotos`)
+                                } else if (res.matches?.length > 1) {
+                                    setFeedback({ type: 'warning', text: `Código ambiguo (${res.matches.length} coincidencias). Seleccione la autoparte exacta en la tabla.` })
+                                    setMobileScanOpen(false)
+                                } else {
+                                    setFeedback({ type: 'error', text: 'No se encontró ninguna autoparte con ese código.' })
+                                }
+                            } catch (err) {
+                                setFeedback({ type: 'error', text: err.message })
+                            } finally {
+                                setBusyAction(null)
+                            }
+                        }}
+                        className="w-full max-w-md rounded-xl bg-white p-5 shadow-xl dark:bg-neutral-900"
+                    >
+                        <div className="flex items-center justify-between gap-2">
+                            <h2 className="text-base font-bold text-slate-900 dark:text-white">📷 Captura rápida móvil</h2>
+                            <button type="button" onClick={() => setMobileScanOpen(false)} className={secondaryButton}>Cerrar</button>
+                        </div>
+                        <p className="mt-1 text-xs text-slate-500">
+                            Escanea o escribe el código de barras, SKU o MFG Part #. No genera movimientos de inventario.
+                        </p>
+                        <input
+                            type="text"
+                            autoFocus
+                            value={mobileScanCode}
+                            onChange={(e) => setMobileScanCode(e.target.value)}
+                            placeholder="Ej. PH5536"
+                            className={`${field} mt-3 w-full font-mono`}
+                        />
+                        <div className="mt-4 flex justify-end gap-2">
+                            <button type="button" onClick={() => setMobileScanOpen(false)} className={secondaryButton}>Cancelar</button>
+                            <button type="submit" disabled={busyAction !== null || !mobileScanCode.trim()} className={button}>Abrir cámara</button>
                         </div>
                     </form>
                 </div>

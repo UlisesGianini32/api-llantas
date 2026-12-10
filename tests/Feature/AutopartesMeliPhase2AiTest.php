@@ -55,6 +55,7 @@ class AutopartesMeliPhase2AiTest extends TestCase
         '2026_11_12_000006_create_automotive_queue_tables.php',
         '2026_12_08_000007_create_automotive_meli_drafts_table.php',
         '2026_12_09_000008_add_phase2_ai_and_commercial_validation_tables.php',
+        '2026_12_09_000009_add_phase3_media_and_global_quota_tables.php',
     ];
 
     private AutomotiveBranch $hmo;
@@ -417,6 +418,9 @@ class AutopartesMeliPhase2AiTest extends TestCase
 
         Http::assertSentCount(1);
 
+        // Limpiar pausa global Retry-After para continuar probando los siguientes escenarios en el mismo test
+        \App\Models\AutomotiveAiQuotaLock::query()->update(['paused_until' => null, 'pause_reason' => null]);
+
         // 2. Respuesta JSON inválida
         $this->actingAs($this->fullUser)
             ->postJson('/autopartes/HMO/mercado-libre/ia/preparar', [
@@ -653,12 +657,13 @@ class AutopartesMeliPhase2AiTest extends TestCase
             ])
             ->assertStatus(422);
 
-        // 9. Aplicar con confirmación explícita: 'commercial_title' ya estaba aprobado -> NO se sobrescribe; 'commercial_description' sí se aplica
+        // 9. Aplicar con confirmación explícita y reviewed_draft_version exacta (P1-05): 'commercial_title' ya aprobado NO se sobrescribe
         $this->actingAs($this->fullUser)
             ->postJson("/autopartes/HMO/mercado-libre/{$this->ph5536->id}/propuestas/{$proposalId}/revisar", [
                 'approved_fields' => ['commercial_title', 'commercial_description'],
                 'rejected_fields' => ['candidate_brand'],
                 'confirm_stale_override' => true,
+                'reviewed_draft_version' => 2,
             ])
             ->assertOk()
             ->assertJsonPath('applied_fields', ['commercial_description'])
