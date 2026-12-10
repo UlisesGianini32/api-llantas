@@ -78,8 +78,13 @@ class AutomotiveMeliCatalogService
             'media_target_size' => (int) config('autopartes.meli.media_target_size', 1200),
             'media_min_dimension' => (int) config('autopartes.meli.media_min_dimension', 500),
             'media_enabled' => (bool) config('autopartes.meli.media_enabled', false),
-            'publish_enabled' => (bool) config('autopartes.meli.publish_enabled', false),
-            'bulk_publish_enabled' => (bool) config('autopartes.meli.bulk_publish_enabled', false),
+            'publish_preview_enabled' => $enabled && (bool) config('autopartes.meli.publish_preview_enabled', false),
+            'publish_validate_enabled' => $enabled && (bool) config('autopartes.meli.publish_validate_enabled', false),
+            'meli_writes_enabled' => $enabled && (bool) config('autopartes.meli.meli_writes_enabled', false),
+            'publish_enabled' => $enabled && (bool) config('autopartes.meli.meli_writes_enabled', false) && (bool) config('autopartes.meli.publish_enabled', false),
+            'bulk_publish_enabled' => $enabled && (bool) config('autopartes.meli.meli_writes_enabled', false) && (bool) config('autopartes.meli.bulk_publish_enabled', false),
+            'stock_sync_enabled' => $enabled && (bool) config('autopartes.meli.meli_writes_enabled', false) && (bool) config('autopartes.meli.stock_sync_enabled', false),
+            'orders_processing_enabled' => $enabled && (bool) config('autopartes.meli.orders_processing_enabled', false),
         ];
     }
 

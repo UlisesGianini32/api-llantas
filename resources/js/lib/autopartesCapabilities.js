@@ -35,6 +35,14 @@ export const AUTOPARTES_CAPABILITIES = Object.freeze({
     MELI_MEDIA_MANAGE: 'automotive.meli.media.manage',
     MELI_MEDIA_APPROVE: 'automotive.meli.media.approve',
     MELI_MEDIA_UPLOAD: 'automotive.meli.media.upload',
+    MELI_PREVIEW: 'automotive.meli.preview',
+    MELI_VALIDATE: 'automotive.meli.validate',
+    MELI_PUBLISH: 'automotive.meli.publish',
+    MELI_PUBLISH_BULK: 'automotive.meli.publish.bulk',
+    MELI_PAUSE: 'automotive.meli.pause',
+    MELI_PUBLICATIONS_MANAGE: 'automotive.meli.publications.manage',
+    MELI_RECONCILE: 'automotive.meli.reconcile',
+    MELI_QUOTA_MANAGE: 'automotive.meli.quota.manage',
 })
 
 export function hasCapability(capabilities, requiredCapability) {

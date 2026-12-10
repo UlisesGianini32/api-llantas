@@ -90,11 +90,17 @@ return [
         'media_max_bytes' => max(262144, min(10 * 1024 * 1024, (int) env('AUTOPARTES_MELI_MEDIA_MAX_BYTES', 8 * 1024 * 1024))),
         'media_max_pixels' => max(1000000, (int) env('AUTOPARTES_MELI_MEDIA_MAX_PIXELS', 25000000)),
         'media_enabled' => filter_var(env('AUTOPARTES_MELI_MEDIA_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        // PASO 4.10: Banderas separadas de publicación, escrituras ML, stock y pedidos (todas false por defecto).
+        'publish_preview_enabled' => filter_var(env('AUTOPARTES_MELI_PUBLISH_PREVIEW_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'publish_validate_enabled' => filter_var(env('AUTOPARTES_MELI_PUBLISH_VALIDATE_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'meli_writes_enabled' => filter_var(env('AUTOPARTES_MELI_WRITES_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
         'publish_enabled' => filter_var(env('AUTOPARTES_MELI_PUBLISH_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
         'bulk_publish_enabled' => filter_var(
             env('AUTOPARTES_MELI_BULK_PUBLISH_ENABLED', env('AUTOPARTES_MELI_BULK_ENABLED', false)),
             FILTER_VALIDATE_BOOLEAN
         ),
+        'stock_sync_enabled' => filter_var(env('AUTOPARTES_MELI_STOCK_SYNC_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'orders_processing_enabled' => filter_var(env('AUTOPARTES_MELI_ORDERS_PROCESSING_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
         'pilot_codes' => array_values(array_filter(array_map('trim', explode(',', (string) env('AUTOPARTES_MELI_PILOT_CODES', 'PH5536,PH5526,R-836'))))),
     ],
 ];

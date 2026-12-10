@@ -59,6 +59,7 @@ class AutopartesMeliPhase3MediaAndHardeningTest extends TestCase
         '2026_12_08_000007_create_automotive_meli_drafts_table.php',
         '2026_12_09_000008_add_phase2_ai_and_commercial_validation_tables.php',
         '2026_12_09_000009_add_phase3_media_and_global_quota_tables.php',
+        '2026_12_09_000010_add_phase4_publications_quotas_and_orders_tables.php',
     ];
 
     private AutomotiveBranch $hmo;
@@ -498,14 +499,29 @@ class AutopartesMeliPhase3MediaAndHardeningTest extends TestCase
 
     public function test_media_catalog_exact_match_manufacturer_csv_mobile_lookup_upload_duplicates_primary_and_flags(): void
     {
-        // 1. Búsqueda catálogo ML: 1 coincidencia exacta (PART_NUMBER=PH5536) + 1 solo por título (identity_unconfirmed)
+        // Pre-configurar marca verificada en borrador para probar P1-03 (exige marca + MPN)
+        AutomotiveMeliDraft::create([
+            'automotive_part_id' => $this->ph5536->id,
+            'branch_id' => $this->hmo->id,
+            'meli_account_id' => $this->delegatedAccount->id,
+            'meli_account_scope' => $this->delegatedAccount->id,
+            'verified_brand' => 'MARCA_DEMO',
+            'commercial_mpn' => 'PH5536',
+            'commercial_status' => AutomotiveMeliDraft::COMMERCIAL_DRAFT,
+            'publish_status' => AutomotiveMeliDraft::PUBLISH_NOT_PUBLISHED,
+        ]);
+
+        // 1. Búsqueda catálogo ML: 1 coincidencia exacta (BRAND + PART_NUMBER) + 1 solo por título (identity_unconfirmed)
         Http::fake([
             'https://api.mercadolibre.com/products/search*' => Http::response([
                 'results' => [
                     [
                         'id' => 'MLM_EXACT_1',
                         'name' => 'Filtro Aceite PH5536',
-                        'attributes' => [['id' => 'PART_NUMBER', 'value_name' => 'PH5536']],
+                        'attributes' => [
+                            ['id' => 'BRAND', 'value_name' => 'MARCA_DEMO'],
+                            ['id' => 'PART_NUMBER', 'value_name' => 'PH5536'],
+                        ],
                         'pictures' => [['url' => 'https://http2.mlstatic.com/D_EXACT_PH5536.jpg']],
                     ],
                     [
@@ -563,10 +579,21 @@ class AutopartesMeliPhase3MediaAndHardeningTest extends TestCase
         $tmpAfter = count(glob(rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR.'ap_meli_img_*') ?: []);
         $this->assertSame($tmpBefore, $tmpAfter);
 
-        // Verificar que media_count y media_status se actualizaron desde BD real
+        // P1-01 & P1-02: Subir NO aprueba automáticamente -> media_usable_count=0 hasta aprobar explícitamente
+        $uploadedId = (int) $uploadRes->json('candidate.id');
         $draft = AutomotiveMeliDraft::where('automotive_part_id', $this->ph5536->id)
             ->where('meli_account_scope', $this->delegatedAccount->id)
             ->firstOrFail();
+        $this->assertSame(0, $draft->media_usable_count);
+        $this->assertSame(AutomotiveMeliDraft::MEDIA_PENDING, $draft->media_status);
+
+        // Aprobar explícitamente la foto cargada -> ahora sí cuenta como utilizable (media_count=1, MEDIA_READY)
+        $this->actingAs($this->operator)
+            ->postJson("/autopartes/HMO/mercado-libre/{$this->ph5536->id}/fotos/{$uploadedId}/aprobar")
+            ->assertOk();
+
+        $draft->refresh();
+        $this->assertSame(1, $draft->media_usable_count);
         $this->assertSame(1, $draft->media_count);
         $this->assertSame(AutomotiveMeliDraft::MEDIA_READY, $draft->media_status);
 
@@ -580,7 +607,6 @@ class AutopartesMeliPhase3MediaAndHardeningTest extends TestCase
             ->assertStatus(422);
 
         // 5. Selección de foto principal
-        $uploadedId = (int) $uploadRes->json('candidate.id');
         $this->actingAs($this->operator)
             ->postJson("/autopartes/HMO/mercado-libre/{$this->ph5536->id}/fotos/{$uploadedId}/principal")
             ->assertOk()

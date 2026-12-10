@@ -80,20 +80,22 @@ class AutomotiveMeliMediaService
             $query = trim(implode(' ', array_filter([$brandOrCandidate, $mpn !== '' ? $mpn : $verifiedGtin])));
             $catalogItems = $this->queryMeliCatalogProducts($account, $query);
 
-            AutopartesModel::transaction(function () use ($branch, $part, $account, $accountScope, $catalogItems, $mpn, $verifiedGtin, $actor, &$exactCount, &$unconfirmedCount): void {
+            AutopartesModel::transaction(function () use ($branch, $part, $account, $accountScope, $catalogItems, $verifiedBrand, $mpn, $verifiedGtin, $actor, &$exactCount, &$unconfirmedCount): void {
                 foreach ($catalogItems as $item) {
                     $picUrl = $item['picture_url'] ?? null;
                     if (! is_string($picUrl) || $picUrl === '') {
                         continue;
                     }
 
-                    $isExact = $this->isExactCatalogMatch($item, $mpn, $verifiedGtin);
+                    $isExact = $this->isExactCatalogMatch($item, $verifiedBrand, $mpn, $verifiedGtin);
                     if ($isExact) {
                         $exactCount++;
                     } else {
                         $unconfirmedCount++;
                     }
 
+                    // P1-03: Un resultado del catálogo NO otorga autorización automática de derechos;
+                    // siempre requiere revisión humana antes de aprobar.
                     $candidate = AutomotiveMeliMediaCandidate::query()->firstOrCreate(
                         [
                             'automotive_part_id' => $part->getKey(),
@@ -106,11 +108,9 @@ class AutomotiveMeliMediaService
                             'source_type' => AutomotiveMeliMediaCandidate::SOURCE_MELI_CATALOG,
                             'source_label' => 'Catálogo ML '.($item['id'] ?? ''),
                             'identity_note' => $isExact
-                                ? 'Coincidencia exacta por MPN/GTIN en catálogo oficial ML.'
-                                : 'Coincidencia solo por texto/título: identidad NO confirmada (no asociar automáticamente).',
-                            'authorization_status' => $isExact
-                                ? AutomotiveMeliMediaCandidate::AUTH_AUTHORIZED
-                                : AutomotiveMeliMediaCandidate::AUTH_PENDING,
+                                ? 'Coincidencia de marca+MPN o GTIN verificado en catálogo oficial ML (requiere revisión humana).'
+                                : 'Coincidencia insuficiente (solo título o MPN sin marca verificada): identidad NO confirmada.',
+                            'authorization_status' => AutomotiveMeliMediaCandidate::AUTH_PENDING,
                             'review_status' => AutomotiveMeliMediaCandidate::STATUS_PENDING,
                             'approval_status' => $isExact
                                 ? AutomotiveMeliMediaCandidate::APPROVAL_CANDIDATES_FOUND
@@ -307,6 +307,25 @@ class AutomotiveMeliMediaService
         }
 
         $accountScope = (int) $account->getKey();
+
+        // P0-01: Validar candidate_id SIEMPRE ANTES de procesar archivos o URLs externas.
+        if ($candidate !== null) {
+            if ((int) $candidate->branch_id !== (int) $branch->getKey() || (int) $candidate->automotive_part_id !== (int) $part->getKey()) {
+                abort(404, 'El candidato de fotografía no pertenece a esta sucursal o autoparte.');
+            }
+            if ((int) $candidate->meli_account_scope !== $accountScope && (int) $candidate->meli_account_scope !== 0) {
+                abort(403, 'No se permite reutilizar candidatos de otra cuenta de Mercado Libre.');
+            }
+            if ($rawBytes !== null && in_array($candidate->approval_status, [
+                AutomotiveMeliMediaCandidate::APPROVAL_APPROVED,
+                AutomotiveMeliMediaCandidate::APPROVAL_UPLOADED,
+            ], true)) {
+                throw ValidationException::withMessages([
+                    'candidate_id' => 'No está permitido sustituir el archivo de una fotografía previamente aprobada o cargada.',
+                ]);
+            }
+        }
+
         $bytes = null;
         $inspected = null;
 
@@ -314,12 +333,6 @@ class AutomotiveMeliMediaService
             $inspected = $this->security->inspectImageBytes($rawBytes);
             $bytes = $rawBytes;
         } elseif ($candidate !== null && filled($candidate->source_url)) {
-            if ((int) $candidate->branch_id !== (int) $branch->getKey() || (int) $candidate->automotive_part_id !== (int) $part->getKey()) {
-                abort(404, 'El candidato de fotografía no pertenece a esta sucursal o autoparte.');
-            }
-            if ((int) $candidate->meli_account_scope !== $accountScope && (int) $candidate->meli_account_scope !== 0) {
-                abort(403, 'No se permite reutilizar candidatos de otra cuenta de Mercado Libre.');
-            }
             if (! (bool) config('autopartes.meli.media_external_fetch_enabled', false)) {
                 abort(403, 'La descarga de fuentes externas autorizadas está deshabilitada por configuración.');
             }
@@ -360,11 +373,23 @@ class AutomotiveMeliMediaService
             }
 
             $filename = $part->code.'_'.substr($inspected['sha256'], 0, 8).'.jpg';
+
+            // P1-05: Adaptador multipart multicuenta con refresh automático de token en HTTP 401
+            $this->apiClient->ensureFreshAccessToken($account, false);
             $response = Http::withToken((string) $account->access_token)
                 ->acceptJson()
                 ->timeout(30)
                 ->attach('file', $bytes, $filename)
                 ->post(self::ML_PICTURES_UPLOAD_URL);
+
+            if ($response->status() === 401) {
+                $this->apiClient->ensureFreshAccessToken($account, true);
+                $response = Http::withToken((string) $account->access_token)
+                    ->acceptJson()
+                    ->timeout(30)
+                    ->attach('file', $bytes, $filename)
+                    ->post(self::ML_PICTURES_UPLOAD_URL);
+            }
 
             if ($response->status() === 429) {
                 $this->recordUploadError($candidate, 'HTTP 429: Límite de tasa de Mercado Libre alcanzado al cargar fotografía.', $actor);
@@ -385,15 +410,27 @@ class AutomotiveMeliMediaService
             }
 
             return AutopartesModel::transaction(function () use ($branch, $part, $account, $accountScope, $actor, $candidate, $inspected, $meta, $mlId, $secureUrl): AutomotiveMeliMediaCandidate {
+                $sourceType = (string) ($meta['source_type'] ?? AutomotiveMeliMediaCandidate::SOURCE_CAMERA_CAPTURE);
+                // P1-01: Nunca atribuir propiedad automática a imágenes pegadas desde portapapeles o archivos genéricos.
+                $defaultAuth = $sourceType === AutomotiveMeliMediaCandidate::SOURCE_CAMERA_CAPTURE
+                    ? AutomotiveMeliMediaCandidate::AUTH_AUTHORIZED
+                    : AutomotiveMeliMediaCandidate::AUTH_PENDING;
+
+                $wasAlreadyApproved = $candidate !== null
+                    && $candidate->review_status === AutomotiveMeliMediaCandidate::STATUS_APPROVED_REFERENCE
+                    && $candidate->authorization_status === AutomotiveMeliMediaCandidate::AUTH_AUTHORIZED;
+
                 $record = $candidate ?? new AutomotiveMeliMediaCandidate([
                     'automotive_part_id' => $part->getKey(),
                     'branch_id' => $branch->getKey(),
                     'meli_account_id' => (int) $account->getKey(),
                     'meli_account_scope' => $accountScope,
-                    'source_type' => (string) ($meta['source_type'] ?? AutomotiveMeliMediaCandidate::SOURCE_CAMERA_CAPTURE),
-                    'source_label' => (string) ($meta['source_label'] ?? 'Fotografía propia'),
-                    'authorization_status' => AutomotiveMeliMediaCandidate::AUTH_AUTHORIZED,
-                    'rights_evidence' => (string) ($meta['rights_evidence'] ?? 'Fotografía propia capturada por operador'),
+                    'source_type' => $sourceType,
+                    'source_label' => (string) ($meta['source_label'] ?? 'Fotografía cargada'),
+                    'authorization_status' => $defaultAuth,
+                    'rights_evidence' => $defaultAuth === AutomotiveMeliMediaCandidate::AUTH_AUTHORIZED
+                        ? (string) ($meta['rights_evidence'] ?? 'Fotografía propia capturada por operador')
+                        : null,
                     'created_by' => (int) $actor->getKey(),
                 ]);
 
@@ -409,13 +446,18 @@ class AutomotiveMeliMediaService
                 $record->shot_type = in_array($meta['shot_type'] ?? '', ['product', 'label', 'packaging'], true)
                     ? (string) $meta['shot_type']
                     : ($record->shot_type ?: AutomotiveMeliMediaCandidate::SHOT_PRODUCT);
-                $record->review_status = AutomotiveMeliMediaCandidate::STATUS_APPROVED_REFERENCE;
+
+                // P1-01: Subir una imagen a ML NO constituye automáticamente aprobación comercial.
                 $record->approval_status = AutomotiveMeliMediaCandidate::APPROVAL_UPLOADED;
-                $record->reviewed_by = (int) $actor->getKey();
-                $record->reviewed_at = now();
+                $record->review_status = $wasAlreadyApproved
+                    ? AutomotiveMeliMediaCandidate::STATUS_APPROVED_REFERENCE
+                    : AutomotiveMeliMediaCandidate::STATUS_PENDING;
                 $record->uploaded_at = now();
                 $record->last_error = null;
-                $record->appendAudit('uploaded_to_meli', (int) $actor->getKey(), ['picture_id' => $mlId]);
+                $record->appendAudit('uploaded_to_meli', (int) $actor->getKey(), [
+                    'picture_id' => $mlId,
+                    'auto_approved' => false,
+                ]);
                 $record->save();
 
                 $this->syncDraftMediaCounters($branch, $part, $accountScope, (int) $account->getKey(), $actor);
@@ -621,33 +663,34 @@ class AutomotiveMeliMediaService
             ]
         );
 
-        // Solo las fotografías realmente aprobadas o cargadas cuentan como disponibles
-        $readyItems = AutomotiveMeliMediaCandidate::query()
+        // P1-02: Separar estrictamente contadores de candidatos, aprobadas y utilizables para publicación.
+        // Una fotografía es utilizable SOLO si está aprobada, con derechos autorizados y picture_id real en ML.
+        $allItems = AutomotiveMeliMediaCandidate::query()
             ->where('automotive_part_id', $part->getKey())
             ->where('branch_id', $branch->getKey())
             ->where('meli_account_scope', $accountScope)
-            ->whereIn('approval_status', [
-                AutomotiveMeliMediaCandidate::APPROVAL_APPROVED,
-                AutomotiveMeliMediaCandidate::APPROVAL_UPLOADED,
-            ])
             ->orderByDesc('is_primary')
             ->orderBy('sort_order')
             ->orderBy('id')
             ->get();
 
-        $primary = $readyItems->first();
-        $hasErrors = AutomotiveMeliMediaCandidate::query()
-            ->where('automotive_part_id', $part->getKey())
-            ->where('branch_id', $branch->getKey())
-            ->where('meli_account_scope', $accountScope)
-            ->where('approval_status', AutomotiveMeliMediaCandidate::APPROVAL_ERROR)
-            ->exists();
+        $approvedItems = $allItems->filter(static fn (AutomotiveMeliMediaCandidate $c): bool => $c->review_status === AutomotiveMeliMediaCandidate::STATUS_APPROVED_REFERENCE
+            && $c->authorization_status === AutomotiveMeliMediaCandidate::AUTH_AUTHORIZED
+            && in_array($c->approval_status, [AutomotiveMeliMediaCandidate::APPROVAL_APPROVED, AutomotiveMeliMediaCandidate::APPROVAL_UPLOADED], true));
 
-        $draft->media_count = $readyItems->count();
-        $draft->media_status = $readyItems->count() > 0
+        $usableItems = $approvedItems->filter(static fn (AutomotiveMeliMediaCandidate $c): bool => filled($c->picture_id)
+            && $c->approval_status === AutomotiveMeliMediaCandidate::APPROVAL_UPLOADED);
+
+        $primary = $usableItems->first() ?? $approvedItems->first();
+        $hasErrors = $allItems->contains('approval_status', AutomotiveMeliMediaCandidate::APPROVAL_ERROR);
+
+        $draft->media_candidates_count = $allItems->count();
+        $draft->media_approved_count = $approvedItems->count();
+        $draft->media_usable_count = $usableItems->count();
+        $draft->media_count = $usableItems->count();
+        $draft->media_status = $usableItems->count() > 0
             ? AutomotiveMeliDraft::MEDIA_READY
             : ($hasErrors ? AutomotiveMeliDraft::MEDIA_ERROR : AutomotiveMeliDraft::MEDIA_PENDING);
-        // Nunca exponer URLs externas arbitrarias no aprobadas; priorizar secure_url de ML
         $draft->primary_image_url = $primary?->secure_url ?: null;
         $draft->draft_version = ((int) $draft->draft_version) + 1;
         $draft->updated_by = (int) $actor->getKey();
@@ -729,14 +772,18 @@ class AutomotiveMeliMediaService
     }
 
     /**
-     * PASO 3.2 Prioridad A: Exige coincidencia exacta de PART_NUMBER/MPN o GTIN, nunca solo por título.
+     * P1-03: Exige coincidencia de MARCA + MPN o GTIN verificado (nunca solo MPN/OEM ni título).
      *
      * @param  array<string, mixed>  $catalogItem
      */
-    private function isExactCatalogMatch(array $catalogItem, string $mpn, string $verifiedGtin): bool
+    private function isExactCatalogMatch(array $catalogItem, string $verifiedBrand, string $mpn, string $verifiedGtin): bool
     {
         $normMpn = AutomotivePart::normalizeCode($mpn);
+        $normBrand = mb_strtoupper(trim($verifiedBrand));
         $attrs = is_array($catalogItem['attributes'] ?? null) ? $catalogItem['attributes'] : [];
+
+        $mpnMatches = false;
+        $brandMatches = false;
 
         foreach ($attrs as $attr) {
             if (! is_array($attr)) {
@@ -751,11 +798,14 @@ class AutomotiveMeliMediaService
                 return true;
             }
             if ($normMpn !== null && in_array($id, ['PART_NUMBER', 'MPN', 'OEM'], true) && AutomotivePart::normalizeCode($val) === $normMpn) {
-                return true;
+                $mpnMatches = true;
+            }
+            if ($normBrand !== '' && $id === 'BRAND' && mb_strtoupper($val) === $normBrand) {
+                $brandMatches = true;
             }
         }
 
-        return false;
+        return $mpnMatches && $brandMatches;
     }
 
     private function recordUploadError(?AutomotiveMeliMediaCandidate $candidate, string $message, User $actor): void

@@ -7,6 +7,7 @@ use App\Http\Controllers\Autopartes\InventoryController;
 use App\Http\Controllers\Autopartes\MeliAiController;
 use App\Http\Controllers\Autopartes\MeliController;
 use App\Http\Controllers\Autopartes\MeliMediaController;
+use App\Http\Controllers\Autopartes\MeliPublishController;
 use App\Http\Controllers\Autopartes\MovementController;
 use App\Http\Controllers\Autopartes\PosController;
 use App\Http\Controllers\Autopartes\PriceController;
@@ -117,4 +118,14 @@ Route::middleware(['auth', RequireAutopartesEnabled::class])->prefix('autopartes
     Route::post('/mercado-libre/{part}/fotos/{candidate}/rechazar', [MeliMediaController::class, 'reject'])->name('meli.media.reject');
     Route::post('/mercado-libre/{part}/fotos/{candidate}/principal', [MeliMediaController::class, 'setPrimary'])->name('meli.media.primary');
     Route::delete('/mercado-libre/{part}/fotos/{candidate}', [MeliMediaController::class, 'destroy'])->name('meli.media.destroy');
+
+    // Fase 4: Publicador exclusivo, cupos HMO, pausa, reconciliación y sincronización de stock
+    Route::post('/mercado-libre/{part}/precio-canal/aprobar', [MeliPublishController::class, 'approveChannelPrice'])->name('meli.channel_price.approve');
+    Route::post('/mercado-libre/{part}/cupo', [MeliPublishController::class, 'allocateQuota'])->name('meli.quota.allocate');
+    Route::post('/mercado-libre/{part}/vista-previa', [MeliPublishController::class, 'preview'])->name('meli.publish.preview');
+    Route::post('/mercado-libre/{part}/publicar', [MeliPublishController::class, 'publishSingle'])->name('meli.publish.single');
+    Route::post('/mercado-libre/publicar-lote', [MeliPublishController::class, 'publishBatch'])->name('meli.publish.batch');
+    Route::post('/mercado-libre/publicaciones/{publication}/pausar', [MeliPublishController::class, 'pause'])->name('meli.publications.pause');
+    Route::post('/mercado-libre/publicaciones/{publication}/reconciliar', [MeliPublishController::class, 'reconcile'])->name('meli.publications.reconcile');
+    Route::post('/mercado-libre/stock/sincronizar', [MeliPublishController::class, 'syncStock'])->name('meli.stock.sync');
 });

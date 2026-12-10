@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Head, Link, router, useForm, usePage } from '@inertiajs/react'
 import MeliMediaManager from '@/Components/Autopartes/MeliMediaManager'
+import MeliPublishPanel from '@/Components/Autopartes/MeliPublishPanel'
 import Layout, { baseUrl, button, card, field, secondaryButton } from '../Layout'
 
 function formatMxn(value) {
@@ -34,6 +35,8 @@ export default function Edit({
     canManageMedia = false,
     canApproveMedia = false,
     canUploadMedia = false,
+    canPreview = false,
+    canPublish = false,
     capabilities = [],
     backUrl,
 }) {
@@ -407,20 +410,17 @@ export default function Edit({
                     canUploadMedia={canUploadMedia}
                 />
 
-                {/* Acciones reservadas para Fase 4 (publicación real) */}
-                <div className={card}>
-                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Publicación real en Mercado Libre (Fase 4 · deshabilitada)</h2>
-                    <div className="mt-3 flex flex-wrap gap-2">
-                        {[
-                            'Vista previa de publicación (Fase 4)',
-                            'Publicar individualmente (Fase 4)',
-                        ].map((label) => (
-                            <button key={label} type="button" disabled className="cursor-not-allowed rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-400 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-500">
-                                {label}
-                            </button>
-                        ))}
-                    </div>
-                </div>
+                {/* Publicador Mercado Libre y cupo HMO (Fase 4) */}
+                <MeliPublishPanel
+                    branch={branch}
+                    part={part}
+                    draft={draft}
+                    selectedAccountId={selectedAccountId}
+                    flags={flags}
+                    canApprove={canApprove}
+                    canPreview={canPreview}
+                    canPublish={canPublish}
+                />
 
                 {/* Referencia inmutable de las 21 columnas del Excel original */}
                 <div className={card}>

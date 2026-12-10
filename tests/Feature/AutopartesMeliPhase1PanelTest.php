@@ -49,6 +49,7 @@ class AutopartesMeliPhase1PanelTest extends TestCase
         '2026_12_08_000007_create_automotive_meli_drafts_table.php',
         '2026_12_09_000008_add_phase2_ai_and_commercial_validation_tables.php',
         '2026_12_09_000009_add_phase3_media_and_global_quota_tables.php',
+        '2026_12_09_000010_add_phase4_publications_quotas_and_orders_tables.php',
     ];
 
     private AutomotiveBranch $hmo;

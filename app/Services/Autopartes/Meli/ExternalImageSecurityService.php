@@ -6,8 +6,8 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\ValidationException;
 
 /**
- * PASO 3.7: Protección estricta contra SSRF, DNS rebinding, redirecciones inseguras,
- * MIME falsos y bombas de descompresión para imágenes externas y archivos cargados.
+ * PASO 3.7 + P0-02 + P1-04: Protección estricta contra SSRF, DNS rebinding real,
+ * proxies no autorizados, redirecciones inseguras, MIME falsos y descargas sin límite.
  */
 class ExternalImageSecurityService
 {
@@ -32,10 +32,11 @@ class ExternalImageSecurityService
     ];
 
     /**
-     * Valida URL externa contra SSRF, esquema HTTPS, allowlist de hosts y resolución DNS segura.
+     * Valida URL externa contra SSRF, esquema HTTPS, representaciones IP alternativas,
+     * allowlist de hosts y resolución DNS segura.
      *
-     * @param  ?callable(string): list<string>  $dnsResolver  Inyectable para pruebas deterministas de DNS rebinding.
-     * @return array{url: string, host: string, resolved_ips: list<string>}
+     * @param  ?callable(string): list<string>  $dnsResolver
+     * @return array{url: string, host: string, resolved_ips: list<string>, pinned_ip: string}
      */
     public function validateExternalUrl(string $url, ?callable $dnsResolver = null): array
     {
@@ -66,11 +67,9 @@ class ExternalImageSecurityService
             throw ValidationException::withMessages(['url' => "Host bloqueado por política anti-SSRF: [{$host}]."]);
         }
 
-        if (filter_var($host, FILTER_VALIDATE_IP) !== false) {
-            if (! $this->isPublicIp($host)) {
-                throw ValidationException::withMessages(['url' => "Dirección IP privada o reservada bloqueada: [{$host}]."]);
-            }
-            throw ValidationException::withMessages(['url' => 'No se permiten direcciones IP directas; el host debe pertenecer a la lista blanca autorizada.']);
+        // P0-02: Bloquear representaciones IPv4/IPv6 alternativas (hex, octal, entero puro, IPv4-mapped IPv6)
+        if ($this->looksLikeIpLiteral($host)) {
+            throw ValidationException::withMessages(['url' => "Dirección IP literal o representación alternativa bloqueada: [{$host}]."]);
         }
 
         if (! $this->isHostAllowed($host)) {
@@ -96,17 +95,22 @@ class ExternalImageSecurityService
             'url' => $trimmed,
             'host' => $host,
             'resolved_ips' => $ips,
+            'pinned_ip' => $ips[0],
         ];
     }
 
     /**
-     * Descarga segura de imagen externa validando cada salto de redirección (sin enviar cookies/tokens)
-     * e inspeccionando el binario real (MIME, dimensiones, píxeles y SHA-256).
+     * P0-02 & P1-04: Descarga segura con:
+     * - Vinculación efectiva a IP validada (CURLOPT_RESOLVE conservando hostname y verificación TLS).
+     * - Desactivación explícita de proxies no autorizados (CURLOPT_PROXY = '').
+     * - Verificación de cada redirección (máx 3) y re-resolución DNS en cada salto.
+     * - Verificación de Content-Length y corte acumulado por streaming (límite real de bytes).
      *
      * @param  ?callable(string): list<string>  $dnsResolver
      * @return array{
      *     bytes: string,
      *     final_url: string,
+     *     pinned_ip: string,
      *     mime_type: string,
      *     width: int,
      *     height: int,
@@ -122,9 +126,33 @@ class ExternalImageSecurityService
 
         for ($hop = 0; $hop <= $maxRedirects; $hop++) {
             $validated = $this->validateExternalUrl($currentUrl, $dnsResolver);
+            $pinnedIp = $validated['pinned_ip'];
+            $host = $validated['host'];
+
+            // P0-02: Vincular conexión a la IP validada conservando hostname para SNI/TLS y bloqueando proxies.
+            $curlOpts = [
+                CURLOPT_RESOLVE => ["{$host}:443:{$pinnedIp}"],
+                CURLOPT_PROXY => '',
+                CURLOPT_NOPROXY => '*',
+                CURLOPT_SSL_VERIFYPEER => true,
+                CURLOPT_SSL_VERIFYHOST => 2,
+                CURLOPT_NOPROGRESS => false,
+                CURLOPT_PROGRESSFUNCTION => static function ($resource, $dlTotal, $dlNow) use ($maxBytes): int {
+                    if ($dlTotal > $maxBytes || $dlNow > $maxBytes) {
+                        return 1; // aborta transferencia inmediatamente
+                    }
+
+                    return 0;
+                },
+            ];
 
             $response = Http::withoutRedirecting()
                 ->timeout(10)
+                ->withOptions([
+                    'curl' => $curlOpts,
+                    'proxy' => '',
+                    'stream' => true,
+                ])
                 ->withHeaders(['User-Agent' => 'AutopartesMediaValidator/1.0'])
                 ->get($validated['url']);
 
@@ -146,16 +174,36 @@ class ExternalImageSecurityService
                 throw ValidationException::withMessages(['url' => "La fuente externa devolvió HTTP {$status}."]);
             }
 
-            $bytes = $response->body();
-            if (strlen($bytes) > $maxBytes) {
-                throw ValidationException::withMessages(['url' => 'La imagen externa supera el tamaño máximo permitido.']);
+            // P1-04: Verificar Content-Length antes de leer el cuerpo
+            $contentLengthHeader = $response->header('Content-Length');
+            if (is_string($contentLengthHeader) && is_numeric(trim($contentLengthHeader)) && (int) trim($contentLengthHeader) > $maxBytes) {
+                throw ValidationException::withMessages(['url' => "Content-Length ({$contentLengthHeader} bytes) excede el límite máximo permitido ({$maxBytes} bytes)."]);
             }
+
+            // P1-04: Lectura acotada en streaming por bloques de 64KB
+            $psrBody = $response->toPsrResponse()->getBody();
+            $bytes = '';
+            $accumulated = 0;
+            while (! $psrBody->eof()) {
+                $chunk = $psrBody->read(65536);
+                if ($chunk === '') {
+                    break;
+                }
+                $accumulated += strlen($chunk);
+                if ($accumulated > $maxBytes) {
+                    $psrBody->close();
+                    throw ValidationException::withMessages(['url' => "La descarga superó el límite máximo permitido ({$maxBytes} bytes) durante la transferencia."]);
+                }
+                $bytes .= $chunk;
+            }
+            $psrBody->close();
 
             $inspected = $this->inspectImageBytes($bytes);
 
             return array_merge($inspected, [
                 'bytes' => $bytes,
                 'final_url' => $validated['url'],
+                'pinned_ip' => $pinnedIp,
             ]);
         }
 
@@ -232,11 +280,37 @@ class ExternalImageSecurityService
 
     public function isPublicIp(string $ip): bool
     {
+        // Bloquear IPv4-mapped IPv6 (::ffff:127.0.0.1 / ::ffff:10.0.0.1)
+        if (str_starts_with(strtolower($ip), '::ffff:')) {
+            $mappedV4 = substr($ip, 7);
+            if (filter_var($mappedV4, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+                return $this->isPublicIp($mappedV4);
+            }
+
+            return false;
+        }
+
         return filter_var(
             $ip,
             FILTER_VALIDATE_IP,
             FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
         ) !== false;
+    }
+
+    private function looksLikeIpLiteral(string $host): bool
+    {
+        if (filter_var($host, FILTER_VALIDATE_IP) !== false) {
+            return true;
+        }
+        // Entero decimal puro (2130706433) o hex (0x7f000001) u octal (0177.0.0.1)
+        if (preg_match('/^(0x[0-9a-f]+|\d+)$/i', $host) === 1) {
+            return true;
+        }
+        if (preg_match('/^([0-9a-fx]+)\.([0-9a-fx]+)(\.([0-9a-fx]+))?(\.([0-9a-fx]+))?$/i', $host) === 1) {
+            return true;
+        }
+
+        return str_contains($host, ':');
     }
 
     /**

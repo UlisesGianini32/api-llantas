@@ -57,6 +57,10 @@ class MeliController extends Controller
             'canManageMedia' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_MEDIA_MANAGE),
             'canApproveMedia' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_MEDIA_APPROVE),
             'canUploadMedia' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_MEDIA_UPLOAD),
+            'canPreview' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_PREVIEW),
+            'canPublish' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_PUBLISH),
+            'canPublishBulk' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_PUBLISH_BULK),
+            'canManageQuota' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_QUOTA_MANAGE),
             'capabilities' => $this->access->capabilities($user, $branch),
         ]);
     }
@@ -96,6 +100,10 @@ class MeliController extends Controller
             'canManageMedia' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_MEDIA_MANAGE),
             'canApproveMedia' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_MEDIA_APPROVE),
             'canUploadMedia' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_MEDIA_UPLOAD),
+            'canPreview' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_PREVIEW),
+            'canPublish' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_PUBLISH),
+            'canPublishBulk' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_PUBLISH_BULK),
+            'canManageQuota' => $this->access->allows($user, $branch, BranchCatalogAccess::CATALOG_AUTOMOTIVE, BranchCatalogAccess::MELI_QUOTA_MANAGE),
             'capabilities' => $this->access->capabilities($user, $branch),
             'backUrl' => route('autopartes.meli.index', array_filter([
                 'branch' => $branch->code,

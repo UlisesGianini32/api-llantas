@@ -164,12 +164,14 @@ class AutomotiveMeliCommercialValidator
             $reasons[] = 'La ficha requiere revisión y aprobación comercial explícita.';
         }
 
-        // Fotografías aprobadas
+        // P1-02: Disponibilidad efectiva de fotografías (aprobadas + derechos autorizados + referencia ML utilizable)
+        $usableMediaCount = (int) ($draft?->media_usable_count ?? $draft?->media_count ?? 0);
         $hasApprovedMedia = $draft !== null
+            && $usableMediaCount > 0
             && (int) $draft->media_count > 0
             && $draft->media_status === AutomotiveMeliDraft::MEDIA_READY;
         if (! $hasApprovedMedia) {
-            $reasons[] = 'Faltan fotografías aprobadas disponibles para publicación.';
+            $reasons[] = 'Faltan fotografías aprobadas y cargadas con referencia utilizable en Mercado Libre.';
         }
 
         // Elegibilidad comercial de AutomotivePriceService (is_sellable, !sale_blocked, precio aprobado, stock disponible)
