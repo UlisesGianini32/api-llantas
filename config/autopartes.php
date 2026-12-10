@@ -38,6 +38,12 @@ return [
     // P2-01: Nombres canónicos AUTOPARTES_MELI_* con compatibilidad hacia atrás para alias AUTOPARTES_AI_*.
     'meli' => [
         'enabled' => filter_var(env('AUTOPARTES_MELI_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        // 3.1: Permite preparar fichas localmente (panel, ChatGPT Bridge, candidatos locales, vista previa)
+        // sin desactivar la protección global AUTOPARTES_BLOCK_EXTERNAL_CHANNELS=true para escrituras/consultas externas.
+        'allow_local_prep_when_external_blocked' => filter_var(
+            env('AUTOPARTES_MELI_ALLOW_LOCAL_PREP_WHEN_EXTERNAL_BLOCKED', false),
+            FILTER_VALIDATE_BOOLEAN
+        ),
         'ai_enabled' => filter_var(
             env('AUTOPARTES_MELI_AI_ENABLED', env('AUTOPARTES_AI_ENABLED', false)),
             FILTER_VALIDATE_BOOLEAN
@@ -100,7 +106,13 @@ return [
             FILTER_VALIDATE_BOOLEAN
         ),
         'stock_sync_enabled' => filter_var(env('AUTOPARTES_MELI_STOCK_SYNC_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
-        'stock_sync_allow_remote_increase' => filter_var(env('AUTOPARTES_MELI_STOCK_SYNC_ALLOW_INCREASE', false), FILTER_VALIDATE_BOOLEAN),
+        // 3.2: Alias retrocompatible seguro entre AUTOPARTES_MELI_STOCK_SYNC_ALLOW_REMOTE_INCREASE y AUTOPARTES_MELI_STOCK_SYNC_ALLOW_INCREASE (ambas false por defecto).
+        'stock_sync_allow_remote_increase' => filter_var(
+            env('AUTOPARTES_MELI_STOCK_SYNC_ALLOW_REMOTE_INCREASE', env('AUTOPARTES_MELI_STOCK_SYNC_ALLOW_INCREASE', false)),
+            FILTER_VALIDATE_BOOLEAN
+        ),
+        // 3.4: Reducción automática/manual de cupos de publicaciones activas deshabilitada durante el piloto.
+        'active_quota_reduction_enabled' => filter_var(env('AUTOPARTES_MELI_ACTIVE_QUOTA_REDUCTION_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
         'reconciliation_window_minutes' => max(5, (int) env('AUTOPARTES_MELI_RECONCILIATION_WINDOW_MINUTES', 30)),
         'orders_processing_enabled' => filter_var(env('AUTOPARTES_MELI_ORDERS_PROCESSING_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
         'pilot_codes' => array_values(array_filter(array_map('trim', explode(',', (string) env('AUTOPARTES_MELI_PILOT_CODES', 'PH5536,PH5526,R-836'))))),

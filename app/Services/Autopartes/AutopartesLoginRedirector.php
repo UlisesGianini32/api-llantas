@@ -256,8 +256,15 @@ class AutopartesLoginRedirector
 
     private function isMeliPanelEnabled(): bool
     {
-        return (bool) config('autopartes.meli.enabled', false)
-            && ! (bool) config('autopartes.block_external_channels', false);
+        if (! (bool) config('autopartes.meli.enabled', false)) {
+            return false;
+        }
+
+        if (! (bool) config('autopartes.block_external_channels', false)) {
+            return true;
+        }
+
+        return (bool) config('autopartes.meli.allow_local_prep_when_external_blocked', false);
     }
 
     /**

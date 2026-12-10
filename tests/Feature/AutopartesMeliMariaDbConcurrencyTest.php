@@ -431,6 +431,130 @@ PHP;
         $this->assertLessThanOrEqual((int) $bal->physical_quantity, (int) $bal->reserved_quantity);
     }
 
+    public function test_03b_real_pos_sale_service_and_meli_allocation_on_last_unit(): void
+    {
+        $this->requireIsolatedMariaDb10529();
+        $ctx = $this->seedScenarioContext(1);
+        $suffix = Str::lower(Str::random(6));
+
+        // Configurar política comercial POS, precio aprobado, vendedor, caja y turno abierto reales
+        $policy = $ctx['branch']->ensureDefaultCommercialPolicy();
+        $policy->update([
+            'pos_sales_enabled' => true,
+            'fiscal_policy_validated' => true,
+        ]);
+
+        \App\Models\AutomotivePartBranchSetting::create([
+            'automotive_part_id' => $ctx['part']->id,
+            'branch_id' => $ctx['branch']->id,
+            'primary_location_id' => $ctx['loc']->id,
+            'is_sellable' => true,
+            'sale_price_mxn' => '250.00',
+            'price_status' => \App\Models\AutomotivePartBranchSetting::PRICE_STATUS_APPROVED,
+            'sale_blocked' => false,
+        ]);
+
+        $seller = \App\Models\AutomotiveSeller::create([
+            'branch_id' => $ctx['branch']->id,
+            'code' => 'VEND-'.$suffix,
+            'name' => 'Vendedor POS '.$suffix,
+            'is_active' => true,
+        ]);
+
+        $register = \App\Models\AutomotiveCashRegister::create([
+            'branch_id' => $ctx['branch']->id,
+            'code' => 'CAJA-'.$suffix,
+            'name' => 'Caja POS '.$suffix,
+            'is_active' => true,
+        ]);
+
+        $shift = \App\Models\AutomotivePosShift::create([
+            'branch_id' => $ctx['branch']->id,
+            'cash_register_id' => $register->id,
+            'cashier_id' => $ctx['user']->id,
+            'status' => \App\Models\AutomotivePosShift::STATUS_OPEN,
+            'opening_cash_mxn' => '500.00',
+            'opened_at' => now(),
+        ]);
+
+        $pub = AutomotiveMeliPublication::create([
+            'branch_id' => $ctx['branch']->id,
+            'automotive_part_id' => $ctx['part']->id,
+            'meli_account_id' => $ctx['accA']->id,
+            'seller_id' => $ctx['accA']->meli_user_id,
+            'stable_sku' => 'SKU-REALPOS-'.$suffix,
+            'published_price_mxn' => '289.00',
+            'local_status' => AutomotiveMeliPublication::STATUS_DRAFT,
+            'idempotency_key' => Str::uuid()->toString(),
+        ]);
+
+        $meliWorker = <<<PHP
+try {
+    \$svc = app(App\\Services\\Autopartes\\Meli\\AutomotiveMeliReservationService::class);
+    \$svc->allocateChannelQuota(
+        App\\Models\\AutomotiveBranch::findOrFail({$ctx['branch']->id}),
+        App\\Models\\AutomotivePart::findOrFail({$ctx['part']->id}),
+        {$ctx['accA']->id},
+        1,
+        App\\Models\\User::findOrFail({$ctx['user']->id}),
+        App\\Models\\AutomotiveMeliPublication::findOrFail({$pub->id})
+    );
+    echo 'MELI_OK';
+    exit(0);
+} catch (Illuminate\\Validation\\ValidationException \$e) {
+    echo 'MELI_BLOCKED';
+    exit(2);
+} catch (Throwable \$e) {
+    echo 'OTHER:' . get_class(\$e) . ':' . \$e->getMessage();
+    exit(3);
+}
+PHP;
+
+        $idemPos = 'pos-conc-'.Str::random(12);
+        $realPosWorker = <<<PHP
+try {
+    \$posSvc = app(App\\Services\\Autopartes\\AutomotivePosSaleService::class);
+    \$posSvc->confirmSale(
+        App\\Models\\AutomotiveBranch::findOrFail({$ctx['branch']->id}),
+        [
+            'idempotency_key' => '{$idemPos}',
+            'automotive_pos_shift_id' => {$shift->id},
+            'seller_id' => {$seller->id},
+            'payment_method' => 'cash',
+            'cash_received_mxn' => '250.00',
+            'items' => [
+                [
+                    'automotive_part_id' => {$ctx['part']->id},
+                    'location_id' => {$ctx['loc']->id},
+                    'quantity' => 1,
+                ],
+            ],
+        ],
+        App\\Models\\User::findOrFail({$ctx['user']->id})
+    );
+    echo 'POS_REAL_OK';
+    exit(0);
+} catch (App\\Exceptions\\InventoryInsufficientStockException|Illuminate\\Validation\\ValidationException \$e) {
+    echo 'POS_REAL_BLOCKED';
+    exit(2);
+} catch (Throwable \$e) {
+    echo 'OTHER:' . get_class(\$e) . ':' . \$e->getMessage();
+    exit(3);
+}
+PHP;
+
+        $results = $this->runSynchronizedPhpWorkers([$meliWorker, $realPosWorker]);
+        $winners = count(array_filter($results, fn ($r) => in_array($r['stdout'], ['MELI_OK', 'POS_REAL_OK'], true)));
+        $blocked = count(array_filter($results, fn ($r) => in_array($r['stdout'], ['MELI_BLOCKED', 'POS_REAL_BLOCKED'], true)));
+
+        $this->assertSame(1, $winners, json_encode($results));
+        $this->assertSame(1, $blocked, json_encode($results));
+
+        $bal = AutomotiveInventoryBalance::where('automotive_part_id', $ctx['part']->id)->firstOrFail();
+        $this->assertGreaterThanOrEqual(0, (int) $bal->physical_quantity);
+        $this->assertLessThanOrEqual((int) $bal->physical_quantity, (int) $bal->reserved_quantity);
+    }
+
     public function test_04_concurrent_two_meli_orders_on_last_quota_unit(): void
     {
         $this->requireIsolatedMariaDb10529();
@@ -871,6 +995,7 @@ PHP;
         $worker = static function (int $branchId, int $partId, int $pubId, int $accId, int $userId): string {
             return <<<PHP
 config()->set('autopartes.meli.meli_writes_enabled', true);
+config()->set('autopartes.meli.active_quota_reduction_enabled', true);
 config()->set('autopartes.meli.orders_processing_enabled', true);
 try {
     app(App\\Services\\Autopartes\\Meli\\AutomotiveMeliReservationService::class)

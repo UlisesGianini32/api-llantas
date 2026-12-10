@@ -282,8 +282,10 @@ class AutomotiveMeliReservationService
         if (! $this->accountAccess->hasAccess($actor, $account)) {
             abort(403, 'No tiene acceso autorizado a esta cuenta de Mercado Libre.');
         }
-        if (! (bool) config('autopartes.meli.meli_writes_enabled', false)) {
-            abort(403, 'Las escrituras hacia Mercado Libre están deshabilitadas.');
+        if ((bool) config('autopartes.block_external_channels', false)
+            || ! (bool) config('autopartes.meli.meli_writes_enabled', false)
+            || ! (bool) config('autopartes.meli.active_quota_reduction_enabled', false)) {
+            abort(403, 'La reducción de cupos de publicaciones activas está deshabilitada por política de seguridad.');
         }
         if (blank($publication->mlm_id)) {
             throw ValidationException::withMessages(['publication' => 'La publicación no tiene MLM ID para reducir disponibilidad remota.']);
@@ -350,16 +352,14 @@ class AutomotiveMeliReservationService
                 } catch (ValidationException $ve) {
                     throw $ve;
                 } catch (Throwable $reconcileErr) {
-                    // Si el endpoint de búsqueda no responde o falla, conservar reserva por seguridad ante incertidumbre
-                    if (! str_contains($reconcileErr->getMessage(), 'No matching fake')) {
-                        $publication->local_status = AutomotiveMeliPublication::STATUS_RECONCILIATION_REQUIRED;
-                        $publication->last_error = 'No se pudo verificar ventas pendientes en ML antes de reducir cupo: '.$reconcileErr->getMessage();
-                        $publication->save();
+                    // 3.4: Ante cualquier fallo o incertidumbre en la conciliación remota, conservar siempre reservas
+                    $publication->local_status = AutomotiveMeliPublication::STATUS_RECONCILIATION_REQUIRED;
+                    $publication->last_error = 'No se pudo verificar ventas pendientes en ML antes de reducir cupo: '.$reconcileErr->getMessage();
+                    $publication->save();
 
-                        throw ValidationException::withMessages([
-                            'quota' => 'No se pudo verificar si existen pedidos pendientes en Mercado Libre. La reserva local se mantiene intacta.',
-                        ]);
-                    }
+                    throw ValidationException::withMessages([
+                        'quota' => 'No se pudo verificar si existen pedidos pendientes en Mercado Libre. La reserva local se mantiene intacta.',
+                    ]);
                 }
             }
 

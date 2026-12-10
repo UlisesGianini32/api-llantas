@@ -46,8 +46,16 @@ class MeliOrderOperationsController extends Controller
             ->limit(50)
             ->get();
 
-        $failures = AutomotiveMeliOrderSyncFailure::query()
+        $branchAccountIdsWithPubs = \App\Models\AutomotiveMeliPublication::query()
+            ->where('branch_id', $branch->getKey())
             ->whereIn('meli_account_id', $authorizedAccountIds ?: [-1])
+            ->distinct()
+            ->pluck('meli_account_id')
+            ->map(static fn ($id): int => (int) $id)
+            ->all();
+
+        $failures = AutomotiveMeliOrderSyncFailure::query()
+            ->whereIn('meli_account_id', $branchAccountIdsWithPubs ?: [-1])
             ->whereIn('status', [
                 AutomotiveMeliOrderSyncFailure::STATUS_PENDING_RECOVERY,
                 AutomotiveMeliOrderSyncFailure::STATUS_EXHAUSTED,
@@ -132,6 +140,15 @@ class MeliOrderOperationsController extends Controller
         $account = MeliAccount::query()->findOrFail($failure->meli_account_id);
         if (! $this->accountAccess->hasAccess($user, $account)) {
             abort(403, 'No tiene acceso autorizado a la cuenta de Mercado Libre de este pedido.');
+        }
+
+        // 3.6: Aislamiento por sucursal: la cuenta debe tener actividad/publicaciones en esta sucursal
+        $hasBranchPublication = \App\Models\AutomotiveMeliPublication::query()
+            ->where('branch_id', $branch->getKey())
+            ->where('meli_account_id', $account->getKey())
+            ->exists();
+        if (! $hasBranchPublication) {
+            abort(403, 'El fallo de recuperación no corresponde a una cuenta vinculada a esta sucursal.');
         }
 
         $result = $this->recoveryService->retryFailure($failure, $user);

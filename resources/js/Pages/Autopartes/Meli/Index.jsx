@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { Head, Link, router, usePage } from '@inertiajs/react'
 import Layout, { Pagination, baseUrl, button, card, field, secondaryButton } from '../Layout'
+import MeliOrdersPanel from '@/Components/Autopartes/MeliOrdersPanel'
 
 function formatMxn(value) {
     if (value === null || value === undefined || value === '') return 'Sin precio'
@@ -838,6 +839,7 @@ export default function Index({
                     </form>
                 </div>
             )}
+            <MeliOrdersPanel branch={branch} flags={flags} />
         </Layout>
     )
 }

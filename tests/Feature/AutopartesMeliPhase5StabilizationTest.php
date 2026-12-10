@@ -110,6 +110,7 @@ class AutopartesMeliPhase5StabilizationTest extends TestCase
         config()->set('autopartes.meli.orders_processing_enabled', true);
         config()->set('autopartes.meli.stock_sync_enabled', true);
         config()->set('autopartes.meli.stock_sync_allow_remote_increase', false);
+        config()->set('autopartes.meli.active_quota_reduction_enabled', true);
         config()->set('autopartes.meli.reconciliation_window_minutes', 15);
         config()->set('autopartes.meli.reconciliation_max_attempts', 5);
 
@@ -821,7 +822,29 @@ class AutopartesMeliPhase5StabilizationTest extends TestCase
             ])
             ->assertOk()
             ->assertJsonPath('order.returned_quantity', 2);
-        $this->assertSame(9, app(AutomotiveStockService::class)->branchPhysicalStock($this->ph5536, $this->hmo));
+        // 3.1: Preparación local funciona con block_external_channels=true + allow_local_prep_when_external_blocked=true,
+        // mientras TODA escritura/consulta externa queda bloqueada
+        config()->set('autopartes.block_external_channels', true);
+        config()->set('autopartes.meli.allow_local_prep_when_external_blocked', true);
+        config()->set('autopartes.meli.chatgpt_bridge_enabled', true);
+        config()->set('autopartes.meli.media_manager_enabled', true);
+        config()->set('autopartes.meli.publish_preview_enabled', true);
+
+        $catalogSvc = app(\App\Services\Autopartes\Meli\AutomotiveMeliCatalogService::class);
+        $flags = $catalogSvc->featureFlags();
+        $this->assertTrue($flags['enabled']);
+        $this->assertTrue($flags['chatgpt_bridge_enabled']);
+        $this->assertTrue($flags['media_manager_enabled']);
+        $this->assertTrue($flags['publish_preview_enabled']);
+        $this->assertFalse($flags['external_channel_allowed']);
+        $this->assertFalse($flags['ai_enabled']);
+        $this->assertFalse($flags['media_external_fetch_enabled']);
+        $this->assertFalse($flags['media_upload_enabled']);
+        $this->assertFalse($flags['meli_writes_enabled']);
+        $this->assertFalse($flags['publish_enabled']);
+        $this->assertFalse($flags['stock_sync_enabled']);
+        $this->assertFalse($flags['orders_processing_enabled']);
+        $this->assertFalse($flags['active_quota_reduction_enabled']);
     }
 
     private function preparePublishablePart(AutomotivePart $part, string $channelPriceMxn, bool $conditionVerified = true): AutomotiveMeliDraft

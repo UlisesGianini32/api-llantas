@@ -46,10 +46,28 @@ class AutomotiveMeliCatalogService
         private readonly AutomotiveMeliCommercialValidator $commercialValidator,
     ) {}
 
-    public function isEnabled(): bool
+    public function isLocalPreparationEnabled(): bool
+    {
+        if (! (bool) config('autopartes.meli.enabled', false)) {
+            return false;
+        }
+
+        if (! (bool) config('autopartes.block_external_channels', false)) {
+            return true;
+        }
+
+        return (bool) config('autopartes.meli.allow_local_prep_when_external_blocked', false);
+    }
+
+    public function isExternalChannelAllowed(): bool
     {
         return (bool) config('autopartes.meli.enabled', false)
             && ! (bool) config('autopartes.block_external_channels', false);
+    }
+
+    public function isEnabled(): bool
+    {
+        return $this->isLocalPreparationEnabled();
     }
 
     /**
@@ -57,11 +75,13 @@ class AutomotiveMeliCatalogService
      */
     public function featureFlags(): array
     {
-        $enabled = $this->isEnabled();
+        $localEnabled = $this->isLocalPreparationEnabled();
+        $externalAllowed = $this->isExternalChannelAllowed();
 
         return [
-            'enabled' => $enabled,
-            'ai_enabled' => $enabled
+            'enabled' => $localEnabled,
+            'external_channel_allowed' => $externalAllowed,
+            'ai_enabled' => $externalAllowed
                 && (bool) config('autopartes.meli.ai_enabled', false)
                 && ! (bool) config('autopartes.meli.ai_kill_switch', false),
             'ai_kill_switch' => (bool) config('autopartes.meli.ai_kill_switch', false),
@@ -70,21 +90,22 @@ class AutomotiveMeliCatalogService
             'ai_allowed_groq_models' => (array) config('autopartes.meli.ai_allowed_groq_models', ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']),
             'ai_budget_policy_usd' => 0.00,
             'ai_batch_size' => (int) config('autopartes.meli.ai_batch_size', 5),
-            'chatgpt_bridge_enabled' => $enabled && (bool) config('autopartes.meli.chatgpt_bridge_enabled', false),
-            'categories_enabled' => $enabled && (bool) config('autopartes.meli.categories_enabled', false),
-            'media_manager_enabled' => $enabled && (bool) config('autopartes.meli.media_manager_enabled', false),
-            'media_external_fetch_enabled' => $enabled && (bool) config('autopartes.meli.media_external_fetch_enabled', false),
-            'media_upload_enabled' => $enabled && (bool) config('autopartes.meli.media_upload_enabled', false),
+            'chatgpt_bridge_enabled' => $localEnabled && (bool) config('autopartes.meli.chatgpt_bridge_enabled', false),
+            'categories_enabled' => $externalAllowed && (bool) config('autopartes.meli.categories_enabled', false),
+            'media_manager_enabled' => $localEnabled && (bool) config('autopartes.meli.media_manager_enabled', false),
+            'media_external_fetch_enabled' => $externalAllowed && (bool) config('autopartes.meli.media_external_fetch_enabled', false),
+            'media_upload_enabled' => $externalAllowed && (bool) config('autopartes.meli.media_upload_enabled', false),
             'media_target_size' => (int) config('autopartes.meli.media_target_size', 1200),
             'media_min_dimension' => (int) config('autopartes.meli.media_min_dimension', 500),
             'media_enabled' => (bool) config('autopartes.meli.media_enabled', false),
-            'publish_preview_enabled' => $enabled && (bool) config('autopartes.meli.publish_preview_enabled', false),
-            'publish_validate_enabled' => $enabled && (bool) config('autopartes.meli.publish_validate_enabled', false),
-            'meli_writes_enabled' => $enabled && (bool) config('autopartes.meli.meli_writes_enabled', false),
-            'publish_enabled' => $enabled && (bool) config('autopartes.meli.meli_writes_enabled', false) && (bool) config('autopartes.meli.publish_enabled', false),
-            'bulk_publish_enabled' => $enabled && (bool) config('autopartes.meli.meli_writes_enabled', false) && (bool) config('autopartes.meli.bulk_publish_enabled', false),
-            'stock_sync_enabled' => $enabled && (bool) config('autopartes.meli.meli_writes_enabled', false) && (bool) config('autopartes.meli.stock_sync_enabled', false),
-            'orders_processing_enabled' => $enabled && (bool) config('autopartes.meli.orders_processing_enabled', false),
+            'publish_preview_enabled' => $localEnabled && (bool) config('autopartes.meli.publish_preview_enabled', false),
+            'publish_validate_enabled' => $externalAllowed && (bool) config('autopartes.meli.publish_validate_enabled', false),
+            'meli_writes_enabled' => $externalAllowed && (bool) config('autopartes.meli.meli_writes_enabled', false),
+            'publish_enabled' => $externalAllowed && (bool) config('autopartes.meli.meli_writes_enabled', false) && (bool) config('autopartes.meli.publish_enabled', false),
+            'bulk_publish_enabled' => $externalAllowed && (bool) config('autopartes.meli.meli_writes_enabled', false) && (bool) config('autopartes.meli.bulk_publish_enabled', false),
+            'stock_sync_enabled' => $externalAllowed && (bool) config('autopartes.meli.meli_writes_enabled', false) && (bool) config('autopartes.meli.stock_sync_enabled', false),
+            'active_quota_reduction_enabled' => $externalAllowed && (bool) config('autopartes.meli.meli_writes_enabled', false) && (bool) config('autopartes.meli.active_quota_reduction_enabled', false),
+            'orders_processing_enabled' => $externalAllowed && (bool) config('autopartes.meli.orders_processing_enabled', false),
         ];
     }
 
