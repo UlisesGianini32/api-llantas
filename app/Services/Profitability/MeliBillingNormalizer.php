@@ -52,10 +52,20 @@ class MeliBillingNormalizer
             $rowCurrencyFallback = $this->firstNonEmptyString([
                 $row['currency_id'] ?? null,
                 $salesInfo['currency_id'] ?? null,
+                is_array($salesInfo[0] ?? null) ? ($salesInfo[0]['currency_id'] ?? null) : null,
                 $shippingInfo['currency_id'] ?? null,
             ]);
 
+            $rowDocumentType = strtoupper(trim((string) ($row['document_type'] ?? '')));
+
             foreach ($this->extractChargeItems($row) as $charge) {
+                if ($rowDocumentType === 'CREDIT_NOTE' && trim((string) ($charge['detail_type'] ?? $charge['type'] ?? '')) === '') {
+                    $charge['detail_type'] = 'BONUS';
+                }
+                if ($rowDocumentType !== '' && ! isset($charge['document_type'])) {
+                    $charge['document_type'] = $rowDocumentType;
+                }
+
                 $event = $this->normalizeChargeItem(
                     account: $account,
                     order: $order,
@@ -92,6 +102,78 @@ class MeliBillingNormalizer
         }
 
         return $events;
+    }
+
+    /**
+     * Agrupa filas de respuestas agrupadas (`order/details?order_ids=...`) o por periodo
+     * (`periods/key/{KEY}/group/ML/details`) por `order_id`, preservando intacta la forma
+     * de cada fila para reutilizar exactamente el mismo normalizador e idempotencia.
+     *
+     * @param  array<string, mixed>  $responsePayload
+     * @return array{
+     *   by_order: array<string, list<array<string, mixed>>>,
+     *   unattributed: list<array<string, mixed>>,
+     *   total_rows: int
+     * }
+     */
+    public function groupRowsByOrderId(array $responsePayload): array
+    {
+        $rows = $this->extractRows($responsePayload);
+        $byOrder = [];
+        $unattributed = [];
+
+        foreach ($rows as $row) {
+            $orderId = $this->extractRowOrderId($row, '');
+            if ($orderId === '') {
+                $unattributed[] = $row;
+
+                continue;
+            }
+
+            $byOrder[$orderId][] = $row;
+        }
+
+        return [
+            'by_order' => $byOrder,
+            'unattributed' => $unattributed,
+            'total_rows' => count($rows),
+        ];
+    }
+
+    /**
+     * Extrae el cursor `from_id` para paginación del endpoint de detalles por periodo.
+     *
+     * @param  array<string, mixed>  $responsePayload
+     */
+    public function extractPeriodPaginationCursor(array $responsePayload): ?string
+    {
+        $direct = $this->firstNonEmptyString([
+            $responsePayload['last_id'] ?? null,
+            $responsePayload['next_from_id'] ?? null,
+            is_array($responsePayload['paging'] ?? null) ? ($responsePayload['paging']['last_id'] ?? null) : null,
+        ]);
+
+        if ($direct !== null) {
+            return $direct;
+        }
+
+        $rows = $this->extractRows($responsePayload);
+        if ($rows === []) {
+            return null;
+        }
+
+        $lastRow = $rows[array_key_last($rows)];
+        $chargeInfo = is_array($lastRow['charge_info'] ?? null) ? $lastRow['charge_info'] : [];
+        if (array_is_list($chargeInfo) && $chargeInfo !== []) {
+            $lastCharge = $chargeInfo[array_key_last($chargeInfo)];
+            $chargeInfo = is_array($lastCharge) ? $lastCharge : [];
+        }
+
+        return $this->firstNonEmptyString([
+            $chargeInfo['detail_id'] ?? null,
+            $lastRow['detail_id'] ?? null,
+            $lastRow['id'] ?? null,
+        ]);
     }
 
     /**
@@ -789,10 +871,16 @@ class MeliBillingNormalizer
      */
     private function extractRowOrderId(array $row, string $fallback): string
     {
+        $salesInfo = is_array($row['sales_info'] ?? null) ? $row['sales_info'] : [];
+        $firstSale = (array_is_list($salesInfo) && isset($salesInfo[0]) && is_array($salesInfo[0]))
+            ? $salesInfo[0]
+            : $salesInfo;
+
         $candidates = [
             $row['order_id'] ?? null,
             $row['order_info']['order_id'] ?? null,
-            $row['sales_info']['order_id'] ?? null,
+            $firstSale['order_id'] ?? null,
+            is_array($row['order'] ?? null) ? ($row['order']['id'] ?? null) : null,
         ];
 
         foreach ($candidates as $candidate) {
@@ -809,7 +897,16 @@ class MeliBillingNormalizer
      */
     private function extractPackId(array $row, MeliOrder $order): ?string
     {
-        $candidate = $row['pack_id'] ?? $row['order_info']['pack_id'] ?? $order->pack_id ?? null;
+        $salesInfo = is_array($row['sales_info'] ?? null) ? $row['sales_info'] : [];
+        $firstSale = (array_is_list($salesInfo) && isset($salesInfo[0]) && is_array($salesInfo[0]))
+            ? $salesInfo[0]
+            : $salesInfo;
+
+        $candidate = $row['pack_id']
+            ?? $row['order_info']['pack_id']
+            ?? $firstSale['pack_id']
+            ?? $order->pack_id
+            ?? null;
 
         return is_scalar($candidate) && trim((string) $candidate) !== '' ? trim((string) $candidate) : null;
     }

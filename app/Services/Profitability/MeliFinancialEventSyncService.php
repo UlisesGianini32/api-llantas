@@ -9,7 +9,9 @@ use App\Models\MeliOrder;
 use App\Services\MercadoLibre\MeliAccountApiClient;
 use App\Services\MercadoLibre\MeliApiRequestException;
 use Carbon\Carbon;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -17,6 +19,20 @@ use Illuminate\Support\Sleep;
 
 class MeliFinancialEventSyncService
 {
+    public const MODE_BATCH = 'batch';
+
+    public const MODE_INDIVIDUAL = 'individual';
+
+    public const MODE_PERIOD = 'period';
+
+    public const MAX_ML_BATCH_SIZE = 60;
+
+    public const DEFAULT_BATCH_SIZE = 10;
+
+    public const DEFAULT_PERIOD_LIMIT = 100;
+
+    public const MAX_PERIOD_LIMIT = 1000;
+
     public function __construct(
         private readonly MeliAccountApiClient $apiClient,
         private readonly MeliBillingNormalizer $normalizer,
@@ -24,11 +40,24 @@ class MeliFinancialEventSyncService
     ) {}
 
     /**
-     * Ejecuta sincronización controlada de eventos financieros ML en lotes pequeños.
+     * Ejecuta sincronización controlada de eventos financieros ML en modo agrupado,
+     * individual o por periodo contable, con detección de 429 encapsulado y checkpoints.
      *
      * @param  array{
      *   account?: int|null,
      *   order_id?: string|null,
+     *   mode?: string|null,
+     *   batch_size?: int|null,
+     *   channel?: string|null,
+     *   period?: string|null,
+     *   from?: string|null,
+     *   to?: string|null,
+     *   reconciliation_status?: string|null,
+     *   period_key?: string|null,
+     *   document_types?: list<string>|null,
+     *   period_limit?: int|null,
+     *   resume_run_id?: int|null,
+     *   skip_shipping_costs?: bool,
      *   days?: int,
      *   max?: int,
      *   delay_ms?: int,
@@ -39,11 +68,78 @@ class MeliFinancialEventSyncService
      */
     public function sync(array $options = []): array
     {
-        $accountId = isset($options['account']) && $options['account'] !== null ? (int) $options['account'] : null;
-        $orderId = isset($options['order_id']) && trim((string) $options['order_id']) !== '' ? trim((string) $options['order_id']) : null;
-        $days = max(1, min(365, (int) ($options['days'] ?? 30)));
-        $maxOrders = max(1, min(200, (int) ($options['max'] ?? 20)));
-        $delayMs = max(0, min(5000, (int) ($options['delay_ms'] ?? 250)));
+        $resumeRunId = isset($options['resume_run_id']) && $options['resume_run_id'] !== null && (int) $options['resume_run_id'] > 0
+            ? (int) $options['resume_run_id']
+            : null;
+
+        $resumeCheckpoint = null;
+        $resumeBaseOptions = [];
+        if ($resumeRunId !== null && Schema::hasTable('financial_sync_runs')) {
+            $previousRun = FinancialSyncRun::query()->find($resumeRunId);
+            if ($previousRun !== null && is_array($previousRun->options)) {
+                $resumeBaseOptions = $previousRun->options;
+                $resumeCheckpoint = is_array($previousRun->options['checkpoint'] ?? null)
+                    ? $previousRun->options['checkpoint']
+                    : null;
+            }
+        }
+
+        $accountId = array_key_exists('account', $options)
+            ? ($options['account'] !== null && $options['account'] !== '' ? (int) $options['account'] : null)
+            : (isset($resumeBaseOptions['account']) && $resumeBaseOptions['account'] !== null ? (int) $resumeBaseOptions['account'] : null);
+        $orderId = isset($options['order_id']) && trim((string) $options['order_id']) !== ''
+            ? trim((string) $options['order_id'])
+            : null;
+        $periodKey = isset($options['period_key']) && trim((string) $options['period_key']) !== ''
+            ? trim((string) $options['period_key'])
+            : (isset($resumeBaseOptions['period_key']) && trim((string) $resumeBaseOptions['period_key']) !== ''
+                ? trim((string) $resumeBaseOptions['period_key'])
+                : null);
+
+        $rawMode = strtolower(trim((string) ($options['mode'] ?? ($resumeBaseOptions['mode'] ?? ''))));
+        $mode = match (true) {
+            $rawMode === self::MODE_PERIOD || $periodKey !== null => self::MODE_PERIOD,
+            $rawMode === self::MODE_INDIVIDUAL || $orderId !== null => self::MODE_INDIVIDUAL,
+            default => self::MODE_BATCH,
+        };
+
+        $batchSize = $mode === self::MODE_INDIVIDUAL
+            ? 1
+            : max(1, min(self::MAX_ML_BATCH_SIZE, (int) ($options['batch_size'] ?? ($resumeBaseOptions['batch_size'] ?? self::DEFAULT_BATCH_SIZE))));
+        $channel = strtolower(trim((string) ($options['channel'] ?? ($resumeBaseOptions['channel'] ?? 'all'))));
+        if (! in_array($channel, ['all', 'syscom', 'llantas'], true)) {
+            $channel = 'all';
+        }
+
+        $period = isset($options['period']) && trim((string) $options['period']) !== ''
+            ? trim((string) $options['period'])
+            : (isset($resumeBaseOptions['period']) && trim((string) $resumeBaseOptions['period']) !== '' ? trim((string) $resumeBaseOptions['period']) : null);
+        $from = isset($options['from']) && trim((string) $options['from']) !== ''
+            ? trim((string) $options['from'])
+            : (isset($resumeBaseOptions['from']) && trim((string) $resumeBaseOptions['from']) !== '' ? trim((string) $resumeBaseOptions['from']) : null);
+        $to = isset($options['to']) && trim((string) $options['to']) !== ''
+            ? trim((string) $options['to'])
+            : (isset($resumeBaseOptions['to']) && trim((string) $resumeBaseOptions['to']) !== '' ? trim((string) $resumeBaseOptions['to']) : null);
+
+        $reconciliationStatus = strtolower(trim((string) ($options['reconciliation_status'] ?? ($resumeBaseOptions['reconciliation_status'] ?? 'all'))));
+        if (! in_array($reconciliationStatus, ['all', 'pending', 'partial', 'pending_or_partial'], true)) {
+            $reconciliationStatus = 'all';
+        }
+
+        $documentTypesRaw = $options['document_types'] ?? ($resumeBaseOptions['document_types'] ?? ['BILL', 'CREDIT_NOTE']);
+        $documentTypes = array_values(array_unique(array_filter(array_map(
+            static fn ($v) => strtoupper(trim((string) $v)),
+            is_array($documentTypesRaw) ? $documentTypesRaw : explode(',', (string) $documentTypesRaw),
+        ), static fn (string $v) => in_array($v, ['BILL', 'CREDIT_NOTE'], true))));
+        if ($documentTypes === []) {
+            $documentTypes = ['BILL', 'CREDIT_NOTE'];
+        }
+
+        $periodLimit = max(1, min(self::MAX_PERIOD_LIMIT, (int) ($options['period_limit'] ?? ($resumeBaseOptions['period_limit'] ?? self::DEFAULT_PERIOD_LIMIT))));
+        $skipShippingCosts = (bool) ($options['skip_shipping_costs'] ?? ($resumeBaseOptions['skip_shipping_costs'] ?? false));
+        $days = max(1, min(365, (int) ($options['days'] ?? ($resumeBaseOptions['days'] ?? 30))));
+        $maxOrders = max(1, min(500, (int) ($options['max'] ?? ($resumeBaseOptions['max'] ?? 20))));
+        $delayMs = max(0, min(15000, (int) ($options['delay_ms'] ?? ($resumeBaseOptions['delay_ms'] ?? 250))));
         $maxHttpRequests = isset($options['max_http_requests']) && $options['max_http_requests'] !== null
             ? max(1, min(600, (int) $options['max_http_requests']))
             : max(30, min(600, $maxOrders * 6));
@@ -55,6 +151,7 @@ class MeliFinancialEventSyncService
         if (! $dryRun && ! $hasLedgerTables) {
             return [
                 'status' => 'schema_missing',
+                'mode' => $mode,
                 'dry_run' => false,
                 'message' => 'Las tablas del ledger financiero aún no existen. Ejecute las migraciones primero.',
                 'orders_selected' => 0,
@@ -65,8 +162,42 @@ class MeliFinancialEventSyncService
                 'http_requests_count' => 0,
                 'http_206_count' => 0,
                 'http_429_count' => 0,
+                'retry_after_seconds' => null,
+                'batches_requested' => 0,
+                'period_pages_fetched' => 0,
+                'shipping_costs_skipped' => 0,
+                'unmatched_order_rows' => 0,
+                'unattributed_rows' => 0,
                 'errors_count' => 1,
                 'notes' => ['Tablas del ledger no migradas.'],
+                'checkpoint' => null,
+                'run_id' => null,
+            ];
+        }
+
+        if ($mode === self::MODE_PERIOD && $periodKey === null) {
+            return [
+                'status' => 'invalid_options',
+                'mode' => $mode,
+                'dry_run' => $dryRun,
+                'message' => 'El modo period requiere --period-key (ej. 2026-11-01).',
+                'orders_selected' => 0,
+                'orders_processed' => 0,
+                'events_created' => 0,
+                'events_skipped_idempotent' => 0,
+                'links_created' => 0,
+                'http_requests_count' => 0,
+                'http_206_count' => 0,
+                'http_429_count' => 0,
+                'retry_after_seconds' => null,
+                'batches_requested' => 0,
+                'period_pages_fetched' => 0,
+                'shipping_costs_skipped' => 0,
+                'unmatched_order_rows' => 0,
+                'unattributed_rows' => 0,
+                'errors_count' => 1,
+                'notes' => ['Falta period_key para sincronización por periodo.'],
+                'checkpoint' => null,
                 'run_id' => null,
             ];
         }
@@ -80,6 +211,7 @@ class MeliFinancialEventSyncService
             if (! $lock->get()) {
                 return [
                     'status' => 'locked',
+                    'mode' => $mode,
                     'dry_run' => false,
                     'message' => 'Ya existe una sincronización financiera en ejecución para este alcance.',
                     'orders_selected' => 0,
@@ -90,7 +222,14 @@ class MeliFinancialEventSyncService
                     'http_requests_count' => 0,
                     'http_206_count' => 0,
                     'http_429_count' => 0,
+                    'retry_after_seconds' => null,
+                    'batches_requested' => 0,
+                    'period_pages_fetched' => 0,
+                    'shipping_costs_skipped' => 0,
+                    'unmatched_order_rows' => 0,
+                    'unattributed_rows' => 0,
                     'errors_count' => 0,
+                    'checkpoint' => null,
                     'run_id' => null,
                 ];
             }
@@ -99,8 +238,31 @@ class MeliFinancialEventSyncService
         $startedAt = Carbon::now();
         $run = null;
 
+        $runOptions = [
+            'mode' => $mode,
+            'account' => $accountId,
+            'order_id' => $orderId,
+            'batch_size' => $batchSize,
+            'channel' => $channel,
+            'period' => $period,
+            'from' => $from,
+            'to' => $to,
+            'reconciliation_status' => $reconciliationStatus,
+            'period_key' => $periodKey,
+            'document_types' => $documentTypes,
+            'period_limit' => $periodLimit,
+            'resume_run_id' => $resumeRunId,
+            'skip_shipping_costs' => $skipShippingCosts,
+            'days' => $days,
+            'max' => $maxOrders,
+            'delay_ms' => $delayMs,
+            'max_http_requests' => $maxHttpRequests,
+            'checkpoint' => $resumeCheckpoint,
+        ];
+
         $stats = [
             'status' => 'completed',
+            'mode' => $mode,
             'dry_run' => $dryRun,
             'orders_selected' => 0,
             'orders_processed' => 0,
@@ -110,8 +272,15 @@ class MeliFinancialEventSyncService
             'http_requests_count' => 0,
             'http_206_count' => 0,
             'http_429_count' => 0,
+            'retry_after_seconds' => null,
+            'batches_requested' => 0,
+            'period_pages_fetched' => 0,
+            'shipping_costs_skipped' => 0,
+            'unmatched_order_rows' => 0,
+            'unattributed_rows' => 0,
             'errors_count' => 0,
             'notes' => [],
+            'checkpoint' => $resumeCheckpoint,
             'run_id' => null,
         ];
 
@@ -121,337 +290,68 @@ class MeliFinancialEventSyncService
                     'meli_account_id' => $accountId,
                     'status' => 'running',
                     'dry_run' => false,
-                    'options' => [
-                        'account' => $accountId,
-                        'order_id' => $orderId,
-                        'days' => $days,
-                        'max' => $maxOrders,
-                        'delay_ms' => $delayMs,
-                        'max_http_requests' => $maxHttpRequests,
-                    ],
+                    'options' => $runOptions,
                     'started_at' => $startedAt,
                 ]);
                 $stats['run_id'] = $run->id;
             }
 
-            $ordersQuery = MeliOrder::query()
-                ->with(['meliAccount', 'claims'])
-                ->whereNotNull('meli_account_id')
-                ->whereNotNull('order_id');
-
-            if ($accountId !== null) {
-                $ordersQuery->where('meli_account_id', $accountId);
-            }
-
-            if ($orderId !== null) {
-                $ordersQuery->where('order_id', $orderId);
-            } else {
-                $ordersQuery->where('created_at', '>=', Carbon::now()->subDays($days));
-            }
-
-            $orders = $ordersQuery
-                ->orderByDesc('id')
-                ->limit($maxOrders)
-                ->get();
-
-            $stats['orders_selected'] = $orders->count();
-
             $blockedAccounts = [];
             $budgetReached = false;
             $rateLimited = false;
+            $checkpoint = $resumeCheckpoint ?? [];
 
-            foreach ($orders as $order) {
-                if ($rateLimited || $budgetReached) {
-                    break;
-                }
-
-                $account = $order->meliAccount;
-                if (! $account instanceof MeliAccount) {
-                    $stats['errors_count']++;
-                    $stats['notes'][] = "Orden {$order->order_id}: sin cuenta MeliAccount asociada.";
-
-                    continue;
-                }
-
-                if (isset($blockedAccounts[$account->id])) {
-                    $stats['notes'][] = "Orden {$order->order_id}: cuenta {$account->id} bloqueada por error de autenticación previo.";
-
-                    continue;
-                }
-
-                if (! filled($account->access_token)) {
-                    $blockedAccounts[$account->id] = true;
-                    $stats['errors_count']++;
-                    $stats['notes'][] = "Cuenta {$account->id}: sin access_token configurado.";
-
-                    continue;
-                }
-
-                // En dry-run jamás renovar tokens OAuth ni escribir en BD.
-                if (! $dryRun) {
-                    try {
-                        $this->apiClient->ensureFreshAccessToken($account);
-                    } catch (\Throwable $e) {
-                        $blockedAccounts[$account->id] = true;
-                        $stats['errors_count']++;
-                        $stats['notes'][] = "Cuenta {$account->id}: error al validar token ({$e->getMessage()}).";
-
-                        continue;
-                    }
-                }
-
-                $observedAt = Carbon::now();
-                $orderIncomplete = false;
-                $orderMeta = [];
-                $plannedEvents = [];
-
-                // 1) GET /billing/integration/group/ML/order/details
-                $billingRes = $this->controlledGet(
-                    account: $account,
-                    path: '/billing/integration/group/ML/order/details',
-                    query: ['order_ids' => (string) $order->order_id],
+            if ($mode === self::MODE_PERIOD) {
+                $this->syncByPeriod(
+                    accountId: $accountId,
+                    periodKey: (string) $periodKey,
+                    documentTypes: $documentTypes,
+                    periodLimit: $periodLimit,
+                    channel: $channel,
                     dryRun: $dryRun,
+                    hasLedgerTables: $hasLedgerTables,
                     delayMs: $delayMs,
                     maxHttpRequests: $maxHttpRequests,
+                    run: $run,
+                    runOptions: $runOptions,
+                    checkpoint: $checkpoint,
                     stats: $stats,
                     blockedAccounts: $blockedAccounts,
                     rateLimited: $rateLimited,
                     budgetReached: $budgetReached,
                 );
+            } else {
+                $orders = $this->selectCandidateOrders(
+                    accountId: $accountId,
+                    orderId: $orderId,
+                    channel: $channel,
+                    period: $period,
+                    from: $from,
+                    to: $to,
+                    days: $days,
+                    reconciliationStatus: $reconciliationStatus,
+                    maxOrders: $maxOrders,
+                    resumeCheckpoint: $resumeCheckpoint,
+                );
 
-                if ($billingRes['status'] === 200 || $billingRes['status'] === 206) {
-                    if ($billingRes['status'] === 206) {
-                        $orderIncomplete = true;
-                        $orderMeta['billing_http_206'] = true;
-                    }
+                $stats['orders_selected'] = $orders->count();
 
-                    $billingData = is_array($billingRes['json']) ? $billingRes['json'] : [];
-                    $existingTaxState = $this->loadExistingTaxRefundState($account->id, (string) $order->order_id);
-                    $billingEvents = $this->normalizer->normalizeOrderDetails(
-                        account: $account,
-                        order: $order,
-                        responsePayload: $billingData,
-                        observedAt: $observedAt,
-                        existingTaxRefundState: $existingTaxState,
-                    );
-
-                    if ($billingEvents === []) {
-                        $orderMeta['billing_empty'] = true;
-                    }
-
-                    foreach ($billingEvents as $ev) {
-                        $plannedEvents[] = $ev;
-                    }
-                } elseif (! $rateLimited && ! $budgetReached) {
-                    $orderIncomplete = true;
-                    $orderMeta['billing_http_status'] = $billingRes['status'];
-                }
-
-                // 2) GET /shipments/{shipping_id}/costs (si hay shipping_id)
-                $shippingId = $this->resolveShippingId($order);
-                if ($shippingId !== null && ! $rateLimited && ! $budgetReached && ! isset($blockedAccounts[$account->id])) {
-                    $shipRes = $this->controlledGet(
-                        account: $account,
-                        path: "/shipments/{$shippingId}/costs",
-                        query: [],
-                        dryRun: $dryRun,
-                        delayMs: $delayMs,
-                        maxHttpRequests: $maxHttpRequests,
-                        stats: $stats,
-                        blockedAccounts: $blockedAccounts,
-                        rateLimited: $rateLimited,
-                        budgetReached: $budgetReached,
-                    );
-
-                    if ($shipRes['status'] === 200 || $shipRes['status'] === 206) {
-                        if ($shipRes['status'] === 206) {
-                            $orderIncomplete = true;
-                            $orderMeta['shipment_costs_http_206'] = true;
-                        }
-
-                        $shipEvent = $this->buildShipmentCostsEvent(
-                            account: $account,
-                            order: $order,
-                            shippingId: $shippingId,
-                            payload: is_array($shipRes['json']) ? $shipRes['json'] : [],
-                            observedAt: $observedAt,
-                        );
-                        if ($shipEvent !== null) {
-                            $plannedEvents[] = $shipEvent;
-                        }
-                    } elseif (! $rateLimited && ! $budgetReached) {
-                        $orderIncomplete = true;
-                        $orderMeta['shipment_costs_http_status'] = $shipRes['status'];
-                    }
-                }
-
-                // 3) Reclamos y devoluciones (post-purchase v1/v2)
-                $claimIds = $this->extractClaimIds($order);
-                foreach ($claimIds as $claimId) {
-                    if ($rateLimited || $budgetReached || isset($blockedAccounts[$account->id])) {
-                        break;
-                    }
-
-                    // 3a) GET /post-purchase/v1/claims/{claim_id}
-                    $claimRes = $this->controlledGet(
-                        account: $account,
-                        path: "/post-purchase/v1/claims/{$claimId}",
-                        query: [],
-                        dryRun: $dryRun,
-                        delayMs: $delayMs,
-                        maxHttpRequests: $maxHttpRequests,
-                        stats: $stats,
-                        blockedAccounts: $blockedAccounts,
-                        rateLimited: $rateLimited,
-                        budgetReached: $budgetReached,
-                    );
-
-                    if ($claimRes['status'] === 200 || $claimRes['status'] === 206) {
-                        if ($claimRes['status'] === 206) {
-                            $orderIncomplete = true;
-                        }
-                        $claimEvent = $this->buildClaimEvent(
-                            account: $account,
-                            order: $order,
-                            claimId: $claimId,
-                            payload: is_array($claimRes['json']) ? $claimRes['json'] : [],
-                            observedAt: $observedAt,
-                        );
-                        if ($claimEvent !== null) {
-                            $plannedEvents[] = $claimEvent;
-                        }
-                    } elseif ($claimRes['status'] !== 404 && ! $rateLimited && ! $budgetReached) {
-                        $orderIncomplete = true;
-                    }
-
-                    if ($rateLimited || $budgetReached || isset($blockedAccounts[$account->id])) {
-                        break;
-                    }
-
-                    // 3b) GET /post-purchase/v1/claims/{claim_id}/charges/return-cost
-                    $retCostRes = $this->controlledGet(
-                        account: $account,
-                        path: "/post-purchase/v1/claims/{$claimId}/charges/return-cost",
-                        query: [],
-                        dryRun: $dryRun,
-                        delayMs: $delayMs,
-                        maxHttpRequests: $maxHttpRequests,
-                        stats: $stats,
-                        blockedAccounts: $blockedAccounts,
-                        rateLimited: $rateLimited,
-                        budgetReached: $budgetReached,
-                    );
-
-                    if ($retCostRes['status'] === 200 || $retCostRes['status'] === 206) {
-                        if ($retCostRes['status'] === 206) {
-                            $orderIncomplete = true;
-                        }
-                        $retCostEvent = $this->buildReturnCostEvent(
-                            account: $account,
-                            order: $order,
-                            claimId: $claimId,
-                            payload: is_array($retCostRes['json']) ? $retCostRes['json'] : [],
-                            observedAt: $observedAt,
-                        );
-                        if ($retCostEvent !== null) {
-                            $plannedEvents[] = $retCostEvent;
-                        }
-                    } elseif ($retCostRes['status'] === 404) {
-                        $orderMeta['return_cost_404'] = true;
-                    } elseif (! $rateLimited && ! $budgetReached) {
-                        $orderIncomplete = true;
-                    }
-
-                    if ($rateLimited || $budgetReached || isset($blockedAccounts[$account->id])) {
-                        break;
-                    }
-
-                    // 3c) GET /post-purchase/v2/claims/{claim_id}/returns
-                    $returnsRes = $this->controlledGet(
-                        account: $account,
-                        path: "/post-purchase/v2/claims/{$claimId}/returns",
-                        query: [],
-                        dryRun: $dryRun,
-                        delayMs: $delayMs,
-                        maxHttpRequests: $maxHttpRequests,
-                        stats: $stats,
-                        blockedAccounts: $blockedAccounts,
-                        rateLimited: $rateLimited,
-                        budgetReached: $budgetReached,
-                    );
-
-                    if ($returnsRes['status'] === 200 || $returnsRes['status'] === 206) {
-                        if ($returnsRes['status'] === 206) {
-                            $orderIncomplete = true;
-                        }
-                        $returnsEvent = $this->buildReturnsV2Event(
-                            account: $account,
-                            order: $order,
-                            claimId: $claimId,
-                            payload: is_array($returnsRes['json']) ? $returnsRes['json'] : [],
-                            observedAt: $observedAt,
-                        );
-                        if ($returnsEvent !== null) {
-                            $plannedEvents[] = $returnsEvent;
-                        }
-                    } elseif ($returnsRes['status'] === 404) {
-                        // Normal en reclamos abiertos sin devolución creada (Caso A).
-                        $orderMeta['returns_v2_404'] = true;
-                    } elseif (! $rateLimited && ! $budgetReached) {
-                        $orderIncomplete = true;
-                    }
-                }
-
-                // Persistir eventos de forma atómica por orden (solo si NO es dry-run)
-                if (! $dryRun) {
-                    $txResult = DB::transaction(function () use ($plannedEvents, $order, $orderIncomplete, $observedAt, $orderMeta): array {
-                        $created = 0;
-                        $skipped = 0;
-
-                        foreach ($plannedEvents as $eventData) {
-                            $event = FinancialSourceEvent::query()->firstOrCreate(
-                                ['idempotency_key' => $eventData['idempotency_key']],
-                                $eventData,
-                            );
-
-                            if ($event->wasRecentlyCreated) {
-                                $created++;
-                            } else {
-                                $skipped++;
-                            }
-                        }
-
-                        $calc = $this->calculator->recalculateForOrder(
-                            order: $order,
-                            hasIncompleteSourceData: $orderIncomplete,
-                            syncedAt: $observedAt,
-                            extraMeta: $orderMeta,
-                        );
-
-                        return [
-                            'created' => $created,
-                            'skipped' => $skipped,
-                            'links_created' => $calc['links_created'],
-                        ];
-                    });
-
-                    $stats['events_created'] += $txResult['created'];
-                    $stats['events_skipped_idempotent'] += $txResult['skipped'];
-                    $stats['links_created'] += $txResult['links_created'];
-                } else {
-                    foreach ($plannedEvents as $eventData) {
-                        $exists = $hasLedgerTables && FinancialSourceEvent::query()
-                            ->where('idempotency_key', $eventData['idempotency_key'])
-                            ->exists();
-                        if ($exists) {
-                            $stats['events_skipped_idempotent']++;
-                        } else {
-                            $stats['events_created']++;
-                        }
-                    }
-                }
-
-                $stats['orders_processed']++;
+                $this->syncOrdersGroupedByAccount(
+                    orders: $orders,
+                    batchSize: $batchSize,
+                    skipShippingCosts: $skipShippingCosts,
+                    dryRun: $dryRun,
+                    hasLedgerTables: $hasLedgerTables,
+                    delayMs: $delayMs,
+                    maxHttpRequests: $maxHttpRequests,
+                    run: $run,
+                    runOptions: $runOptions,
+                    checkpoint: $checkpoint,
+                    stats: $stats,
+                    blockedAccounts: $blockedAccounts,
+                    rateLimited: $rateLimited,
+                    budgetReached: $budgetReached,
+                );
             }
 
             if ($rateLimited) {
@@ -462,9 +362,18 @@ class MeliFinancialEventSyncService
                 $stats['status'] = 'completed_with_errors';
             }
 
+            if ($checkpoint !== []) {
+                $checkpoint['status'] = $stats['status'];
+                $checkpoint['retry_after_seconds'] = $stats['retry_after_seconds'];
+                $checkpoint['updated_at'] = Carbon::now()->toIso8601String();
+                $stats['checkpoint'] = $checkpoint;
+                $runOptions['checkpoint'] = $checkpoint;
+            }
+
             if ($run !== null) {
                 $run->forceFill([
                     'status' => $stats['status'],
+                    'options' => $runOptions,
                     'orders_selected' => $stats['orders_selected'],
                     'orders_processed' => $stats['orders_processed'],
                     'events_created' => $stats['events_created'],
@@ -483,6 +392,935 @@ class MeliFinancialEventSyncService
         } finally {
             $lock?->release();
         }
+    }
+
+    /**
+     * Selecciona órdenes candidatas aplicando filtros por cuenta, canal, periodo y estado de conciliación,
+     * o reanudando las órdenes pendientes de un checkpoint previo.
+     *
+     * @param  array<string, mixed>|null  $resumeCheckpoint
+     * @return Collection<int, MeliOrder>
+     */
+    private function selectCandidateOrders(
+        ?int $accountId,
+        ?string $orderId,
+        string $channel,
+        ?string $period,
+        ?string $from,
+        ?string $to,
+        int $days,
+        string $reconciliationStatus,
+        int $maxOrders,
+        ?array $resumeCheckpoint,
+    ): Collection {
+        $ordersQuery = MeliOrder::query()
+            ->with(['meliAccount', 'claims'])
+            ->whereNotNull('meli_account_id')
+            ->whereNotNull('order_id');
+
+        if ($accountId !== null) {
+            $ordersQuery->where('meli_account_id', $accountId);
+        }
+
+        $remainingIds = is_array($resumeCheckpoint['remaining_order_ids'] ?? null)
+            ? array_values(array_filter(array_map('strval', $resumeCheckpoint['remaining_order_ids']), static fn (string $id) => $id !== ''))
+            : [];
+
+        if ($orderId !== null) {
+            $ordersQuery->where('order_id', $orderId);
+        } elseif ($remainingIds !== []) {
+            $ordersQuery->whereIn('order_id', $remainingIds);
+        } else {
+            $this->applyDateRangeFilter($ordersQuery, $period, $from, $to, $days);
+        }
+
+        $this->applyChannelFilter($ordersQuery, $channel);
+
+        if ($orderId === null && $remainingIds === []) {
+            $this->applyReconciliationStatusFilter($ordersQuery, $reconciliationStatus);
+        }
+
+        return $ordersQuery
+            ->orderByDesc('id')
+            ->limit($maxOrders)
+            ->get();
+    }
+
+    /**
+     * @param  Builder<MeliOrder>  $query
+     */
+    private function applyDateRangeFilter(Builder $query, ?string $period, ?string $from, ?string $to, int $days): void
+    {
+        if ($period !== null && preg_match('/^\d{4}-\d{2}$/', $period) === 1) {
+            $start = Carbon::createFromFormat('Y-m', $period)->startOfMonth();
+            $end = $start->copy()->endOfMonth();
+            $query->whereBetween('created_at', [$start, $end]);
+
+            return;
+        }
+
+        if ($from !== null || $to !== null) {
+            if ($from !== null) {
+                $parsedFrom = $this->parseDate($from);
+                if ($parsedFrom !== null) {
+                    $query->where('created_at', '>=', $parsedFrom->startOfDay());
+                }
+            }
+            if ($to !== null) {
+                $parsedTo = $this->parseDate($to);
+                if ($parsedTo !== null) {
+                    $query->where('created_at', '<=', $parsedTo->endOfDay());
+                }
+            }
+
+            return;
+        }
+
+        $query->where('created_at', '>=', Carbon::now()->subDays($days));
+    }
+
+    /**
+     * @param  Builder<MeliOrder>  $query
+     */
+    private function applyChannelFilter(Builder $query, string $channel): void
+    {
+        if ($channel === 'syscom') {
+            $query->whereNotNull('syscom_order_folio')
+                ->where('syscom_order_folio', '!=', '');
+        } elseif ($channel === 'llantas') {
+            $query->where(static function (Builder $sub): void {
+                $sub->whereNull('syscom_order_folio')
+                    ->orWhere('syscom_order_folio', '');
+            });
+        }
+    }
+
+    /**
+     * @param  Builder<MeliOrder>  $query
+     */
+    private function applyReconciliationStatusFilter(Builder $query, string $reconciliationStatus): void
+    {
+        if ($reconciliationStatus === 'all' || ! Schema::hasTable('meli_order_financial_reconciliations')) {
+            return;
+        }
+
+        if ($reconciliationStatus === 'pending') {
+            $query->where(static function (Builder $sub): void {
+                $sub->whereDoesntHave('financialReconciliation')
+                    ->orWhereHas('financialReconciliation', static function (Builder $rec): void {
+                        $rec->whereIn('reconciliation_status', ['pending', 'unreconciled']);
+                    });
+            });
+        } elseif ($reconciliationStatus === 'partial') {
+            $query->whereHas('financialReconciliation', static function (Builder $rec): void {
+                $rec->where('reconciliation_status', 'partial')
+                    ->orWhere('has_incomplete_source_data', true);
+            });
+        } elseif ($reconciliationStatus === 'pending_or_partial') {
+            $query->where(static function (Builder $sub): void {
+                $sub->whereDoesntHave('financialReconciliation')
+                    ->orWhereHas('financialReconciliation', static function (Builder $rec): void {
+                        $rec->whereIn('reconciliation_status', ['pending', 'partial', 'unreconciled'])
+                            ->orWhere('has_incomplete_source_data', true);
+                    });
+            });
+        }
+    }
+
+    /**
+     * Sincroniza órdenes agrupándolas estrictamente por cuenta ML en lotes de `batch_size` (1..60)
+     * mediante `GET /billing/integration/group/ML/order/details?order_ids=...`.
+     *
+     * @param  Collection<int, MeliOrder>  $orders
+     * @param  array<string, mixed>  $runOptions
+     * @param  array<string, mixed>  $checkpoint
+     * @param  array<string, mixed>  $stats
+     * @param  array<int, bool>  $blockedAccounts
+     */
+    private function syncOrdersGroupedByAccount(
+        Collection $orders,
+        int $batchSize,
+        bool $skipShippingCosts,
+        bool $dryRun,
+        bool $hasLedgerTables,
+        int $delayMs,
+        int $maxHttpRequests,
+        ?FinancialSyncRun $run,
+        array &$runOptions,
+        array &$checkpoint,
+        array &$stats,
+        array &$blockedAccounts,
+        bool &$rateLimited,
+        bool &$budgetReached,
+    ): void {
+        $allOrderIds = $orders->map(static fn (MeliOrder $o): string => (string) $o->order_id)->values()->all();
+        $processedOrderIds = [];
+
+        /** @var Collection<int, Collection<int, MeliOrder>> $ordersByAccount */
+        $ordersByAccount = $orders->groupBy(static fn (MeliOrder $o): int => (int) $o->meli_account_id);
+
+        foreach ($ordersByAccount as $accountOrders) {
+            if ($rateLimited || $budgetReached) {
+                break;
+            }
+
+            /** @var MeliOrder|null $firstOrder */
+            $firstOrder = $accountOrders->first();
+            $account = $firstOrder?->meliAccount;
+
+            if (! $account instanceof MeliAccount) {
+                foreach ($accountOrders as $missingAccOrder) {
+                    $stats['errors_count']++;
+                    $stats['notes'][] = "Orden {$missingAccOrder->order_id}: sin cuenta MeliAccount asociada.";
+                }
+
+                continue;
+            }
+
+            if (isset($blockedAccounts[$account->id])) {
+                $stats['notes'][] = "Cuenta {$account->id}: omitida por error de autenticación previo.";
+
+                continue;
+            }
+
+            if (! filled($account->access_token)) {
+                $blockedAccounts[$account->id] = true;
+                $stats['errors_count']++;
+                $stats['notes'][] = "Cuenta {$account->id}: sin access_token configurado.";
+
+                continue;
+            }
+
+            // En dry-run jamás renovar tokens OAuth ni escribir en BD.
+            if (! $dryRun) {
+                try {
+                    $this->apiClient->ensureFreshAccessToken($account);
+                } catch (\Throwable $e) {
+                    $blockedAccounts[$account->id] = true;
+                    $stats['errors_count']++;
+                    $stats['notes'][] = "Cuenta {$account->id}: error al validar token ({$e->getMessage()}).";
+
+                    continue;
+                }
+            }
+
+            foreach ($accountOrders->chunk($batchSize) as $chunk) {
+                if ($rateLimited || $budgetReached || isset($blockedAccounts[$account->id])) {
+                    break;
+                }
+
+                $chunkOrderIds = $chunk->map(static fn (MeliOrder $o): string => (string) $o->order_id)->values()->all();
+                $observedAt = Carbon::now();
+                $stats['batches_requested']++;
+
+                // 1) GET /billing/integration/group/ML/order/details?order_ids=id1,id2,...
+                $billingRes = $this->controlledGet(
+                    account: $account,
+                    path: '/billing/integration/group/ML/order/details',
+                    query: ['order_ids' => implode(',', $chunkOrderIds)],
+                    dryRun: $dryRun,
+                    delayMs: $delayMs,
+                    maxHttpRequests: $maxHttpRequests,
+                    stats: $stats,
+                    blockedAccounts: $blockedAccounts,
+                    rateLimited: $rateLimited,
+                    budgetReached: $budgetReached,
+                );
+
+                // Si hubo 429 (directo o encapsulado en 400) o presupuesto agotado, detener sin marcar el lote como procesado.
+                if ($rateLimited || $budgetReached) {
+                    break;
+                }
+
+                $groupedRows = [];
+                $batchStatus = (int) $billingRes['status'];
+                if ($batchStatus === 200 || $batchStatus === 206) {
+                    $billingData = is_array($billingRes['json']) ? $billingRes['json'] : [];
+                    $grouped = $this->normalizer->groupRowsByOrderId($billingData);
+                    $groupedRows = $grouped['by_order'];
+                    $stats['unattributed_rows'] += count($grouped['unattributed']);
+                }
+
+                foreach ($chunk as $order) {
+                    if ($rateLimited || $budgetReached || isset($blockedAccounts[$account->id])) {
+                        break;
+                    }
+
+                    $orderIncomplete = false;
+                    $orderMeta = [
+                        'sync_mode' => $batchSize > 1 ? self::MODE_BATCH : self::MODE_INDIVIDUAL,
+                        'batch_size' => count($chunkOrderIds),
+                    ];
+                    $plannedEvents = [];
+
+                    if ($batchStatus === 200 || $batchStatus === 206) {
+                        if ($batchStatus === 206) {
+                            $orderIncomplete = true;
+                            $orderMeta['billing_http_206'] = true;
+                        }
+
+                        $orderRows = $groupedRows[(string) $order->order_id] ?? [];
+                        $existingTaxState = $this->loadExistingTaxRefundState($account->id, (string) $order->order_id);
+                        $billingEvents = $orderRows !== []
+                            ? $this->normalizer->normalizeOrderDetails(
+                                account: $account,
+                                order: $order,
+                                responsePayload: ['results' => $orderRows],
+                                observedAt: $observedAt,
+                                existingTaxRefundState: $existingTaxState,
+                            )
+                            : [];
+
+                        if ($billingEvents === []) {
+                            $orderMeta['billing_empty'] = true;
+                        }
+
+                        foreach ($billingEvents as $ev) {
+                            $plannedEvents[] = $ev;
+                        }
+                    } else {
+                        $orderIncomplete = true;
+                        $orderMeta['billing_http_status'] = $batchStatus;
+                    }
+
+                    // 2) GET /shipments/{shipping_id}/costs:
+                    //    En modo agrupado (batch) o con --skip-shipping-costs, omitir cuando Billing ya entregó
+                    //    evidencia autoritativa de envío de ida (CXD). En modo individual (--order-id) sin
+                    //    --skip-shipping-costs, conservar consulta para auditoría y vínculo informativo↔CXD.
+                    $shippingId = $this->resolveShippingId($order);
+                    $hasAuthoritativeBillingShipping = $this->hasAuthoritativeBillingShipping(
+                        accountId: $account->id,
+                        orderId: (string) $order->order_id,
+                        plannedEvents: $plannedEvents,
+                        hasLedgerTables: $hasLedgerTables,
+                    );
+                    $shouldSkipShippingCosts = $skipShippingCosts
+                        || ($batchSize > 1 && $hasAuthoritativeBillingShipping);
+
+                    if ($shippingId !== null && $shouldSkipShippingCosts) {
+                        $stats['shipping_costs_skipped']++;
+                        $orderMeta['shipping_costs_skipped_reason'] = $hasAuthoritativeBillingShipping
+                            ? 'authoritative_billing_cxd_present'
+                            : 'skip_option';
+                    } elseif ($shippingId !== null && ! $rateLimited && ! $budgetReached && ! isset($blockedAccounts[$account->id])) {
+                        $shipRes = $this->controlledGet(
+                            account: $account,
+                            path: "/shipments/{$shippingId}/costs",
+                            query: [],
+                            dryRun: $dryRun,
+                            delayMs: $delayMs,
+                            maxHttpRequests: $maxHttpRequests,
+                            stats: $stats,
+                            blockedAccounts: $blockedAccounts,
+                            rateLimited: $rateLimited,
+                            budgetReached: $budgetReached,
+                        );
+
+                        if ($rateLimited || $budgetReached) {
+                            $orderIncomplete = true;
+                            $orderMeta['interrupted_during_shipping_costs'] = true;
+                        } elseif ($shipRes['status'] === 200 || $shipRes['status'] === 206) {
+                            if ($shipRes['status'] === 206) {
+                                $orderIncomplete = true;
+                                $orderMeta['shipment_costs_http_206'] = true;
+                            }
+
+                            $shipEvent = $this->buildShipmentCostsEvent(
+                                account: $account,
+                                order: $order,
+                                shippingId: $shippingId,
+                                payload: is_array($shipRes['json']) ? $shipRes['json'] : [],
+                                observedAt: $observedAt,
+                            );
+                            if ($shipEvent !== null) {
+                                $plannedEvents[] = $shipEvent;
+                            }
+                        } else {
+                            $orderIncomplete = true;
+                            $orderMeta['shipment_costs_http_status'] = $shipRes['status'];
+                        }
+                    }
+
+                    // 3) Reclamos y devoluciones (post-purchase v1/v2)
+                    $claimIds = $this->extractClaimIds($order);
+                    foreach ($claimIds as $claimId) {
+                        if ($rateLimited || $budgetReached || isset($blockedAccounts[$account->id])) {
+                            $orderIncomplete = true;
+                            break;
+                        }
+
+                        // 3a) GET /post-purchase/v1/claims/{claim_id}
+                        $claimRes = $this->controlledGet(
+                            account: $account,
+                            path: "/post-purchase/v1/claims/{$claimId}",
+                            query: [],
+                            dryRun: $dryRun,
+                            delayMs: $delayMs,
+                            maxHttpRequests: $maxHttpRequests,
+                            stats: $stats,
+                            blockedAccounts: $blockedAccounts,
+                            rateLimited: $rateLimited,
+                            budgetReached: $budgetReached,
+                        );
+
+                        if ($rateLimited || $budgetReached) {
+                            $orderIncomplete = true;
+                            break;
+                        }
+
+                        if ($claimRes['status'] === 200 || $claimRes['status'] === 206) {
+                            if ($claimRes['status'] === 206) {
+                                $orderIncomplete = true;
+                            }
+                            $claimEvent = $this->buildClaimEvent(
+                                account: $account,
+                                order: $order,
+                                claimId: $claimId,
+                                payload: is_array($claimRes['json']) ? $claimRes['json'] : [],
+                                observedAt: $observedAt,
+                            );
+                            if ($claimEvent !== null) {
+                                $plannedEvents[] = $claimEvent;
+                            }
+                        } elseif ($claimRes['status'] !== 404) {
+                            $orderIncomplete = true;
+                        }
+
+                        if ($rateLimited || $budgetReached || isset($blockedAccounts[$account->id])) {
+                            $orderIncomplete = true;
+                            break;
+                        }
+
+                        // 3b) GET /post-purchase/v1/claims/{claim_id}/charges/return-cost
+                        $retCostRes = $this->controlledGet(
+                            account: $account,
+                            path: "/post-purchase/v1/claims/{$claimId}/charges/return-cost",
+                            query: [],
+                            dryRun: $dryRun,
+                            delayMs: $delayMs,
+                            maxHttpRequests: $maxHttpRequests,
+                            stats: $stats,
+                            blockedAccounts: $blockedAccounts,
+                            rateLimited: $rateLimited,
+                            budgetReached: $budgetReached,
+                        );
+
+                        if ($rateLimited || $budgetReached) {
+                            $orderIncomplete = true;
+                            break;
+                        }
+
+                        if ($retCostRes['status'] === 200 || $retCostRes['status'] === 206) {
+                            if ($retCostRes['status'] === 206) {
+                                $orderIncomplete = true;
+                            }
+                            $retCostEvent = $this->buildReturnCostEvent(
+                                account: $account,
+                                order: $order,
+                                claimId: $claimId,
+                                payload: is_array($retCostRes['json']) ? $retCostRes['json'] : [],
+                                observedAt: $observedAt,
+                            );
+                            if ($retCostEvent !== null) {
+                                $plannedEvents[] = $retCostEvent;
+                            }
+                        } elseif ($retCostRes['status'] === 404) {
+                            $orderMeta['return_cost_404'] = true;
+                        } else {
+                            $orderIncomplete = true;
+                        }
+
+                        if ($rateLimited || $budgetReached || isset($blockedAccounts[$account->id])) {
+                            $orderIncomplete = true;
+                            break;
+                        }
+
+                        // 3c) GET /post-purchase/v2/claims/{claim_id}/returns
+                        $returnsRes = $this->controlledGet(
+                            account: $account,
+                            path: "/post-purchase/v2/claims/{$claimId}/returns",
+                            query: [],
+                            dryRun: $dryRun,
+                            delayMs: $delayMs,
+                            maxHttpRequests: $maxHttpRequests,
+                            stats: $stats,
+                            blockedAccounts: $blockedAccounts,
+                            rateLimited: $rateLimited,
+                            budgetReached: $budgetReached,
+                        );
+
+                        if ($rateLimited || $budgetReached) {
+                            $orderIncomplete = true;
+                            break;
+                        }
+
+                        if ($returnsRes['status'] === 200 || $returnsRes['status'] === 206) {
+                            if ($returnsRes['status'] === 206) {
+                                $orderIncomplete = true;
+                            }
+                            $returnsEvent = $this->buildReturnsV2Event(
+                                account: $account,
+                                order: $order,
+                                claimId: $claimId,
+                                payload: is_array($returnsRes['json']) ? $returnsRes['json'] : [],
+                                observedAt: $observedAt,
+                            );
+                            if ($returnsEvent !== null) {
+                                $plannedEvents[] = $returnsEvent;
+                            }
+                        } elseif ($returnsRes['status'] === 404) {
+                            // Normal en reclamos abiertos sin devolución creada (Caso A).
+                            $orderMeta['returns_v2_404'] = true;
+                        } else {
+                            $orderIncomplete = true;
+                        }
+                    }
+
+                    // Persistir eventos de forma atómica por orden (solo si NO es dry-run)
+                    $this->persistOrCountOrderEvents(
+                        order: $order,
+                        plannedEvents: $plannedEvents,
+                        orderIncomplete: $orderIncomplete,
+                        observedAt: $observedAt,
+                        orderMeta: $orderMeta,
+                        dryRun: $dryRun,
+                        hasLedgerTables: $hasLedgerTables,
+                        stats: $stats,
+                    );
+
+                    $stats['orders_processed']++;
+                    if (! $orderIncomplete) {
+                        $processedOrderIds[(string) $order->order_id] = true;
+                    }
+                }
+
+                // Actualizar checkpoint persistente tras cada lote completado
+                $remainingOrderIds = array_values(array_filter(
+                    $allOrderIds,
+                    static fn (string $id): bool => ! isset($processedOrderIds[$id]),
+                ));
+                $checkpoint = [
+                    'mode' => $batchSize > 1 ? self::MODE_BATCH : self::MODE_INDIVIDUAL,
+                    'last_processed_order_id' => $processedOrderIds !== [] ? array_key_last($processedOrderIds) : null,
+                    'remaining_order_ids' => $remainingOrderIds,
+                    'processed_count' => count($processedOrderIds),
+                    'remaining_count' => count($remainingOrderIds),
+                ];
+                $this->persistCheckpoint($run, $runOptions, $checkpoint);
+            }
+        }
+
+        // Asegurar checkpoint actualizado incluso si el primer lote sufrió 429 antes de concluir
+        $remainingOrderIds = array_values(array_filter(
+            $allOrderIds,
+            static fn (string $id): bool => ! isset($processedOrderIds[$id]),
+        ));
+        $checkpoint = [
+            'mode' => $batchSize > 1 ? self::MODE_BATCH : self::MODE_INDIVIDUAL,
+            'last_processed_order_id' => $processedOrderIds !== [] ? array_key_last($processedOrderIds) : null,
+            'remaining_order_ids' => $remainingOrderIds,
+            'processed_count' => count($processedOrderIds),
+            'remaining_count' => count($remainingOrderIds),
+        ];
+    }
+
+    /**
+     * Sincroniza detalles de facturación por periodo contable mediante
+     * `GET /billing/integration/periods/key/{KEY}/group/ML/details` con `document_type`
+     * (`BILL` y `CREDIT_NOTE`) y paginación `from_id` + `limit`.
+     *
+     * No asume que el periodo contable coincida con el mes de creación del pedido.
+     *
+     * @param  list<string>  $documentTypes
+     * @param  array<string, mixed>  $runOptions
+     * @param  array<string, mixed>  $checkpoint
+     * @param  array<string, mixed>  $stats
+     * @param  array<int, bool>  $blockedAccounts
+     */
+    private function syncByPeriod(
+        ?int $accountId,
+        string $periodKey,
+        array $documentTypes,
+        int $periodLimit,
+        string $channel,
+        bool $dryRun,
+        bool $hasLedgerTables,
+        int $delayMs,
+        int $maxHttpRequests,
+        ?FinancialSyncRun $run,
+        array &$runOptions,
+        array &$checkpoint,
+        array &$stats,
+        array &$blockedAccounts,
+        bool &$rateLimited,
+        bool &$budgetReached,
+    ): void {
+        $accountsQuery = MeliAccount::query()->whereNotNull('access_token')->where('access_token', '!=', '');
+        if ($accountId !== null) {
+            $accountsQuery->where('id', $accountId);
+        }
+        $accounts = $accountsQuery->orderBy('id')->get();
+
+        $completedKeys = is_array($checkpoint['completed_account_documents'] ?? null)
+            ? array_fill_keys(array_map('strval', $checkpoint['completed_account_documents']), true)
+            : [];
+        $cursors = is_array($checkpoint['cursors'] ?? null) ? $checkpoint['cursors'] : [];
+
+        foreach ($accounts as $account) {
+            if ($rateLimited || $budgetReached) {
+                break;
+            }
+
+            if (isset($blockedAccounts[$account->id])) {
+                continue;
+            }
+
+            if (! $dryRun) {
+                try {
+                    $this->apiClient->ensureFreshAccessToken($account);
+                } catch (\Throwable $e) {
+                    $blockedAccounts[$account->id] = true;
+                    $stats['errors_count']++;
+                    $stats['notes'][] = "Cuenta {$account->id}: error al validar token ({$e->getMessage()}).";
+
+                    continue;
+                }
+            }
+
+            $observedAt = Carbon::now();
+            /** @var array<int, MeliOrder> $touchedOrders */
+            $touchedOrders = [];
+            $accountPeriodIncomplete = false;
+
+            foreach ($documentTypes as $docType) {
+                $cursorKey = "{$account->id}:{$docType}";
+                if (isset($completedKeys[$cursorKey])) {
+                    continue;
+                }
+
+                $fromId = isset($cursors[$cursorKey]) && is_scalar($cursors[$cursorKey]) && trim((string) $cursors[$cursorKey]) !== ''
+                    ? trim((string) $cursors[$cursorKey])
+                    : null;
+
+                while (true) {
+                    if ($rateLimited || $budgetReached || isset($blockedAccounts[$account->id])) {
+                        $accountPeriodIncomplete = true;
+                        break;
+                    }
+
+                    $query = [
+                        'document_type' => $docType,
+                        'limit' => $periodLimit,
+                    ];
+                    if ($fromId !== null) {
+                        $query['from_id'] = $fromId;
+                    }
+
+                    $res = $this->controlledGet(
+                        account: $account,
+                        path: "/billing/integration/periods/key/{$periodKey}/group/ML/details",
+                        query: $query,
+                        dryRun: $dryRun,
+                        delayMs: $delayMs,
+                        maxHttpRequests: $maxHttpRequests,
+                        stats: $stats,
+                        blockedAccounts: $blockedAccounts,
+                        rateLimited: $rateLimited,
+                        budgetReached: $budgetReached,
+                    );
+
+                    if ($rateLimited || $budgetReached) {
+                        $accountPeriodIncomplete = true;
+                        break;
+                    }
+
+                    $status = (int) $res['status'];
+                    if ($status !== 200 && $status !== 206) {
+                        $accountPeriodIncomplete = true;
+                        break;
+                    }
+
+                    if ($status === 206) {
+                        $accountPeriodIncomplete = true;
+                    }
+
+                    $stats['period_pages_fetched']++;
+                    $payload = is_array($res['json']) ? $res['json'] : [];
+                    $grouped = $this->normalizer->groupRowsByOrderId($payload);
+                    $stats['unattributed_rows'] += count($grouped['unattributed']);
+
+                    $orderIdsInPage = array_keys($grouped['by_order']);
+                    if ($orderIdsInPage !== []) {
+                        $ordersQuery = MeliOrder::query()
+                            ->with(['meliAccount', 'claims'])
+                            ->where('meli_account_id', $account->id)
+                            ->whereIn('order_id', $orderIdsInPage);
+                        $this->applyChannelFilter($ordersQuery, $channel);
+
+                        $matchedOrders = $ordersQuery->get()->keyBy(static fn (MeliOrder $o): string => (string) $o->order_id);
+
+                        foreach ($grouped['by_order'] as $rowOrderId => $rowsForOrder) {
+                            /** @var MeliOrder|null $matchedOrder */
+                            $matchedOrder = $matchedOrders->get((string) $rowOrderId);
+                            if (! $matchedOrder instanceof MeliOrder) {
+                                $stats['unmatched_order_rows'] += count($rowsForOrder);
+
+                                continue;
+                            }
+
+                            $rowsWithDocType = array_map(static function (array $row) use ($docType): array {
+                                if (! isset($row['document_type'])) {
+                                    $row['document_type'] = $docType;
+                                }
+
+                                return $row;
+                            }, $rowsForOrder);
+
+                            $existingTaxState = $this->loadExistingTaxRefundState($account->id, (string) $matchedOrder->order_id);
+                            $plannedEvents = $this->normalizer->normalizeOrderDetails(
+                                account: $account,
+                                order: $matchedOrder,
+                                responsePayload: ['results' => $rowsWithDocType],
+                                observedAt: $observedAt,
+                                existingTaxRefundState: $existingTaxState,
+                            );
+
+                            $this->persistOrCountEventsOnly(
+                                plannedEvents: $plannedEvents,
+                                dryRun: $dryRun,
+                                hasLedgerTables: $hasLedgerTables,
+                                stats: $stats,
+                            );
+
+                            $touchedOrders[$matchedOrder->id] = $matchedOrder;
+                        }
+                    }
+
+                    $previousFromId = $fromId;
+                    $nextCursor = $this->normalizer->extractPeriodPaginationCursor($payload);
+                    if ($nextCursor !== null) {
+                        $cursors[$cursorKey] = $nextCursor;
+                    }
+
+                    $checkpoint = [
+                        'mode' => self::MODE_PERIOD,
+                        'period_key' => $periodKey,
+                        'completed_account_documents' => array_keys($completedKeys),
+                        'cursors' => $cursors,
+                    ];
+                    $this->persistCheckpoint($run, $runOptions, $checkpoint);
+
+                    if (
+                        $grouped['total_rows'] === 0
+                        || $grouped['total_rows'] < $periodLimit
+                        || $nextCursor === null
+                        || $nextCursor === $previousFromId
+                    ) {
+                        $completedKeys[$cursorKey] = true;
+                        unset($cursors[$cursorKey]);
+                        $checkpoint = [
+                            'mode' => self::MODE_PERIOD,
+                            'period_key' => $periodKey,
+                            'completed_account_documents' => array_keys($completedKeys),
+                            'cursors' => $cursors,
+                        ];
+                        $this->persistCheckpoint($run, $runOptions, $checkpoint);
+                        break;
+                    }
+
+                    $fromId = $nextCursor;
+                }
+            }
+
+            $stats['orders_selected'] += count($touchedOrders);
+
+            foreach ($touchedOrders as $order) {
+                if (! $dryRun) {
+                    $calc = $this->calculator->recalculateForOrder(
+                        order: $order,
+                        hasIncompleteSourceData: $accountPeriodIncomplete,
+                        syncedAt: $observedAt,
+                        extraMeta: [
+                            'sync_mode' => self::MODE_PERIOD,
+                            'period_key' => $periodKey,
+                            'period_incomplete' => $accountPeriodIncomplete,
+                        ],
+                    );
+                    $stats['links_created'] += $calc['links_created'];
+                }
+
+                $stats['orders_processed']++;
+            }
+        }
+    }
+
+    /**
+     * Verifica si ya existe evidencia autoritativa de envío de ida (`shipping_outbound`, ej. `CHARGE/CXD`)
+     * en los eventos recién normalizados de Billing o previamente almacenados en el ledger local.
+     *
+     * @param  list<array<string, mixed>>  $plannedEvents
+     */
+    private function hasAuthoritativeBillingShipping(
+        int $accountId,
+        string $orderId,
+        array $plannedEvents,
+        bool $hasLedgerTables,
+    ): bool {
+        foreach ($plannedEvents as $event) {
+            if (
+                ($event['source'] ?? null) === FinancialSourceEvent::SOURCE_ML_BILLING
+                && ($event['event_role'] ?? null) === FinancialSourceEvent::ROLE_AUTHORITATIVE
+                && ($event['event_category'] ?? null) === 'shipping_outbound'
+            ) {
+                return true;
+            }
+        }
+
+        if (! $hasLedgerTables) {
+            return false;
+        }
+
+        return FinancialSourceEvent::query()
+            ->where('meli_account_id', $accountId)
+            ->where('order_id', $orderId)
+            ->where('source', FinancialSourceEvent::SOURCE_ML_BILLING)
+            ->where('event_role', FinancialSourceEvent::ROLE_AUTHORITATIVE)
+            ->where('event_category', 'shipping_outbound')
+            ->exists();
+    }
+
+    /**
+     * @param  list<array<string, mixed>>  $plannedEvents
+     * @param  array<string, mixed>  $orderMeta
+     * @param  array<string, mixed>  $stats
+     */
+    private function persistOrCountOrderEvents(
+        MeliOrder $order,
+        array $plannedEvents,
+        bool $orderIncomplete,
+        Carbon $observedAt,
+        array $orderMeta,
+        bool $dryRun,
+        bool $hasLedgerTables,
+        array &$stats,
+    ): void {
+        if (! $dryRun) {
+            $txResult = DB::transaction(function () use ($plannedEvents, $order, $orderIncomplete, $observedAt, $orderMeta): array {
+                $created = 0;
+                $skipped = 0;
+
+                foreach ($plannedEvents as $eventData) {
+                    $event = FinancialSourceEvent::query()->firstOrCreate(
+                        ['idempotency_key' => $eventData['idempotency_key']],
+                        $eventData,
+                    );
+
+                    if ($event->wasRecentlyCreated) {
+                        $created++;
+                    } else {
+                        $skipped++;
+                    }
+                }
+
+                $calc = $this->calculator->recalculateForOrder(
+                    order: $order,
+                    hasIncompleteSourceData: $orderIncomplete,
+                    syncedAt: $observedAt,
+                    extraMeta: $orderMeta,
+                );
+
+                return [
+                    'created' => $created,
+                    'skipped' => $skipped,
+                    'links_created' => $calc['links_created'],
+                ];
+            });
+
+            $stats['events_created'] += $txResult['created'];
+            $stats['events_skipped_idempotent'] += $txResult['skipped'];
+            $stats['links_created'] += $txResult['links_created'];
+
+            return;
+        }
+
+        $this->persistOrCountEventsOnly($plannedEvents, true, $hasLedgerTables, $stats);
+    }
+
+    /**
+     * @param  list<array<string, mixed>>  $plannedEvents
+     * @param  array<string, mixed>  $stats
+     */
+    private function persistOrCountEventsOnly(
+        array $plannedEvents,
+        bool $dryRun,
+        bool $hasLedgerTables,
+        array &$stats,
+    ): void {
+        if (! $dryRun) {
+            foreach ($plannedEvents as $eventData) {
+                $event = FinancialSourceEvent::query()->firstOrCreate(
+                    ['idempotency_key' => $eventData['idempotency_key']],
+                    $eventData,
+                );
+
+                if ($event->wasRecentlyCreated) {
+                    $stats['events_created']++;
+                } else {
+                    $stats['events_skipped_idempotent']++;
+                }
+            }
+
+            return;
+        }
+
+        foreach ($plannedEvents as $eventData) {
+            $exists = $hasLedgerTables && FinancialSourceEvent::query()
+                ->where('idempotency_key', $eventData['idempotency_key'])
+                ->exists();
+            if ($exists) {
+                $stats['events_skipped_idempotent']++;
+            } else {
+                $stats['events_created']++;
+            }
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $runOptions
+     * @param  array<string, mixed>  $checkpoint
+     */
+    private function persistCheckpoint(?FinancialSyncRun $run, array &$runOptions, array $checkpoint): void
+    {
+        if ($run === null) {
+            return;
+        }
+
+        $runOptions['checkpoint'] = $checkpoint;
+        $run->forceFill(['options' => $runOptions])->save();
+    }
+
+    private function isRateLimitedException(MeliApiRequestException $e): bool
+    {
+        $status = $e->httpStatus();
+        if ($status === 429) {
+            return true;
+        }
+
+        if ($status === 400) {
+            $haystack = strtolower($e->getMessage().' '.(string) $e->responseBody());
+            if (
+                str_contains($haystack, '[429]')
+                || str_contains($haystack, 'too_many_requests')
+                || str_contains($haystack, 'too many requests')
+                || str_contains($haystack, 'rate_limit')
+                || str_contains($haystack, 'rate limit')
+                || preg_match('/"status"\s*:\s*429\b/', $haystack) === 1
+            ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -543,11 +1381,16 @@ class MeliFinancialEventSyncService
         } catch (MeliApiRequestException $e) {
             $status = $e->httpStatus();
 
-            if ($status === 429) {
+            if ($this->isRateLimitedException($e)) {
                 $stats['http_429_count']++;
                 $stats['errors_count']++;
                 $rateLimited = true;
-                $stats['notes'][] = "HTTP 429 en {$path}: ejecución detenida de forma segura.";
+                $retryAfter = $e->retryAfterSeconds();
+                if ($retryAfter !== null) {
+                    $stats['retry_after_seconds'] = $retryAfter;
+                }
+                $retryLabel = $retryAfter !== null ? " (Retry-After: {$retryAfter}s)" : '';
+                $stats['notes'][] = "Rate limit detectado (HTTP {$status}) en {$path}{$retryLabel}: ejecución detenida de forma segura.";
             } elseif ($status === 401 || $status === 403) {
                 $stats['errors_count']++;
                 $blockedAccounts[$account->id] = true;

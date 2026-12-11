@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - fix/profitability-performance-p0
+      - feature/profitability-billing-batch
   pull_request:
     branches:
       - deploy/autopartes-hmo-r6
@@ -98,7 +99,8 @@ jobs:
             tests/Feature/ProfitabilityReturnCasesTest.php \
             tests/Feature/ProfitabilitySyscomCostTest.php \
             tests/Feature/ProfitabilityMariaDbConcurrencyTest.php \
-            tests/Feature/ProfitabilityPerformanceP0Test.php
+            tests/Feature/ProfitabilityPerformanceP0Test.php \
+            tests/Feature/ProfitabilityBillingBatchSyncTest.php
 
       - name: Run EXPLAIN (before vs after indexes) & 100/1000/5000 Cold/Hot Benchmark on MariaDB 10.5.29
         run: |
