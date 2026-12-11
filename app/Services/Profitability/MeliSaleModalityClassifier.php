@@ -64,6 +64,9 @@ class MeliSaleModalityClassifier
         'wholesale_resale',
     ];
 
+    /** @var ?bool */
+    private ?bool $hasMeliPublicationsRawColumn = null;
+
     /**
      * @param  array<string, mixed>|null  $localPublicationMeta  Metadatos locales persistidos de la publicación (sin HTTP).
      * @return array{
@@ -216,9 +219,10 @@ class MeliSaleModalityClassifier
             && $sellerRevenue > 0
             && ($shipmentOrderCost - $sellerRevenue) > 1.00;
 
-        $hasLocalResaleEnabled = $this->hasLocalPublicationResaleEnabled($order, $localPublicationMeta);
-
         if ($hasB2bSignal && $hasNullOrZeroFees) {
+            // Evaluar corroboración local únicamente en órdenes B2B sin comisión positiva (elimina N+1 en >99% de órdenes)
+            $hasLocalResaleEnabled = $this->hasLocalPublicationResaleEnabled($order, $localPublicationMeta);
+
             $combinedSignals = [];
             if ($hasB2bTag) {
                 $combinedSignals[] = 'order_tag:b2b';
@@ -703,8 +707,17 @@ class MeliSaleModalityClassifier
         }
 
         // Opcionalmente revisar tabla local meli_publications si tiene columna raw/tags (solo lectura BD)
+        // Si ya se proporcionó $localPublicationMeta (aunque vacío) desde precarga, evitar consulta N+1.
+        if (is_array($localPublicationMeta)) {
+            return false;
+        }
+
         try {
-            if (! Schema::hasTable('meli_publications') || ! Schema::hasColumn('meli_publications', 'raw')) {
+            if ($this->hasMeliPublicationsRawColumn === null) {
+                $this->hasMeliPublicationsRawColumn = Schema::hasTable('meli_publications')
+                    && Schema::hasColumn('meli_publications', 'raw');
+            }
+            if (! $this->hasMeliPublicationsRawColumn) {
                 return false;
             }
 

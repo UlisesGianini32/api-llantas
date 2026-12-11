@@ -4,7 +4,7 @@ import { router } from '@inertiajs/react'
  * Paginación Laravel/Inertia (linkCollection).
  * Oculta el bloque cuando solo hay una página (≤3 enlaces: prev, número, next).
  */
-export default function Pagination({ links, className = '' }) {
+export default function Pagination({ links, className = '', only = null }) {
     if (!links || links.length <= 3) return null
 
     return (
@@ -32,6 +32,7 @@ export default function Pagination({ links, className = '' }) {
                             router.visit(link.url, {
                                 preserveScroll: true,
                                 preserveState: true,
+                                ...(Array.isArray(only) && only.length > 0 ? { only } : {}),
                             })
                         }
                         className={`rounded-xl border px-4 py-2 text-sm transition ${

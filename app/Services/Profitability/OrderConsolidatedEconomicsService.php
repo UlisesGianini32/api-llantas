@@ -48,6 +48,9 @@ class OrderConsolidatedEconomicsService
     /** @var ?array<int, Collection<int, FinancialSourceEvent>> */
     private ?array $preloadedMpCashEventsByOrder = null;
 
+    /** @var ?bool */
+    private ?bool $hasFinancialSourceEventsTable = null;
+
     public function __construct(
         private readonly ReturnCaseEconomicsService $returnCaseEconomics,
     ) {}
@@ -62,7 +65,7 @@ class OrderConsolidatedEconomicsService
         $this->returnCaseEconomics->preloadBuyerRefundEvents($orderIds);
         $this->preloadedMpCashEventsByOrder = [];
 
-        if ($orderIds === [] || ! Schema::hasTable('financial_source_events')) {
+        if ($orderIds === [] || ! $this->hasFinancialSourceEventsTable()) {
             return;
         }
 
@@ -483,7 +486,7 @@ class OrderConsolidatedEconomicsService
             return $this->preloadedMpCashEventsByOrder[(int) $order->id];
         }
 
-        if (! Schema::hasTable('financial_source_events')) {
+        if (! $this->hasFinancialSourceEventsTable()) {
             return collect();
         }
 
@@ -680,6 +683,15 @@ class OrderConsolidatedEconomicsService
         $c = strtoupper(trim((string) ($raw['currency_id'] ?? 'MXN')));
 
         return $c !== '' ? $c : 'MXN';
+    }
+
+    private function hasFinancialSourceEventsTable(): bool
+    {
+        if ($this->hasFinancialSourceEventsTable === null) {
+            $this->hasFinancialSourceEventsTable = Schema::hasTable('financial_source_events');
+        }
+
+        return $this->hasFinancialSourceEventsTable;
     }
 
     private function centsToMxn(?int $cents): ?float
