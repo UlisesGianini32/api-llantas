@@ -457,23 +457,26 @@ PHP;
         $seller = \App\Models\AutomotiveSeller::create([
             'branch_id' => $ctx['branch']->id,
             'code' => 'VEND-'.$suffix,
-            'name' => 'Vendedor POS '.$suffix,
+            'full_name' => 'Vendedor POS '.$suffix,
             'is_active' => true,
         ]);
 
         $register = \App\Models\AutomotiveCashRegister::create([
             'branch_id' => $ctx['branch']->id,
+            'automotive_location_id' => $ctx['loc']->id,
             'code' => 'CAJA-'.$suffix,
             'name' => 'Caja POS '.$suffix,
             'is_active' => true,
         ]);
 
         $shift = \App\Models\AutomotivePosShift::create([
+            'folio' => 'SHF-'.strtoupper($suffix),
             'branch_id' => $ctx['branch']->id,
             'cash_register_id' => $register->id,
+            'automotive_location_id' => $ctx['loc']->id,
             'cashier_id' => $ctx['user']->id,
             'status' => \App\Models\AutomotivePosShift::STATUS_OPEN,
-            'opening_cash_mxn' => '500.00',
+            'opening_cash' => '500.00',
             'opened_at' => now(),
         ]);
 
@@ -521,7 +524,7 @@ try {
             'automotive_pos_shift_id' => {$shift->id},
             'seller_id' => {$seller->id},
             'payment_method' => 'cash',
-            'cash_received_mxn' => '250.00',
+            'amount_tendered' => '250.00',
             'items' => [
                 [
                     'automotive_part_id' => {$ctx['part']->id},
