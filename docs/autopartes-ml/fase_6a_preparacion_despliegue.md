@@ -1,62 +1,39 @@
-# FASE 6A — Preparación del despliegue controlado de Autopartes Mercado Libre
+# FASE 6A — Preparación del despliegue controlado de Autopartes Mercado Libre (Cierre PR #25)
 
 - **Repositorio:** `UlisesGianini32/api-llantas`
 - **Pull Request (abierto, SIN merge, SIN auto-merge):** https://github.com/UlisesGianini32/api-llantas/pull/25
 - **Rama origen:** `feature/autopartes-hmo-meli`
 - **Rama destino productiva:** `deploy/autopartes-hmo-r6` (`d3cbfa1cad30c438590341f56a614af9fbdb46e8`)
-- **SHA de código validado en CI MariaDB 10.5.29:** `b9a8e0732fb459594ab0380998234fd13eea0c37`
-- **GitHub Actions Run aprobado:** `48677725683` (Job `149620080922`) — https://github.com/UlisesGianini32/api-llantas/actions/runs/48677725683
-- **PHP efectivo en CI:** `8.4.28` (`composer check-platform-reqs` aprobado)
-- **MariaDB efectiva en CI:** `10.5.29-MariaDB-ubu2004`
 - **Presupuesto adicional:** `$0.00 USD`
-- **Estado:** Preparado para revisión y autorización. **NO se realizó merge, despliegue, migraciones productivas, cambios de permisos ni publicaciones reales.**
+- **Estado:** Listo para revisión final y autorización de merge/lanzamiento local. **NO se realizó merge, despliegue, migraciones productivas, cambios de permisos ni publicaciones reales.**
 
 ---
 
-## 1. Comparativa contra `deploy/autopartes-hmo-r6` y verificación de aislamiento
+## 1. Comparativa contra `deploy/autopartes-hmo-r6` y aislamiento
 
 - **Base remota actual:** `d3cbfa1cad30c438590341f56a614af9fbdb46e8` (**0 commits detrás**, **0 conflictos**).
-- **Migraciones nuevas (exclusivas de conexión `autopartes`):** `000007` a `000012` (todas aditivas; validadas en MariaDB 10.5.29 tanto en esquema vacío como en actualización desde `000006`).
-- **Archivos compartidos modificados (7 archivos acotados):**
-  - `app/Jobs/ProcessMeliOrderNotification.php` (hook mínimo protegido por 4 feature flags y `try/catch`; cero impacto en SYSCOM/llantas/belleza).
-  - `app/Services/Autopartes/AutopartesLoginRedirector.php`
-  - `app/Services/Autopartes/BranchCatalogAccess.php`
-  - `config/autopartes.php`
-  - `resources/js/lib/autopartesCapabilities.js`
-  - `routes/autopartes.php`
-  - `tests/Unit/autopartesLayoutNavigation.test.js`
+- **Migraciones nuevas (exclusivas de conexión `autopartes`):** `000007` a `000012` (todas aditivas; validadas en MariaDB 10.5.29 en esquema vacío y en actualización aditiva desde `000006`).
 - **Ausencia confirmada de cambios** en SYSCOM, llantas, belleza, rentabilidad, `FormulaEngine`, `price_rules` y las 21 columnas inmutables del Excel.
 
 ---
 
-## 2. Correcciones puntuales realizadas en Fase 6A (Sección 3)
+## 2. Correcciones de cierre PR #25 (P1-01 a P1-04)
 
-| Punto | Corrección implementada | Archivo(s) |
-|---|---|---|
-| **3.1 — Protección global vs preparación local** | Se agregó `AUTOPARTES_MELI_ALLOW_LOCAL_PREP_WHEN_EXTERNAL_BLOCKED` (`false` por defecto) y se separó `isLocalPreparationEnabled()` de `isExternalChannelAllowed()` en `AutomotiveMeliCatalogService` y `AutopartesLoginRedirector`. Permite habilitar exclusivamente panel local, ChatGPT Bridge, edición de borradores, candidatos locales de fotos y vista previa local **manteniendo `AUTOPARTES_BLOCK_EXTERNAL_CHANNELS=true`**, lo cual sigue bloqueando toda consulta/escritura externa, Groq real, cargas ML, publicación y pedidos externos. | `config/autopartes.php`, `app/Services/Autopartes/Meli/AutomotiveMeliCatalogService.php`, `app/Services/Autopartes/AutopartesLoginRedirector.php` |
-| **3.2 — Unificación de variables** | `stock_sync_allow_remote_increase` lee `AUTOPARTES_MELI_STOCK_SYNC_ALLOW_REMOTE_INCREASE` con alias retrocompatible `AUTOPARTES_MELI_STOCK_SYNC_ALLOW_INCREASE` (ambas `false` por defecto). | `config/autopartes.php` |
-| **3.3 & 3.4 — Stock sync y reducción de cupos** | `stock_sync_enabled` y `active_quota_reduction_enabled` permanecen en `false` por defecto. Se eliminó el bypass por mensaje de mock (`No matching fake`) en `reduceActivePublicationQuotaSafely()`; ante cualquier fallo o incertidumbre en la conciliación remota, se conservan siempre las reservas. | `config/autopartes.php`, `app/Services/Autopartes/Meli/AutomotiveMeliReservationService.php` |
-| **3.5 — Prueba POS real en MariaDB** | Se agregó `test_03b_real_pos_sale_service_and_meli_allocation_on_last_unit` en `AutopartesMeliMariaDbConcurrencyTest`, enfrentando en procesos PHP independientes sobre MariaDB 10.5.29 al servicio real `AutomotivePosSaleService::confirmSale()` contra `AutomotiveMeliReservationService::allocateChannelQuota()` sobre la última unidad física (`quantity=1`). | `tests/Feature/AutopartesMeliMariaDbConcurrencyTest.php` |
-| **3.6 — Panel operativo de pedidos y aislamiento** | Se creó `resources/js/Components/Autopartes/MeliOrdersPanel.jsx` integrado en `Meli/Index.jsx` para operar despachos físicos, devoluciones parciales (`return_receipt_key`) y recuperación de fallos desde UI (deshabilitado mientras `AUTOPARTES_MELI_ORDERS_PROCESSING_ENABLED=false`). Se endureció `MeliOrderOperationsController` para aislar fallos por sucursal y cuenta autorizada. | `resources/js/Components/Autopartes/MeliOrdersPanel.jsx`, `resources/js/Pages/Autopartes/Meli/Index.jsx`, `app/Http/Controllers/Autopartes/MeliOrderOperationsController.php` |
-
----
-
-## 3. Resultados de pruebas verificados (Run `48677725683`)
-
-- **MariaDB 10.5.29 — Regresión efectiva (`AutopartesMeliMariaDbRegressionTest`):** **1 aprobada, 0 fallos, 0 omitidas**.
-- **MariaDB 10.5.29 — Concurrencia multiproceso real (`AutopartesMeliMariaDbConcurrencyTest`):** **12 aprobadas (incluyendo POS real `AutomotivePosSaleService::confirmSale()` vs ML), 0 fallos, 0 omitidas**.
-- **SQLite dual aislado — Regresión funcional (Fases 1–5 + navegación + escáner):** **42 aprobadas (764 assertions), 0 fallos**.
-- **Pruebas JS (`node --test`):** **17 aprobadas, 0 fallos**.
-- **Compilación Vite (`npm run build`):** **exitosa (`935` módulos)**.
+| Punto | Corrección aplicada |
+|---|---|
+| **P1-01 — Permisos ChatGPT Bridge y aprobaciones independientes** | Se incorporó `BranchCatalogAccess::MELI_AI_RUN` (`automotive.meli.ai.run`) al conjunto mínimo de preparación local para habilitar el botón y endpoint `Exportar a ChatGPT`, manteniendo **Groq deshabilitado** (`AUTOPARTES_MELI_AI_ENABLED=false`, `AUTOPARTES_MELI_AI_KILL_SWITCH=true`). Se documentan por separado los permisos independientes de aprobación comercial/precio de canal (`MELI_APPROVE`) y aprobación de fotografías (`MELI_MEDIA_APPROVE`), sin concederlos automáticamente ni conceder publicación/cupos/despacho. |
+| **P1-02 — Bloqueo efectivo de consultas externas (incluyendo GET)** | Con `AUTOPARTES_BLOCK_EXTERNAL_CHANNELS=true`, `AutomotiveMeliMediaService::searchCandidatesForPart()` omite `queryMeliCatalogProducts()` y entrega únicamente candidatos locales, referencias y enlaces de búsqueda asistida. Se aplicó bloqueo explícito antes de cualquier HTTP externo en `AutomotiveMeliCategoryGateway::categorizePart()`, `AutomotiveMeliMediaService::uploadToMercadoLibre()`, `MeliAiController::enrichBatch()/categorizeBatch()`, `AutomotiveMeliPublishService::publishSingle()/reconcilePublication()` y `AutomotiveMeliStockSyncService::syncBatch()`. Verificado con prueba `test_p1_01_and_p1_02_local_prep_and_chatgpt_bridge_work_with_zero_external_http` usando `Http::preventStrayRequests()` y `Http::assertNothingSent()`. |
+| **P1-03 — Respaldo verificable y privado** | Procedimiento endurecido con `set -euo pipefail`, `umask 077`, directorio privado fuera de `httpdocs` (`chmod 700`), verificación previa de espacio en disco, archivo temporal de credenciales `chmod 600` con `trap` de limpieza (cero credenciales en argumentos/logs/consola), verificación `PIPESTATUS` de `mysqldump`/`mariadb-dump` y `gzip`, validación no vacía (`-s`), `gzip -t`, `sha256sum`, respaldo privado de `.env` (`chmod 600`) y respaldo completo de `git diff` + archivos no rastreados legítimos. |
+| **P1-04 — Despliegue fijado al SHA autorizado** | El script recibe explícitamente `AUTHORIZED_SHA`, valida coincidencia exacta contra `origin/deploy/autopartes-hmo-r6` (aborta ante cualquier diferencia), comprueba `git merge-base --is-ancestor HEAD "$AUTHORIZED_SHA"`, detecta conflictos con cambios locales sin descartarlos, ejecuta `git merge --ff-only "$AUTHORIZED_SHA"`, verifica que todas las banderas externas sigan en `false` antes de activar, usa el binario PHP 8.4 y el usuario propietario del vhost verificados en preflight y ejecuta migraciones exclusivamente con `--database=autopartes`. |
 
 ---
 
-## 4. Configuración exacta de feature flags para el lanzamiento inicial local
+## 3. Configuración exacta de feature flags para el lanzamiento inicial local
 
-Verificada 1 a 1 contra `config/autopartes.php`. Mantiene `AUTOPARTES_BLOCK_EXTERNAL_CHANNELS=true` para proteger el resto de canales externos mientras Ulises prepara el catálogo localmente:
+Verificada 1 a 1 contra `config/autopartes.php`. Mantiene `AUTOPARTES_BLOCK_EXTERNAL_CHANNELS=true` (cero consultas o escrituras externas, incluso GET):
 
 ```dotenv
-# Mantener protección global externa activa
+# Mantener protección global externa activa (bloquea GET/POST/PUT externos)
 AUTOPARTES_BLOCK_EXTERNAL_CHANNELS=true
 
 # Habilitar exclusivamente preparación comercial local
@@ -66,7 +43,7 @@ AUTOPARTES_MELI_CHATGPT_BRIDGE_ENABLED=true
 AUTOPARTES_MELI_MEDIA_MANAGER_ENABLED=true
 AUTOPARTES_MELI_PUBLISH_PREVIEW_ENABLED=true
 
-# Mantener ESTRICTAMENTE DESHABILITADO todo lo externo / escrituras / publicación / stock / pedidos
+# Mantener ESTRICTAMENTE DESHABILITADO todo lo externo / Groq / ML / publicación / stock / pedidos
 AUTOPARTES_MELI_AI_ENABLED=false
 AUTOPARTES_MELI_AI_KILL_SWITCH=true
 AUTOPARTES_MELI_CATEGORIES_ENABLED=false
@@ -85,23 +62,37 @@ AUTOPARTES_MELI_ORDERS_PROCESSING_ENABLED=false
 
 ---
 
-## 5. Comandos para Plesk (`/var/www/vhosts/mrpoolhmo.com/httpdocs`) — NO ejecutados
+## 4. Comandos propuestos para Plesk (`/var/www/vhosts/mrpoolhmo.com/httpdocs`) — NO ejecutados
 
-### A. Preflight de solo lectura (cero escrituras, sin imprimir secretos)
+### A. Preflight definitivo de solo lectura (cero escrituras, sin imprimir secretos)
 
 ```bash
+set -euo pipefail
 cd /var/www/vhosts/mrpoolhmo.com/httpdocs
+
+echo "=== VHOST OWNER & BINARIES ==="
+stat -c '%U:%G' /var/www/vhosts/mrpoolhmo.com/httpdocs
+PHP_BIN="$(command -v /opt/plesk/php/8.4/bin/php || command -v php8.4 || command -v php)"
+echo "PHP_BIN=$PHP_BIN"
+"$PHP_BIN" -v
+composer --version
+node -v && npm -v
+
+echo "=== GIT STATUS ==="
 git branch --show-current
 git rev-parse HEAD
 git status -s
-df -h /var/www/vhosts/mrpoolhmo.com/httpdocs /tmp
+
+echo "=== RESOURCES ==="
+df -h /var/www/vhosts/mrpoolhmo.com /tmp
 free -h
-php -v
-composer --version
-node -v && npm -v
-php artisan queue:monitor autopartes_database:autopartes || true
-php artisan schedule:list | head -n 30
-php artisan tinker --execute='
+
+echo "=== QUEUES & SCHEDULER ==="
+"$PHP_BIN" artisan queue:monitor autopartes_database:autopartes || true
+"$PHP_BIN" artisan schedule:list | head -n 30
+
+echo "=== AUTOPARTES DEDICATED DB & MIGRATIONS ==="
+"$PHP_BIN" artisan tinker --execute='
   $info = App\Support\AutopartesConnectionGuard::assertDedicatedConnectionSafe();
   echo json_encode([
     "driver" => $info["driver"],
@@ -112,92 +103,190 @@ php artisan tinker --execute='
     "version" => DB::connection("autopartes")->selectOne("SELECT VERSION() AS v")->v ?? null,
   ], JSON_PRETTY_PRINT) . PHP_EOL;
 '
-php artisan migrate:status --database=autopartes --path=database/migrations/autopartes
+"$PHP_BIN" artisan migrate:status --database=autopartes --path=database/migrations/autopartes
 ```
 
-### B. Respaldos previos obligatorios (ejecutar solo tras verificar espacio suficiente en `df -h`)
+### B. Respaldo verificable y privado (P1-03 — NO ejecutar hasta autorizar)
 
 ```bash
-export BACKUP_DIR="/var/www/vhosts/mrpoolhmo.com/private/backups/autopartes_f6a_$(date +%Y%m%d_%H%M%S)"
-mkdir -p "$BACKUP_DIR"
-cd /var/www/vhosts/mrpoolhmo.com/httpdocs
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
 
-# 1. Registrar SHA productivo anterior y manifest de archivos modificados localmente
-git rev-parse HEAD > "$BACKUP_DIR/previous_prod_sha.txt"
-git status --porcelain > "$BACKUP_DIR/previous_git_status.txt"
-cp config/autopartes.php "$BACKUP_DIR/autopartes.config.php.bak"
+APP_DIR="/var/www/vhosts/mrpoolhmo.com/httpdocs"
+PHP_BIN="${PHP_BIN:-$(command -v /opt/plesk/php/8.4/bin/php || command -v php8.4 || command -v php)}"
+DUMP_BIN="$(command -v mariadb-dump || command -v mysqldump)"
+BACKUP_ROOT="/var/www/vhosts/mrpoolhmo.com/private/backups"
+BACKUP_DIR="${BACKUP_ROOT}/autopartes_f6a_$(date +%Y%m%d_%H%M%S)"
 
-# 2. Respaldo lógico de la base dedicada de autopartes (leyendo credenciales desde .env sin imprimirlas)
-php -r '
+# 1. Verificar espacio libre mínimo (al menos 1 GB disponible)
+AVAIL_KB="$(df -Pk /var/www/vhosts/mrpoolhmo.com | awk 'NR==2 {print $4}')"
+if [ "${AVAIL_KB}" -lt 1048576 ]; then
+  echo "ERROR: Espacio insuficiente en disco (${AVAIL_KB} KB disponibles; mínimo requerido 1048576 KB)." >&2
+  exit 1
+fi
+
+mkdir -p "${BACKUP_DIR}"
+chmod 700 "${BACKUP_ROOT}" "${BACKUP_DIR}"
+cd "${APP_DIR}"
+
+# 2. Preservar SHA productivo, cambios locales legítimos y .env en privado
+git rev-parse HEAD > "${BACKUP_DIR}/previous_prod_sha.txt"
+git status --porcelain > "${BACKUP_DIR}/previous_git_status.txt"
+git diff > "${BACKUP_DIR}/local_tracked_changes.patch"
+git ls-files --others --exclude-standard -z | xargs -0 -r tar -czf "${BACKUP_DIR}/local_untracked_files.tar.gz"
+install -m 600 "${APP_DIR}/.env" "${BACKUP_DIR}/dot_env.bak"
+install -m 600 "${APP_DIR}/config/autopartes.php" "${BACKUP_DIR}/autopartes.config.php.bak"
+
+# 3. Respaldo de BD dedicada sin exponer credenciales en argumentos de proceso ni consola
+DEFAULTS_FILE="$(mktemp "${BACKUP_DIR}/.my_cnf_XXXXXX")"
+chmod 600 "${DEFAULTS_FILE}"
+trap 'rm -f "${DEFAULTS_FILE}"' EXIT
+
+"$PHP_BIN" -r '
   require "vendor/autoload.php";
   $app = require "bootstrap/app.php";
   $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
   $c = config("database.connections.autopartes");
-  $out = getenv("BACKUP_DIR") . "/autopartes_db.sql.gz";
-  $cmd = sprintf(
-    "MYSQL_PWD=%s mysqldump --single-transaction --routines --triggers -h %s -P %s -u %s %s | gzip > %s",
-    escapeshellarg($c["password"]),
-    escapeshellarg($c["host"]),
-    escapeshellarg((string)$c["port"]),
-    escapeshellarg($c["username"]),
-    escapeshellarg($c["database"]),
-    escapeshellarg($out)
-  );
-  passthru($cmd, $rc);
-  exit($rc);
-'
-ls -lh "$BACKUP_DIR"
+  $ini = "[client]\n"
+    . "host=" . $c["host"] . "\n"
+    . "port=" . $c["port"] . "\n"
+    . "user=" . $c["username"] . "\n"
+    . "password=\"" . addcslashes((string) $c["password"], "\\\"") . "\"\n";
+  file_put_contents($argv[1], $ini);
+  echo $c["database"];
+' "${DEFAULTS_FILE}" > "${BACKUP_DIR}/autopartes_db_name.txt"
+
+AUTO_DB="$(cat "${BACKUP_DIR}/autopartes_db_name.txt")"
+DUMP_OUT="${BACKUP_DIR}/autopartes_db.sql.gz"
+
+"${DUMP_BIN}" --defaults-extra-file="${DEFAULTS_FILE}" \
+  --single-transaction --routines --triggers "${AUTO_DB}" \
+  | gzip -c > "${DUMP_OUT}"
+PIPE_RC=("${PIPESTATUS[@]}")
+if [ "${PIPE_RC[0]}" -ne 0 ] || [ "${PIPE_RC[1]}" -ne 0 ]; then
+  echo "ERROR: Falló el respaldo (${DUMP_BIN} rc=${PIPE_RC[0]}, gzip rc=${PIPE_RC[1]})." >&2
+  exit 1
+fi
+
+# 4. Verificar integridad: archivo no vacío, gzip -t y SHA-256
+test -s "${DUMP_OUT}"
+gzip -t "${DUMP_OUT}"
+(cd "${BACKUP_DIR}" && sha256sum autopartes_db.sql.gz dot_env.bak previous_prod_sha.txt local_tracked_changes.patch > SHA256SUMS.txt)
+chmod 600 "${DUMP_OUT}" "${BACKUP_DIR}/SHA256SUMS.txt"
+echo "RESPALDO VERIFICADO OK EN: ${BACKUP_DIR}"
 ```
 
-### C. Despliegue controlado posterior mediante GitHub (NO ejecutar hasta aprobar merge)
+### C. Despliegue controlado fijado al SHA exacto autorizado (P1-04 — NO ejecutar hasta aprobar merge)
 
-> **Prohibido** usar `git reset --hard`, `git clean -fd` o reiniciar colas indiscriminadamente.
+> Reemplazar `<AUTHORIZED_MERGE_SHA>` y `<VHOST_USER>` con el SHA exacto del merge aprobado del PR #25 y el usuario propietario verificado en el preflight. **Prohibido** usar `git reset --hard` o `git clean`.
 
 ```bash
-cd /var/www/vhosts/mrpoolhmo.com/httpdocs
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_DIR="/var/www/vhosts/mrpoolhmo.com/httpdocs"
+AUTHORIZED_SHA="<AUTHORIZED_MERGE_SHA>"
+VHOST_USER="<VHOST_USER>"
+PHP_BIN="/opt/plesk/php/8.4/bin/php"
+
+if [ "$(id -un)" != "${VHOST_USER}" ]; then
+  echo "ERROR: Ejecutar exclusivamente como usuario propietario del vhost (${VHOST_USER})." >&2
+  exit 1
+fi
+test -x "${PHP_BIN}"
+
+cd "${APP_DIR}"
 git fetch origin deploy/autopartes-hmo-r6
-# Verificar que el commit objetivo coincide exactamente con el SHA aprobado tras merge del PR #25:
-git log --oneline HEAD..origin/deploy/autopartes-hmo-r6
 
-# Fast-forward seguro preservando cualquier archivo local no rastreado:
-git merge --ff-only origin/deploy/autopartes-hmo-r6
+REMOTE_SHA="$(git rev-parse origin/deploy/autopartes-hmo-r6)"
+if [ "${REMOTE_SHA}" != "${AUTHORIZED_SHA}" ]; then
+  echo "ERROR: origin/deploy/autopartes-hmo-r6 (${REMOTE_SHA}) no coincide con AUTHORIZED_SHA (${AUTHORIZED_SHA}). Abortando." >&2
+  exit 1
+fi
 
-# Ejecutar composer install SOLO si cambió composer.lock (en este PR NO cambió composer.lock):
-# composer install --no-dev --optimize-autoloader --no-interaction
+if ! git merge-base --is-ancestor HEAD "${AUTHORIZED_SHA}"; then
+  echo "ERROR: HEAD actual no es ancestro de ${AUTHORIZED_SHA}. Abortando para no perder commits locales." >&2
+  exit 1
+fi
 
-# Migraciones aditivas dedicadas 000007..000012 (exclusivamente sobre conexión autopartes):
-php artisan migrate --database=autopartes --path=database/migrations/autopartes --force
+# Detectar cambios locales rastreados que puedan colisionar (nunca descartarlos)
+CHANGED_LOCAL="$(git diff --name-only)"
+if [ -n "${CHANGED_LOCAL}" ]; then
+  INCOMING="$(git diff --name-only HEAD "${AUTHORIZED_SHA}")"
+  OVERLAP="$(comm -12 <(printf '%s\n' "${CHANGED_LOCAL}" | sort) <(printf '%s\n' "${INCOMING}" | sort) || true)"
+  if [ -n "${OVERLAP}" ]; then
+    echo "ERROR: Cambios locales colisionan con archivos entrantes:" >&2
+    echo "${OVERLAP}" >&2
+    exit 1
+  fi
+fi
 
-# Compilar frontend con el usuario propietario del vhost:
+# Verificar que las banderas externas estén en false ANTES de activar el código nuevo
+"${PHP_BIN}" artisan tinker --execute='
+  $mustBeFalse = [
+    "autopartes.meli.ai_enabled",
+    "autopartes.meli.categories_enabled",
+    "autopartes.meli.media_external_fetch_enabled",
+    "autopartes.meli.media_upload_enabled",
+    "autopartes.meli.meli_writes_enabled",
+    "autopartes.meli.publish_enabled",
+    "autopartes.meli.bulk_publish_enabled",
+    "autopartes.meli.stock_sync_enabled",
+    "autopartes.meli.orders_processing_enabled",
+  ];
+  foreach ($mustBeFalse as $k) {
+    if ((bool) config($k, false)) {
+      fwrite(STDERR, "ERROR: La bandera externa {$k} debe ser false antes de desplegar.\n");
+      exit(1);
+    }
+  }
+  echo "EXTERNAL_FLAGS_SAFE_OK\n";
+'
+
+# Fast-forward fijado al SHA exacto autorizado
+git merge --ff-only "${AUTHORIZED_SHA}"
+
+# Migraciones aditivas exclusivamente sobre la conexión dedicada autopartes
+"${PHP_BIN}" artisan migrate --database=autopartes --path=database/migrations/autopartes --force
+
+# Compilar frontend con el usuario propietario del vhost
 npm ci --prefer-offline && npm run build
 
-# Regenerar únicamente cachés necesarias:
-php artisan config:clear
-php artisan route:clear
-php artisan view:clear
-php artisan config:cache
-php artisan route:cache
+# Regenerar únicamente cachés necesarias
+"${PHP_BIN}" artisan config:clear
+"${PHP_BIN}" artisan route:clear
+"${PHP_BIN}" artisan view:clear
+"${PHP_BIN}" artisan config:cache
+"${PHP_BIN}" artisan route:cache
 
-# Verificación HTTP básica:
 curl -sS -o /dev/null -w "HTTP %{http_code}\n" https://mrpoolhmo.com/
 ```
 
 ---
 
-## 6. Comandos idempotentes propuestos de permisos mínimos (NO ejecutados)
+## 5. Permisos mínimos corregidos para preparación comercial local (P1-01 — NO ejecutados)
 
-Permisos verificados en `App\Services\Autopartes\BranchCatalogAccess`. Se conceden **únicamente** los permisos de preparación comercial local (SIN `MELI_PUBLISH`, `MELI_PUBLISH_BULK`, `MELI_QUOTA_MANAGE`, `MELI_PUBLICATIONS_MANAGE` ni `MELI_RECONCILE`):
+### A. Permisos mínimos obligatorios para preparación local y ChatGPT Bridge (sin Groq)
+Incluye `MELI_AI_RUN` (requerido por `MeliAiController::exportChatGpt` y el botón `Exportar a ChatGPT` del panel), mientras `AUTOPARTES_MELI_AI_ENABLED=false` y `AUTOPARTES_MELI_AI_KILL_SWITCH=true` impiden cualquier uso de Groq:
+
+- `automotive.meli.view` (`BranchCatalogAccess::MELI_VIEW`)
+- `automotive.meli.edit` (`BranchCatalogAccess::MELI_EDIT`)
+- `automotive.meli.ai.run` (`BranchCatalogAccess::MELI_AI_RUN`)
+- `automotive.meli.media.view` (`BranchCatalogAccess::MELI_MEDIA_VIEW`)
+- `automotive.meli.media.manage` (`BranchCatalogAccess::MELI_MEDIA_MANAGE`)
+- `automotive.meli.preview` (`BranchCatalogAccess::MELI_PREVIEW`)
+
+### B. Permisos independientes de aprobación (NO incluidos en el conjunto mínimo; conceder solo a quien tenga autoridad de aprobación)
+- `automotive.meli.approve` (`BranchCatalogAccess::MELI_APPROVE`) — aprobación comercial de ficha y precio de canal ML.
+- `automotive.meli.media.approve` (`BranchCatalogAccess::MELI_MEDIA_APPROVE`) — aprobación de derechos/identidad de fotografías.
+
+### C. Permisos expresamente EXCLUIDOS en el lanzamiento local
+- `MELI_MEDIA_UPLOAD`, `MELI_VALIDATE`, `MELI_PUBLISH`, `MELI_PUBLISH_BULK`, `MELI_PAUSE`, `MELI_PUBLICATIONS_MANAGE`, `MELI_RECONCILE`, `MELI_QUOTA_MANAGE`.
 
 ```bash
-# 1. Identificar membresías activas de sucursal HMO (solo lectura)
-php artisan tinker --execute='
-  $hmo = App\Models\AutomotiveBranch::where("code", "HMO")->firstOrFail();
-  App\Models\AutomotiveBranchMembership::where("branch_id", $hmo->id)->where("is_active", true)->get()
-    ->each(fn($m) => echo "membership_id={$m->id} user_id={$m->user_id}\n");
-'
-
-# 2. Conceder permisos mínimos de preparación comercial a un USER_ID específico (idempotente; reemplazar TARGET_USER_ID)
-php artisan tinker --execute='
+# Comando idempotente propuesto (reemplazar TARGET_USER_ID; NO ejecutar todavía)
+/opt/plesk/php/8.4/bin/php artisan tinker --execute='
   $userId = TARGET_USER_ID;
   $hmo = App\Models\AutomotiveBranch::where("code", "HMO")->firstOrFail();
   $membership = App\Models\AutomotiveBranchMembership::where("branch_id", $hmo->id)
@@ -205,6 +294,7 @@ php artisan tinker --execute='
   $caps = [
     App\Services\Autopartes\BranchCatalogAccess::MELI_VIEW,
     App\Services\Autopartes\BranchCatalogAccess::MELI_EDIT,
+    App\Services\Autopartes\BranchCatalogAccess::MELI_AI_RUN,
     App\Services\Autopartes\BranchCatalogAccess::MELI_MEDIA_VIEW,
     App\Services\Autopartes\BranchCatalogAccess::MELI_MEDIA_MANAGE,
     App\Services\Autopartes\BranchCatalogAccess::MELI_PREVIEW,
@@ -215,39 +305,13 @@ php artisan tinker --execute='
       "capability" => $cap,
     ]);
   }
-  echo "OK: permisos mínimos de preparación local concedidos a user_id={$userId}\n";
+  echo "OK: permisos mínimos de preparación local (incluyendo ChatGPT Bridge) concedidos a user_id={$userId}\n";
 '
 ```
 
 ---
 
-## 7. Primera prueba comercial tras autorización (sin reservas ni publicaciones aún)
+## 6. Plan de rollback no destructivo y emergencia
 
-1. Abrir `/autopartes/HMO/mercado-libre` y seleccionar cuenta ML autorizada.
-2. Filtrar existencias disponibles y seleccionar `PH5536` (candidato principal, 62 físicas), `PH5526` (18 físicas) y `R-836` (28 físicas).
-3. Exportar mediante **ChatGPT Bridge v2.0** desde el panel (genera `batch_token` e `automotive_part_id` reales del entorno; sin costos internos ni credenciales).
-4. Investigar fichas con ChatGPT Plus (`$0.00 USD`), importar resultados y revisar campo por campo en la vista de diferencias.
-5. **Requisito para la futura primera publicación real (1 sola unidad de `PH5536`):** verificar previamente identidad/marca, condición física, categoría MLM, atributos obligatorios, fotografías autorizadas, peso/dimensiones, precio canal ML aprobado, cuenta seleccionada, stock disponible, procesamiento efectivo de pedidos y mecanismo de pausa/recuperación.
-
----
-
-## 8. Plan de rollback no destructivo y emergencia
-
-### Caso A — Rollback del lanzamiento local (0 publicaciones activas)
-1. En `.env`, establecer `AUTOPARTES_MELI_ENABLED=false` y `AUTOPARTES_MELI_ALLOW_LOCAL_PREP_WHEN_EXTERNAL_BLOCKED=false`.
-2. Ejecutar `php artisan config:clear && php artisan config:cache`.
-3. Conservar todas las tablas `000007`..`000012` y borradores creados (**nunca ejecutar `migrate:rollback` destructivo**).
-
-### Caso B — Emergencia futura (cuando existan publicaciones activas)
-1. Bloquear nuevas exposiciones: `AUTOPARTES_MELI_PUBLISH_ENABLED=false`, `AUTOPARTES_MELI_BULK_PUBLISH_ENABLED=false`, `AUTOPARTES_MELI_STOCK_SYNC_ALLOW_REMOTE_INCREASE=false`.
-2. **Mantener activos** `AUTOPARTES_MELI_WRITES_ENABLED=true` (solo para pausar) y `AUTOPARTES_MELI_ORDERS_PROCESSING_ENABLED=true` mientras existan publicaciones activas o ventas pendientes de sincronizar.
-3. Confirmar pausa remota (`status=paused`) en todas las publicaciones activas y conciliar fallos/pedidos pendientes (`php artisan autopartes:meli-recover-orders`).
-4. Conservar reservas y auditoría hasta cerrar toda discrepancia; solo al llegar a 0 compromisos pendientes apagar `AUTOPARTES_MELI_WRITES_ENABLED=false` y `AUTOPARTES_MELI_ENABLED=false`.
-
----
-
-## 9. Bloqueos pendientes
-
-1. Revisión independiente y aprobación humana del **PR #25** (`https://github.com/UlisesGianini32/api-llantas/pull/25`).
-2. Ejecución autorizada del preflight de solo lectura (Sección 5.A) y respaldos (Sección 5.B) en Plesk.
-3. Autorización explícita posterior para ejecutar el merge, despliegue local (Etapa 1) y concesión de permisos mínimos al usuario HMO.
+- **Lanzamiento local (0 publicaciones activas):** establecer `AUTOPARTES_MELI_ENABLED=false` y `AUTOPARTES_MELI_ALLOW_LOCAL_PREP_WHEN_EXTERNAL_BLOCKED=false` en `.env`, ejecutar `config:clear && config:cache`, conservar intactas las tablas `000007`..`000012` (nunca `migrate:rollback` destructivo).
+- **Emergencia futura (con publicaciones activas):** bloquear primero nuevas publicaciones e incrementos (`AUTOPARTES_MELI_PUBLISH_ENABLED=false`, `AUTOPARTES_MELI_BULK_PUBLISH_ENABLED=false`, `AUTOPARTES_MELI_STOCK_SYNC_ALLOW_REMOTE_INCREASE=false`), mantener `AUTOPARTES_MELI_WRITES_ENABLED=true` (solo para pausar) y `AUTOPARTES_MELI_ORDERS_PROCESSING_ENABLED=true` hasta pausar remotamente y conciliar todos los compromisos pendientes.

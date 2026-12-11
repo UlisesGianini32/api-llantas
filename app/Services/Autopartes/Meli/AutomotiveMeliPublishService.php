@@ -273,7 +273,9 @@ class AutomotiveMeliPublishService
         ?string $idempotencyKey = null,
     ): AutomotiveMeliPublication {
         AutopartesConnectionGuard::assertDedicatedConnectionSafe();
-        if (! (bool) config('autopartes.meli.meli_writes_enabled', false) || ! (bool) config('autopartes.meli.publish_enabled', false)) {
+        if ((bool) config('autopartes.block_external_channels', false)
+            || ! (bool) config('autopartes.meli.meli_writes_enabled', false)
+            || ! (bool) config('autopartes.meli.publish_enabled', false)) {
             abort(403, 'La publicación real en Mercado Libre está deshabilitada por banderas de seguridad.');
         }
 
@@ -507,6 +509,9 @@ class AutomotiveMeliPublishService
         bool $confirmReleaseAfterWindow = false,
     ): AutomotiveMeliPublication {
         AutopartesConnectionGuard::assertDedicatedConnectionSafe();
+        if ((bool) config('autopartes.block_external_channels', false)) {
+            abort(403, 'La reconciliación externa contra Mercado Libre está bloqueada por AUTOPARTES_BLOCK_EXTERNAL_CHANNELS.');
+        }
         if ((int) $publication->branch_id !== (int) $branch->getKey() || (int) $publication->meli_account_id !== (int) $account->getKey()) {
             abort(403, 'La publicación no pertenece a la sucursal o cuenta indicada.');
         }

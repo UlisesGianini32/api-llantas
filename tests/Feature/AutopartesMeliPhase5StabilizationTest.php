@@ -847,6 +847,137 @@ class AutopartesMeliPhase5StabilizationTest extends TestCase
         $this->assertFalse($flags['active_quota_reduction_enabled']);
     }
 
+    public function test_p1_01_and_p1_02_local_prep_and_chatgpt_bridge_work_with_zero_external_http(): void
+    {
+        // Configuración exacta del lanzamiento inicial local (Fase 6A)
+        config()->set('autopartes.block_external_channels', true);
+        config()->set('autopartes.meli.enabled', true);
+        config()->set('autopartes.meli.allow_local_prep_when_external_blocked', true);
+        config()->set('autopartes.meli.chatgpt_bridge_enabled', true);
+        config()->set('autopartes.meli.media_manager_enabled', true);
+        config()->set('autopartes.meli.publish_preview_enabled', true);
+        config()->set('autopartes.meli.ai_enabled', false);
+        config()->set('autopartes.meli.ai_kill_switch', true);
+        config()->set('autopartes.meli.categories_enabled', false);
+        config()->set('autopartes.meli.media_external_fetch_enabled', false);
+        config()->set('autopartes.meli.media_upload_enabled', false);
+        config()->set('autopartes.meli.meli_writes_enabled', false);
+        config()->set('autopartes.meli.publish_enabled', false);
+        config()->set('autopartes.meli.stock_sync_enabled', false);
+        config()->set('autopartes.meli.orders_processing_enabled', false);
+
+        // CERO solicitudes HTTP externas permitidas en todo este flujo
+        Http::fake();
+        Http::preventStrayRequests();
+
+        AutomotiveInventoryBalance::create([
+            'branch_id' => $this->hmo->id,
+            'automotive_part_id' => $this->ph5536->id,
+            'automotive_location_id' => $this->loc1->id,
+            'physical_quantity' => 62,
+            'reserved_quantity' => 0,
+        ]);
+
+        // P1-01: Operador con permisos mínimos de preparación local (incluyendo MELI_AI_RUN, SIN publish/quota/approve)
+        $localPrepUser = User::factory()->withoutTwoFactor()->create([
+            'role' => User::ROLE_BRANCH_RESTRICTED,
+            'name' => 'Operador Prep Local',
+        ]);
+        $this->grantCapabilities($localPrepUser, $this->hmo, [
+            BranchCatalogAccess::MELI_VIEW,
+            BranchCatalogAccess::MELI_EDIT,
+            BranchCatalogAccess::MELI_AI_RUN,
+            BranchCatalogAccess::MELI_MEDIA_VIEW,
+            BranchCatalogAccess::MELI_MEDIA_MANAGE,
+            BranchCatalogAccess::MELI_PREVIEW,
+        ]);
+
+        $localAccount = MeliAccount::create([
+            'user_id' => $localPrepUser->id,
+            'meli_user_id' => '7009999',
+            'nickname' => 'HMO_PREP_LOCAL',
+            'access_token' => 'token-local',
+            'expires_at' => now()->addHours(4),
+        ]);
+
+        // 1. P1-01: Exportar e importar mediante ChatGPT Bridge funciona CON Groq deshabilitado y SIN HTTP
+        $exportRes = $this->actingAs($localPrepUser)
+            ->postJson('/autopartes/HMO/mercado-libre/chatgpt/exportar', [
+                'part_ids' => [$this->ph5536->id],
+                'meli_account_id' => $localAccount->id,
+            ])
+            ->assertOk();
+
+        $batchToken = (string) $exportRes->json('export.batch_token');
+        $this->assertNotEmpty($batchToken);
+
+        $importPayload = [
+            'contract_version' => '2.0',
+            'batch_token' => $batchToken,
+            'branch_code' => 'HMO',
+            'items' => [[
+                'automotive_part_id' => $this->ph5536->id,
+                'code' => 'PH5536',
+                'commercial_title' => 'Filtro de Aceite PH5536 Propuesto',
+                'commercial_description' => 'Descripción técnica de investigación ChatGPT Plus',
+                'candidate_brand' => 'MARCA_CANDIDATA',
+                'needs_human_review' => true,
+            ]],
+        ];
+
+        $this->actingAs($localPrepUser)
+            ->postJson('/autopartes/HMO/mercado-libre/chatgpt/importar', [
+                'meli_account_id' => $localAccount->id,
+                'format' => 'json',
+                'payload' => json_encode($importPayload),
+            ])
+            ->assertOk()
+            ->assertJsonPath('ok', true);
+
+        // 2. P1-02: Búsqueda de candidatos de fotografías omite GET externo a ML y devuelve enlaces asistidos
+        $this->actingAs($localPrepUser)
+            ->postJson('/autopartes/HMO/mercado-libre/fotos/buscar', [
+                'part_ids' => [$this->ph5536->id],
+                'meli_account_id' => $localAccount->id,
+            ])
+            ->assertOk()
+            ->assertJsonPath('results.0.exact_matches', 0)
+            ->assertJsonStructure(['results' => [['assisted_search_links']]]);
+
+        // 3. Vista previa local funciona sin HTTP
+        $this->actingAs($localPrepUser)
+            ->postJson("/autopartes/HMO/mercado-libre/{$this->ph5536->id}/vista-previa", [
+                'meli_account_id' => $localAccount->id,
+                'quantity' => 1,
+            ])
+            ->assertOk()
+            ->assertJsonPath('preview.validation_mode', 'local_preview_only');
+
+        // 4. Endpoints externos (Groq, categorías ML, publicación, aprobación comercial sin permiso) siguen BLOQUEADOS
+        $this->actingAs($localPrepUser)
+            ->postJson('/autopartes/HMO/mercado-libre/ia/preparar', [
+                'part_ids' => [$this->ph5536->id],
+                'meli_account_id' => $localAccount->id,
+            ])
+            ->assertNotFound();
+
+        $this->actingAs($localPrepUser)
+            ->postJson('/autopartes/HMO/mercado-libre/categorias/predecir', [
+                'part_ids' => [$this->ph5536->id],
+                'meli_account_id' => $localAccount->id,
+            ])
+            ->assertNotFound();
+
+        $this->actingAs($localPrepUser)
+            ->postJson("/autopartes/HMO/mercado-libre/{$this->ph5536->id}/aprobar", [
+                'meli_account_id' => $localAccount->id,
+            ])
+            ->assertForbidden();
+
+        // Comprobación final irrefutable: CERO solicitudes HTTP externas enviadas
+        Http::assertNothingSent();
+    }
+
     private function preparePublishablePart(AutomotivePart $part, string $channelPriceMxn, bool $conditionVerified = true): AutomotiveMeliDraft
     {
         AutomotivePartBranchSetting::create([

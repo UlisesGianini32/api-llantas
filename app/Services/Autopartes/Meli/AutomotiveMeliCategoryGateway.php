@@ -51,6 +51,9 @@ class AutomotiveMeliCategoryGateway
         ?string $manualCategoryId = null,
     ): array {
         AutopartesConnectionGuard::assertDedicatedConnectionSafe();
+        if ((bool) config('autopartes.block_external_channels', false)) {
+            abort(403, 'Las consultas externas a Mercado Libre están bloqueadas por AUTOPARTES_BLOCK_EXTERNAL_CHANNELS.');
+        }
         $this->assertAuthorizedAccount($actor, $account);
 
         $accountScope = (int) $account->getKey();

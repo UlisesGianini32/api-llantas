@@ -30,7 +30,7 @@ class MeliAiController extends Controller
 
     public function enrichBatch(Request $request, AutomotiveBranch $branch): JsonResponse
     {
-        abort_unless($this->meliCatalog->isEnabled(), 404);
+        abort_unless($this->meliCatalog->isExternalChannelAllowed(), 404);
         abort_unless((bool) config('autopartes.meli.ai_enabled', false), 404);
         abort_if((bool) config('autopartes.meli.ai_kill_switch', false), 503, 'Kill switch de IA activo.');
 
@@ -57,7 +57,7 @@ class MeliAiController extends Controller
 
     public function categorizeBatch(Request $request, AutomotiveBranch $branch): JsonResponse
     {
-        abort_unless($this->meliCatalog->isEnabled(), 404);
+        abort_unless($this->meliCatalog->isExternalChannelAllowed(), 404);
         abort_unless((bool) config('autopartes.meli.categories_enabled', false), 404);
 
         $user = $request->user();

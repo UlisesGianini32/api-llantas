@@ -75,8 +75,8 @@ class AutomotiveMeliMediaService
         $exactCount = 0;
         $unconfirmedCount = 0;
 
-        // Prioridad A: Catálogo oficial Mercado Libre (solo GET; exige coincidencia exacta de MPN o GTIN)
-        if ($account !== null && ($mpn !== '' || $verifiedGtin !== '')) {
+        // Prioridad A: Catálogo oficial Mercado Libre (solo GET; bloqueado si AUTOPARTES_BLOCK_EXTERNAL_CHANNELS=true)
+        if ($account !== null && ($mpn !== '' || $verifiedGtin !== '') && ! (bool) config('autopartes.block_external_channels', false)) {
             $query = trim(implode(' ', array_filter([$brandOrCandidate, $mpn !== '' ? $mpn : $verifiedGtin])));
             $catalogItems = $this->queryMeliCatalogProducts($account, $query);
 
@@ -302,7 +302,8 @@ class AutomotiveMeliMediaService
             abort(403, 'No tiene acceso autorizado a la cuenta de Mercado Libre seleccionada.');
         }
 
-        if (! (bool) config('autopartes.meli.media_upload_enabled', false)) {
+        if ((bool) config('autopartes.block_external_channels', false)
+            || ! (bool) config('autopartes.meli.media_upload_enabled', false)) {
             abort(403, 'La carga real de fotografías a Mercado Libre está deshabilitada por bandera de seguridad.');
         }
 

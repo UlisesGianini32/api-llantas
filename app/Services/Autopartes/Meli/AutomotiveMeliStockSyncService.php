@@ -38,6 +38,9 @@ class AutomotiveMeliStockSyncService
         bool $dryRun = false,
     ): array {
         AutopartesConnectionGuard::assertDedicatedConnectionSafe();
+        if ((bool) config('autopartes.block_external_channels', false)) {
+            abort(403, 'La sincronización externa de stock está bloqueada por AUTOPARTES_BLOCK_EXTERNAL_CHANNELS.');
+        }
         if (! $this->accountAccess->hasAccess($actor, $account)) {
             abort(403, 'No tiene acceso autorizado a la cuenta de Mercado Libre seleccionada.');
         }
