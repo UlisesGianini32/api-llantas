@@ -128,11 +128,15 @@ class MeliAccountApiClient
         $message = $lastResponse === null
             ? 'No fue posible conectar con Mercado Libre.'
             : $this->responseMessage($lastResponse);
+        $rawBody = $lastResponse !== null ? $this->sanitizeMessage((string) $lastResponse->body()) : null;
+        $retryAfterSeconds = $lastResponse !== null ? $this->parseRetryAfterSeconds($lastResponse) : null;
 
         throw new MeliApiRequestException(
             "Mercado Libre HTTP {$status}: {$message}",
             $status,
             $lastException,
+            $rawBody,
+            $retryAfterSeconds,
         );
     }
 
@@ -178,19 +182,32 @@ class MeliAccountApiClient
     private function retryDelaySeconds(Response $response, int $attempt): int
     {
         if ($response->status() === 429) {
-            $retryAfter = trim((string) $response->header('Retry-After'));
-
-            if (ctype_digit($retryAfter)) {
-                return min(60, max(0, (int) $retryAfter));
-            }
-
-            $retryAt = $retryAfter !== '' ? strtotime($retryAfter) : false;
-            if ($retryAt !== false) {
-                return min(60, max(0, $retryAt - time()));
+            $retryAfter = $this->parseRetryAfterSeconds($response);
+            if ($retryAfter !== null) {
+                return min(60, max(0, $retryAfter));
             }
         }
 
         return $this->backoffSeconds($attempt);
+    }
+
+    private function parseRetryAfterSeconds(Response $response): ?int
+    {
+        $retryAfter = trim((string) $response->header('Retry-After'));
+        if ($retryAfter === '') {
+            return null;
+        }
+
+        if (ctype_digit($retryAfter)) {
+            return max(0, (int) $retryAfter);
+        }
+
+        $retryAt = strtotime($retryAfter);
+        if ($retryAt !== false) {
+            return max(0, $retryAt - time());
+        }
+
+        return null;
     }
 
     private function backoffSeconds(int $attempt): int
