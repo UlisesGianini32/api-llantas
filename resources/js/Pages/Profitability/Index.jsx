@@ -986,7 +986,7 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                     </div>
 
                     <div className="mt-5 flex items-center justify-between border-t border-slate-100 pt-4 dark:border-neutral-800 print:hidden">
-                        <Pagination links={orders.links} />
+                        <Pagination links={orders.links} only={['orders', 'filters']} />
                     </div>
                 </div>
 
@@ -1097,7 +1097,7 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                     router.get('/rentabilidad-comisiones', {
                                         period, from, to, channel, status, account_id: accountId, search,
                                         return_status: val, return_search: returnSearch, tab: 'devoluciones',
-                                    }, { preserveState: true, preserveScroll: true })
+                                    }, { preserveState: true, preserveScroll: true, only: ['returnsSection', 'filters'] })
                                 }}
                                 className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs dark:border-neutral-700 dark:bg-neutral-800"
                             >
@@ -1116,7 +1116,7 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                         router.get('/rentabilidad-comisiones', {
                                             period, from, to, channel, status, account_id: accountId, search,
                                             return_status: returnStatus, return_search: returnSearch, tab: 'devoluciones',
-                                        }, { preserveState: true, preserveScroll: true })
+                                        }, { preserveState: true, preserveScroll: true, only: ['returnsSection', 'filters'] })
                                     }
                                 }}
                                 className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs dark:border-neutral-700 dark:bg-neutral-800"
@@ -1402,7 +1402,7 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                     router.get('/rentabilidad-comisiones', {
                                         period, from, to, channel, status, account_id: accountId, search,
                                         close_period: val, tab: 'cierres',
-                                    }, { preserveState: true, preserveScroll: true })
+                                    }, { preserveState: true, preserveScroll: true, only: ['monthlyClosesSection', 'filters'] })
                                 }}
                                 className="rounded-lg border border-slate-300 px-2.5 py-1.5 dark:border-neutral-700 dark:bg-neutral-800"
                             />

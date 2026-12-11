@@ -6,10 +6,14 @@ use App\Models\FinancialSourceEvent;
 use App\Models\MeliOrder;
 use App\Models\ReturnCaseMovement;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 class AccountingPeriodSummaryService
 {
+    /** @var array<string, bool> */
+    private array $tableExistsCache = [];
+
     /**
      * Consulta de solo lectura de movimientos por periodo contable (YYYY-MM) vs mes de venta.
      * Prepara la estructura base para futuros cierres mensuales sin habilitar cierres ni pagos todavía.
@@ -21,17 +25,44 @@ class AccountingPeriodSummaryService
         $start = Carbon::createFromFormat('Y-m', $periodYm)->startOfMonth();
         $end = $start->copy()->endOfMonth();
 
-        // 1. Ventas originadas durante el mes
-        $salesQuery = MeliOrder::query()
+        // 1. Ventas originadas durante el mes (extracción ligera de $.total_amount sin hidratar miles de JSON completos)
+        $originatedCount = 0;
+        $originatedGrossCents = 0;
+        $salesQuery = DB::table('meli_orders')
             ->whereBetween('created_at', [$start, $end]);
         if ($accountId !== null) {
             $salesQuery->where('meli_account_id', $accountId);
         }
-        $originatedOrders = $salesQuery->get(['id', 'order_id', 'meli_account_id', 'raw', 'created_at']);
-        $originatedGrossCents = 0;
-        foreach ($originatedOrders as $o) {
-            $raw = is_array($o->raw) ? $o->raw : [];
-            $originatedGrossCents += (int) round(((float) ($raw['total_amount'] ?? 0.0)) * 100);
+
+        try {
+            $rows = $salesQuery
+                ->selectRaw("JSON_EXTRACT(raw, '$.total_amount') as total_amount_json")
+                ->cursor();
+
+            foreach ($rows as $row) {
+                $originatedCount++;
+                $val = $row->total_amount_json;
+                if (is_string($val)) {
+                    $val = trim($val, "\" \t\n\r\0\x0B");
+                }
+                if (is_numeric($val)) {
+                    $originatedGrossCents += (int) round(((float) $val) * 100);
+                }
+            }
+        } catch (\Throwable) {
+            $originatedCount = 0;
+            $originatedGrossCents = 0;
+            $fallbackQuery = MeliOrder::query()->whereBetween('created_at', [$start, $end]);
+            if ($accountId !== null) {
+                $fallbackQuery->where('meli_account_id', $accountId);
+            }
+            $fallbackQuery->orderBy('id')->chunkById(250, function ($chunk) use (&$originatedCount, &$originatedGrossCents): void {
+                foreach ($chunk as $o) {
+                    $originatedCount++;
+                    $raw = is_array($o->raw) ? $o->raw : [];
+                    $originatedGrossCents += (int) round(((float) ($raw['total_amount'] ?? 0.0)) * 100);
+                }
+            });
         }
 
         // 2. Ajustes contabilizados durante el mes (bonificaciones y reembolsos fiscales del ledger)
@@ -40,7 +71,7 @@ class AccountingPeriodSummaryService
         $priorSalesBonusesCount = 0;
         $priorSalesBonusOrderIds = [];
 
-        if (Schema::hasTable('financial_source_events')) {
+        if ($this->hasTable('financial_source_events')) {
             $eventsQuery = FinancialSourceEvent::query()
                 ->with('order:id,order_id,created_at,raw')
                 ->where('source', FinancialSourceEvent::SOURCE_ML_BILLING)
@@ -71,7 +102,7 @@ class AccountingPeriodSummaryService
         $subsequentProviderRecoveriesCents = 0;
         $subsequentProviderRecoveriesCount = 0;
 
-        if (Schema::hasTable('return_case_movements')) {
+        if ($this->hasTable('return_case_movements')) {
             $movQuery = ReturnCaseMovement::query()
                 ->with('returnCase.order:id,order_id,created_at,raw')
                 ->whereIn('movement_type', [
@@ -111,7 +142,7 @@ class AccountingPeriodSummaryService
             'meli_account_id' => $accountId,
             'is_monthly_close_enabled' => false,
             'sales_originated_in_period' => [
-                'orders_count' => $originatedOrders->count(),
+                'orders_count' => $originatedCount,
                 'gross_sales_cents' => $originatedGrossCents,
                 'gross_sales' => round($originatedGrossCents / 100, 2),
             ],
@@ -131,6 +162,15 @@ class AccountingPeriodSummaryService
                 'amount' => round($subsequentProviderRecoveriesCents / 100, 2),
             ],
         ];
+    }
+
+    private function hasTable(string $table): bool
+    {
+        if (! array_key_exists($table, $this->tableExistsCache)) {
+            $this->tableExistsCache[$table] = Schema::hasTable($table);
+        }
+
+        return $this->tableExistsCache[$table];
     }
 
     private function resolveOrderSalePeriod(?MeliOrder $order): ?string

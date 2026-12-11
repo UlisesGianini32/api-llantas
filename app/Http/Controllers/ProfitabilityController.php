@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\MpReportImport;
 use App\Services\Profitability\MercadoPagoReportImporterService;
 use App\Services\Profitability\MonthlyCloseService;
+use App\Services\Profitability\ProfitabilityCacheService;
 use App\Services\Profitability\ProfitabilityService;
 use App\Services\Profitability\ReturnCaseService;
 use Illuminate\Http\Request;
@@ -20,6 +21,7 @@ class ProfitabilityController extends Controller
         protected ReturnCaseService $returnCaseService,
         protected MercadoPagoReportImporterService $mpImporter,
         protected MonthlyCloseService $monthlyCloseService,
+        protected ?ProfitabilityCacheService $profitabilityCache = null,
     ) {}
 
     /**
@@ -28,6 +30,7 @@ class ProfitabilityController extends Controller
      */
     public function index(Request $request): Response
     {
+        $user = $request->user();
         $filters = $request->only([
             'period',
             'from',
@@ -44,7 +47,7 @@ class ProfitabilityController extends Controller
         ]);
 
         try {
-            $summary = $this->profitabilityService->getSummary($filters);
+            $summary = $this->profitabilityService->getSummary($filters, $user);
         } catch (\Throwable $e) {
             \Illuminate\Support\Facades\Log::error('Error cargando módulo de Rentabilidad y Comisiones: '.$e->getMessage(), [
                 'trace' => $e->getTraceAsString(),
@@ -53,6 +56,7 @@ class ProfitabilityController extends Controller
             $summary = $this->profitabilityService->getEmptySummary($filters, $e->getMessage());
         }
 
+        $activeTab = $request->string('tab', 'rentabilidad')->toString();
         $returnFilters = $request->only([
             'account_id',
             'channel',
@@ -62,68 +66,89 @@ class ProfitabilityController extends Controller
             'return_search',
             'search',
         ]);
-        $user = $request->user();
-        $returnsSection = $user
+        $accountIdFilter = $request->string('account_id', 'all')->toString();
+        $mpAccountId = ctype_digit($accountIdFilter) ? (int) $accountIdFilter : null;
+        $mpImportId = $request->integer('mp_import_id');
+        $closePeriodYm = $request->string('close_period', now()->format('Y-m'))->toString();
+
+        $resolveReturns = fn (): array => $user
             ? $this->returnCaseService->listCasesForUser($user, $returnFilters)
             : ['cases' => [], 'kpis' => [], 'status_labels' => []];
 
-        $accountIdFilter = $request->string('account_id', 'all')->toString();
-        $mpAccountId = ctype_digit($accountIdFilter) ? (int) $accountIdFilter : null;
-        $mpHistory = $user ? $this->mpImporter->listImportsForUser($user, $mpAccountId) : [];
+        $resolveMercadoPago = function () use ($user, $mpAccountId, $mpImportId): array {
+            $mpHistory = $user ? $this->mpImporter->listImportsForUser($user, $mpAccountId) : [];
+            $activeMpImport = null;
 
-        $activeMpImport = null;
-        $mpImportId = $request->integer('mp_import_id');
-        if ($user && $mpImportId > 0 && Schema::hasTable('mp_report_imports')) {
-            $imp = MpReportImport::query()
-                ->with(['meliAccount:id,nickname', 'rows' => fn ($q) => $q->limit(100)])
-                ->find($mpImportId);
+            if ($user && $mpImportId > 0 && Schema::hasTable('mp_report_imports')) {
+                $imp = MpReportImport::query()
+                    ->with(['meliAccount:id,nickname,user_id', 'rows' => fn ($q) => $q->limit(100)])
+                    ->find($mpImportId);
 
-            if ($imp !== null && ($user->isAdmin() || (int) ($imp->meliAccount?->user_id ?? 0) === (int) $user->id)) {
-                $activeMpImport = [
-                    'id' => $imp->id,
-                    'meli_account_id' => $imp->meli_account_id,
-                    'account_nickname' => $imp->meliAccount?->nickname ?? ('Cuenta #'.$imp->meli_account_id),
-                    'report_type' => $imp->report_type,
-                    'original_filename' => $imp->original_filename,
-                    'detected_encoding' => $imp->detected_encoding,
-                    'detected_delimiter' => $imp->detected_delimiter,
-                    'currency_id' => $imp->currency_id,
-                    'period_from' => $imp->period_from?->toDateString(),
-                    'period_to' => $imp->period_to?->toDateString(),
-                    'status' => $imp->status,
-                    'total_rows' => $imp->total_rows,
-                    'valid_rows' => $imp->valid_rows,
-                    'duplicate_rows' => $imp->duplicate_rows,
-                    'rejected_rows' => $imp->rejected_rows,
-                    'matched_rows' => $imp->matched_rows,
-                    'unmatched_rows' => $imp->unmatched_rows,
-                    'ambiguous_rows' => $imp->ambiguous_rows,
-                    'events_created' => $imp->events_created,
-                    'links_created' => $imp->links_created,
-                    'summary_meta' => $imp->summary_meta,
-                    'rows' => $imp->rows->map(fn ($r) => [
-                        'id' => $r->id,
-                        'row_number' => $r->row_number,
-                        'row_status' => $r->row_status,
-                        'movement_category' => $r->movement_category,
-                        'recognition_scope' => $r->recognition_scope,
-                        'source_id' => $r->source_id,
-                        'order_id' => $r->order_id,
-                        'gross_amount' => $r->gross_amount_cents !== null ? round($r->gross_amount_cents / 100, 2) : null,
-                        'net_amount' => $r->net_amount_cents !== null ? round($r->net_amount_cents / 100, 2) : null,
-                        'currency_id' => $r->currency_id,
-                        'event_date' => $r->event_date?->format('d/m/Y H:i'),
-                        'validation_error' => $r->validation_error,
-                        'candidate_order_ids' => $r->candidate_order_ids,
-                    ])->values()->all(),
-                ];
+                if ($imp !== null && ($user->isAdmin() || (int) ($imp->meliAccount?->user_id ?? 0) === (int) $user->id)) {
+                    $activeMpImport = [
+                        'id' => $imp->id,
+                        'meli_account_id' => $imp->meli_account_id,
+                        'account_nickname' => $imp->meliAccount?->nickname ?? ('Cuenta #'.$imp->meli_account_id),
+                        'report_type' => $imp->report_type,
+                        'original_filename' => $imp->original_filename,
+                        'detected_encoding' => $imp->detected_encoding,
+                        'detected_delimiter' => $imp->detected_delimiter,
+                        'currency_id' => $imp->currency_id,
+                        'period_from' => $imp->period_from?->toDateString(),
+                        'period_to' => $imp->period_to?->toDateString(),
+                        'status' => $imp->status,
+                        'total_rows' => $imp->total_rows,
+                        'valid_rows' => $imp->valid_rows,
+                        'duplicate_rows' => $imp->duplicate_rows,
+                        'rejected_rows' => $imp->rejected_rows,
+                        'matched_rows' => $imp->matched_rows,
+                        'unmatched_rows' => $imp->unmatched_rows,
+                        'ambiguous_rows' => $imp->ambiguous_rows,
+                        'events_created' => $imp->events_created,
+                        'links_created' => $imp->links_created,
+                        'summary_meta' => $imp->summary_meta,
+                        'rows' => $imp->rows->map(fn ($r) => [
+                            'id' => $r->id,
+                            'row_number' => $r->row_number,
+                            'row_status' => $r->row_status,
+                            'movement_category' => $r->movement_category,
+                            'recognition_scope' => $r->recognition_scope,
+                            'source_id' => $r->source_id,
+                            'order_id' => $r->order_id,
+                            'gross_amount' => $r->gross_amount_cents !== null ? round($r->gross_amount_cents / 100, 2) : null,
+                            'net_amount' => $r->net_amount_cents !== null ? round($r->net_amount_cents / 100, 2) : null,
+                            'currency_id' => $r->currency_id,
+                            'event_date' => $r->event_date?->format('d/m/Y H:i'),
+                            'validation_error' => $r->validation_error,
+                            'candidate_order_ids' => $r->candidate_order_ids,
+                        ])->values()->all(),
+                    ];
+                }
             }
-        }
 
-        $closePeriodYm = $request->string('close_period', now()->format('Y-m'))->toString();
-        $monthlyClosesSection = $user
+            return [
+                'history' => $mpHistory,
+                'activeImport' => $activeMpImport,
+            ];
+        };
+
+        $resolveMonthlyCloses = fn (): array => $user
             ? $this->monthlyCloseService->getDashboardSection($user, $closePeriodYm, $mpAccountId)
             : ['rules' => [], 'closes' => [], 'adjustments' => []];
+
+        // Carga independiente / diferida (Inertia v2 defer) para secciones secundarias:
+        // evita consultar devoluciones, Mercado Pago y cierres al cargar rentabilidad o cambiar de página.
+        $returnsSection = $activeTab === 'devoluciones'
+            ? $resolveReturns()
+            : Inertia::defer($resolveReturns, 'secondary');
+
+        $mercadoPagoSection = ($activeTab === 'mercado_pago' || $mpImportId > 0)
+            ? $resolveMercadoPago()
+            : Inertia::defer($resolveMercadoPago, 'secondary');
+
+        $monthlyClosesSection = $activeTab === 'cierres'
+            ? $resolveMonthlyCloses()
+            : Inertia::defer($resolveMonthlyCloses, 'secondary');
 
         return Inertia::render('Profitability/Index', [
             'metrics' => $summary['metrics'],
@@ -134,13 +159,10 @@ class ProfitabilityController extends Controller
                 'return_status' => $request->string('return_status', 'all')->toString(),
                 'return_search' => $request->string('return_search', '')->toString(),
                 'close_period' => $closePeriodYm,
-                'tab' => $request->string('tab', 'rentabilidad')->toString(),
+                'tab' => $activeTab,
             ]),
             'returnsSection' => $returnsSection,
-            'mercadoPagoSection' => [
-                'history' => $mpHistory,
-                'activeImport' => $activeMpImport,
-            ],
+            'mercadoPagoSection' => $mercadoPagoSection,
             'monthlyClosesSection' => $monthlyClosesSection,
             'deploymentMode' => [
                 'official_settlements_enabled' => (bool) config('profitability.official_settlements_enabled', false),
@@ -173,10 +195,18 @@ class ProfitabilityController extends Controller
             'fallback_fee_pct',
         ]);
 
-        $summary = $this->profitabilityService->getSummary($filters);
+        $user = $request->user();
+        $summary = $this->profitabilityService->getSummaryMetricsOnly($filters, $user);
         $metrics = $summary['metrics'];
         $dq = $metrics['data_quality'] ?? [];
         $summaryFilters = $summary['filters'] ?? [];
+
+        $cacheService = $this->profitabilityCache ?? app(ProfitabilityCacheService::class);
+        $userScope = $cacheService->resolveUserScope($user);
+        $streamFilters = $filters;
+        if ($userScope['accessible_account_ids'] !== null) {
+            $streamFilters['_accessible_account_ids'] = $userScope['accessible_account_ids'];
+        }
 
         $filename = 'rentabilidad_estimada_comisiones_'.now()->format('Ymd_His').'.csv';
 
@@ -188,7 +218,7 @@ class ProfitabilityController extends Controller
             'Expires' => '0',
         ];
 
-        return response()->stream(function () use ($filters, $metrics, $dq, $summaryFilters) {
+        return response()->stream(function () use ($streamFilters, $metrics, $dq, $summaryFilters) {
             $handle = fopen('php://output', 'w');
 
             // UTF-8 BOM para apertura correcta con acentos en Excel
@@ -317,7 +347,7 @@ class ProfitabilityController extends Controller
                 'Flujo Efectivo Conciliado (MXN)',
             ]);
 
-            $this->profitabilityService->forEachProcessedOrderChunk($filters, function ($chunkAll, $chunkFiltered) use ($handle, $fmtNullable, $safeText): void {
+            $this->profitabilityService->forEachProcessedOrderChunk($streamFilters, function ($chunkAll, $chunkFiltered) use ($handle, $fmtNullable, $safeText): void {
                 foreach ($chunkFiltered as $order) {
                     $isReturned = (bool) $order['is_cancelled_or_returned'];
                     $pendingLabel = $isReturned ? 'PENDIENTE_CALCULO_DEVOLUCION' : 'DESCONOCIDO';

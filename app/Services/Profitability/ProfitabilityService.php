@@ -16,12 +16,14 @@ use App\Models\ProductoCompuesto;
 use App\Models\ReturnCase;
 use App\Models\SyscomMeliQueue;
 use App\Models\SyscomProduct;
+use App\Models\User;
 use App\Services\SyscomProductPricingService;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 
@@ -45,28 +47,218 @@ class ProfitabilityService
     /** @var ?float */
     protected ?float $cachedExchangeRate = null;
 
+    /** @var array<string, mixed> */
+    protected array $schemaCache = [];
+
     public function __construct(
         protected SyscomProductPricingService $syscomPricing,
         protected ?OrderConsolidatedEconomicsService $consolidatedEconomics = null,
         protected ?AccountingPeriodSummaryService $accountingPeriodSummary = null,
         protected ?MeliSaleModalityClassifier $modalityClassifier = null,
+        protected ?ProfitabilityCacheService $profitabilityCache = null,
     ) {}
 
     /**
      * Resumen general y cálculos estimados de rentabilidad y simulador referencial de comisiones.
      * Estrictamente de solo lectura: NO ejecuta consultas HTTP externas ni escrituras en BD.
      *
+     * Separa métricas globales (cacheadas con protección anti-stampede) de la paginación:
+     * cambiar de página o de commission_pct/commission_base NO recalcula todo el periodo.
+     *
      * @param  array<string, mixed>  $filters
      * @return array<string, mixed>
      */
-    public function getSummary(array $filters = []): array
+    public function getSummary(array $filters = [], ?User $user = null): array
     {
         $page = max(1, (int) ($filters['page'] ?? 1));
         $perPage = max(10, min(100, (int) ($filters['per_page'] ?? 30)));
         $offset = ($page - 1) * $perPage;
 
-        $pageRows = [];
-        $filteredCount = 0;
+        $commissionPct = max(0, (float) ($filters['commission_pct'] ?? 10.0));
+        $commissionBase = in_array($filters['commission_base'] ?? '', ['profit', 'sales'], true)
+            ? $filters['commission_base']
+            : 'profit';
+
+        $cached = $this->resolveCachedSummaryPayload($filters, $user);
+
+        $filteredIds = $cached['filtered_order_ids'];
+        $filteredCount = count($filteredIds);
+        $pageIds = array_slice($filteredIds, $offset, $perPage);
+        $fallbackFeePct = (float) ($cached['meta']['fallback_fee_pct'] ?? 15.0);
+
+        // Hidratar y calcular ÚNICAMENTE las filas de la página solicitada (máx per_page = 30)
+        $pageRows = $pageIds !== []
+            ? $this->processOrdersByIds($pageIds, $fallbackFeePct)
+            : [];
+
+        $metrics = $this->applyCommissionSimulation($cached['metrics'], $commissionPct, $commissionBase);
+
+        $paginatedOrders = new LengthAwarePaginator(
+            collect($pageRows),
+            $filteredCount,
+            $perPage,
+            $page,
+            ['path' => request()->url(), 'query' => request()->query()]
+        );
+
+        return [
+            'metrics' => $metrics,
+            'timeline' => $cached['timeline'],
+            'orders' => $paginatedOrders,
+            'accounts' => $this->listAvailableAccounts($user),
+            'filters' => [
+                'period' => $filters['period'] ?? 'este_mes',
+                'from' => $cached['meta']['from'],
+                'to' => $cached['meta']['to'],
+                'channel' => $cached['meta']['channel'],
+                'status' => $cached['meta']['status'],
+                'account_id' => $cached['meta']['account_id'],
+                'search' => $cached['meta']['search'],
+                'commission_pct' => $commissionPct,
+                'commission_base' => $commissionBase,
+                'fallback_fee_pct' => $fallbackFeePct,
+                'period_label' => $cached['meta']['period_label'],
+            ],
+        ];
+    }
+
+    /**
+     * Obtiene únicamente las métricas globales y filtros resueltos (sin hidratar filas paginadas),
+     * reutilizando la caché de resumen. Ideal para cabecera de exportación CSV sin doble recorrido.
+     *
+     * @param  array<string, mixed>  $filters
+     * @return array{metrics: array<string, mixed>, timeline: array<int, array<string, mixed>>, filters: array<string, mixed>, filtered_order_ids: list<int>}
+     */
+    public function getSummaryMetricsOnly(array $filters = [], ?User $user = null): array
+    {
+        $commissionPct = max(0, (float) ($filters['commission_pct'] ?? 10.0));
+        $commissionBase = in_array($filters['commission_base'] ?? '', ['profit', 'sales'], true)
+            ? $filters['commission_base']
+            : 'profit';
+
+        $cached = $this->resolveCachedSummaryPayload($filters, $user);
+        $metrics = $this->applyCommissionSimulation($cached['metrics'], $commissionPct, $commissionBase);
+
+        return [
+            'metrics' => $metrics,
+            'timeline' => $cached['timeline'],
+            'filtered_order_ids' => $cached['filtered_order_ids'],
+            'filters' => [
+                'period' => $filters['period'] ?? 'este_mes',
+                'from' => $cached['meta']['from'],
+                'to' => $cached['meta']['to'],
+                'channel' => $cached['meta']['channel'],
+                'status' => $cached['meta']['status'],
+                'account_id' => $cached['meta']['account_id'],
+                'search' => $cached['meta']['search'],
+                'commission_pct' => $commissionPct,
+                'commission_base' => $commissionBase,
+                'fallback_fee_pct' => (float) ($cached['meta']['fallback_fee_pct'] ?? 15.0),
+                'period_label' => $cached['meta']['period_label'],
+            ],
+        ];
+    }
+
+    /**
+     * Resuelve el payload cacheable de métricas + timeline + IDs filtrados ordenados.
+     *
+     * @param  array<string, mixed>  $filters
+     * @return array{metrics: array<string, mixed>, timeline: array<int, array<string, mixed>>, filtered_order_ids: list<int>, meta: array<string, mixed>}
+     */
+    protected function resolveCachedSummaryPayload(array $filters, ?User $user = null): array
+    {
+        [$startDate, $endDate, $periodLabel] = $this->resolveDateRange($filters);
+        $channelFilter = trim((string) ($filters['channel'] ?? 'all'));
+        $statusFilter = trim((string) ($filters['status'] ?? 'all'));
+        $accountFilter = $this->normalizeAccountFilter($filters['account_id'] ?? 'all');
+        $search = trim((string) ($filters['search'] ?? ''));
+        $fallbackFeePct = max(0, (float) ($filters['fallback_fee_pct'] ?? 15.0));
+
+        $cacheService = $this->profitabilityCache ?? app(ProfitabilityCacheService::class);
+        $userScope = $cacheService->resolveUserScope($user);
+        $accessibleIds = $userScope['accessible_account_ids'];
+
+        $singleAccountId = ($accountFilter !== 'all' && ctype_digit($accountFilter)) ? (int) $accountFilter : null;
+
+        // Validar que usuario no-admin no consulte cuentas ajenas
+        $unauthorizedAccount = $accessibleIds !== null
+            && $singleAccountId !== null
+            && ! in_array($singleAccountId, $accessibleIds, true);
+
+        $normalizedParams = [
+            'from' => $startDate->toDateString(),
+            'to' => $endDate->toDateString(),
+            'channel' => $channelFilter,
+            'status' => $statusFilter,
+            'account_id' => $accountFilter,
+            'search' => $search,
+            'fallback_fee_pct' => $fallbackFeePct,
+        ];
+
+        $cacheKey = $cacheService->buildSummaryKey($userScope['scope_key'], $normalizedParams, $singleAccountId);
+
+        return $cacheService->rememberWithStampedeProtection($cacheKey, function () use (
+            $filters,
+            $startDate,
+            $endDate,
+            $periodLabel,
+            $channelFilter,
+            $statusFilter,
+            $accountFilter,
+            $search,
+            $fallbackFeePct,
+            $accessibleIds,
+            $unauthorizedAccount,
+        ): array {
+            if ($unauthorizedAccount || ($accessibleIds !== null && $accessibleIds === [])) {
+                $emptyMetrics = $this->aggregateMetrics(collect(), 10.0, 'profit');
+                $emptyMetrics['syscom'] = $this->aggregateChannelMetrics(collect());
+                $emptyMetrics['llantas'] = $this->aggregateChannelMetrics(collect());
+                $econService = $this->consolidatedEconomics ?? app(OrderConsolidatedEconomicsService::class);
+                $emptyMetrics['consolidated'] = [
+                    'all' => $econService->aggregateConsolidated(collect()),
+                    'syscom' => $econService->aggregateConsolidated(collect()),
+                    'llantas' => $econService->aggregateConsolidated(collect()),
+                ];
+                $emptyMetrics['period_accounting'] = null;
+                $emptyMetrics['channel_counts'] = ['all' => 0, 'syscom' => 0, 'llantas' => 0, 'otro' => 0, 'todo' => 0];
+                $emptyMetrics['scenarios'] = $this->calculateCommissionScenarios(0.0, 0.0);
+
+                return [
+                    'metrics' => $emptyMetrics,
+                    'timeline' => $this->buildTimeline(collect(), $startDate, $endDate),
+                    'filtered_order_ids' => [],
+                    'meta' => [
+                        'from' => $startDate->toDateString(),
+                        'to' => $endDate->toDateString(),
+                        'period_label' => $periodLabel,
+                        'channel' => $channelFilter,
+                        'status' => $statusFilter,
+                        'account_id' => $accountFilter,
+                        'search' => $search,
+                        'fallback_fee_pct' => $fallbackFeePct,
+                    ],
+                ];
+            }
+
+            $scopedFilters = $filters;
+            if ($accessibleIds !== null) {
+                $scopedFilters['_accessible_account_ids'] = $accessibleIds;
+            }
+
+            return $this->computeSummaryPayload($scopedFilters);
+        });
+    }
+
+    /**
+     * Ejecuta el cálculo completo del periodo una sola vez y devuelve el payload compacto cacheable.
+     *
+     * @param  array<string, mixed>  $filters
+     * @return array{metrics: array<string, mixed>, timeline: array<int, array<string, mixed>>, filtered_order_ids: list<int>, meta: array<string, mixed>}
+     */
+    protected function computeSummaryPayload(array $filters): array
+    {
+        $filteredOrderIds = [];
         $compactFiltered = [];
         $compactSyscom = [];
         $compactLlantas = [];
@@ -136,7 +328,7 @@ class ProfitabilityService
         $meta = $this->forEachProcessedOrderChunk($filters, function (
             Collection $chunkAll,
             Collection $chunkFiltered,
-        ) use (&$pageRows, &$filteredCount, &$compactFiltered, &$compactSyscom, &$compactLlantas, $offset, $perPage, $compactRow): void {
+        ) use (&$filteredOrderIds, &$compactFiltered, &$compactSyscom, &$compactLlantas, $compactRow): void {
             foreach ($chunkAll as $row) {
                 if ($row['channel'] === 'syscom') {
                     $compactSyscom[] = $compactRow($row);
@@ -146,10 +338,7 @@ class ProfitabilityService
             }
 
             foreach ($chunkFiltered as $row) {
-                if ($filteredCount >= $offset && count($pageRows) < $perPage) {
-                    $pageRows[] = $row;
-                }
-                $filteredCount++;
+                $filteredOrderIds[] = (int) $row['id'];
                 $compactFiltered[] = $compactRow($row);
             }
         });
@@ -159,23 +348,12 @@ class ProfitabilityService
         $periodLlantasOrders = collect($compactLlantas);
         $startDate = $meta['startDate'];
         $endDate = $meta['endDate'];
-        $periodLabel = $meta['periodLabel'];
-        $commissionPct = $meta['commissionPct'];
-        $commissionBase = $meta['commissionBase'];
-        $channelFilter = $meta['channelFilter'];
-        $statusFilter = $meta['statusFilter'];
         $accountFilter = $meta['accountFilter'];
-        $search = $meta['search'];
-        $fallbackFeePct = $meta['fallbackFeePct'];
 
-        // Calcular KPIs agregados para las órdenes visibles
-        $metrics = $this->aggregateMetrics($processedOrders, $commissionPct, $commissionBase);
-
-        // Sub-métricas por canal (SYSCOM vs Llantas) en el periodo
+        $metrics = $this->aggregateMetrics($processedOrders, 10.0, 'profit');
         $metrics['syscom'] = $this->aggregateChannelMetrics($periodSyscomOrders);
         $metrics['llantas'] = $this->aggregateChannelMetrics($periodLlantasOrders);
 
-        // Proyección económica consolidada (única fuente de cálculo PASO 3.3, sin duplicar fórmulas)
         $econService = $this->consolidatedEconomics ?? app(OrderConsolidatedEconomicsService::class);
         $metrics['consolidated'] = [
             'all' => $econService->aggregateConsolidated($processedOrders->pluck('consolidated')->filter()->values()),
@@ -188,43 +366,118 @@ class ProfitabilityService
         $metrics['period_accounting'] = $periodService->summarizePeriod($startDate->format('Y-m'), $accountIdForPeriod);
         $metrics['channel_counts'] = $meta['channelCounts'];
 
-        // Escenarios referenciales de propuesta de comisión (solo estimación)
         $metrics['scenarios'] = $this->calculateCommissionScenarios(
             (float) ($metrics['total_net_profit'] ?? 0.0),
             (float) ($metrics['total_sales_net'] ?? 0.0)
         );
 
-        // Línea temporal (Timeline para gráficas diarias)
         $timeline = $this->buildTimeline($processedOrders, $startDate, $endDate);
-
-        // Paginación acotada: únicamente se conservaron en memoria las filas completas de la página solicitada
-        $paginatedOrders = new LengthAwarePaginator(
-            collect($pageRows),
-            $filteredCount,
-            $perPage,
-            $page,
-            ['path' => request()->url(), 'query' => request()->query()]
-        );
 
         return [
             'metrics' => $metrics,
             'timeline' => $timeline,
-            'orders' => $paginatedOrders,
-            'accounts' => $this->listAvailableAccounts(),
-            'filters' => [
-                'period' => $filters['period'] ?? 'este_mes',
+            'filtered_order_ids' => $filteredOrderIds,
+            'meta' => [
                 'from' => $startDate->toDateString(),
                 'to' => $endDate->toDateString(),
-                'channel' => $channelFilter,
-                'status' => $statusFilter,
+                'period_label' => $meta['periodLabel'],
+                'channel' => $meta['channelFilter'],
+                'status' => $meta['statusFilter'],
                 'account_id' => $accountFilter,
-                'search' => $search,
-                'commission_pct' => $commissionPct,
-                'commission_base' => $commissionBase,
-                'fallback_fee_pct' => $fallbackFeePct,
-                'period_label' => $periodLabel,
+                'search' => $meta['search'],
+                'fallback_fee_pct' => $meta['fallbackFeePct'],
             ],
         ];
+    }
+
+    /**
+     * Recalcula en O(1) únicamente la simulación de comisión referencial sin volver a recorrer órdenes.
+     * Mantiene exactamente la misma semántica de commission_base y redondeos monetarios.
+     *
+     * @param  array<string, mixed>  $metrics
+     * @return array<string, mixed>
+     */
+    protected function applyCommissionSimulation(array $metrics, float $commissionPct, string $commissionBase): array
+    {
+        $netProfitForSim = (float) ($metrics['total_net_profit'] ?? 0.0);
+        $netSalesTotal = (float) ($metrics['total_sales_net'] ?? 0.0);
+        $baseAmount = $commissionBase === 'sales' ? $netSalesTotal : max(0, $netProfitForSim);
+        $userCommission = round($baseAmount * ($commissionPct / 100), 2);
+        $companyProfit = round($netProfitForSim - $userCommission, 2);
+
+        $metrics['commission'] = [
+            'rate_pct' => $commissionPct,
+            'base' => $commissionBase,
+            'base_label' => $commissionBase === 'sales' ? 'Venta Neta' : 'Flujo Neto Estimado (sin conciliar)',
+            'user_amount' => $userCommission,
+            'company_amount' => $companyProfit,
+            'company_share_pct' => $netProfitForSim > 0 ? round(($companyProfit / $netProfitForSim) * 100, 2) : 100.0,
+        ];
+
+        return $metrics;
+    }
+
+    /**
+     * Hidrata y calcula rentabilidad únicamente para un subconjunto puntual de IDs (p. ej. 30 filas de una página),
+     * preservando exactamente el orden de $orderIds.
+     *
+     * @param  list<int>  $orderIds
+     * @return list<array<string, mixed>>
+     */
+    protected function processOrdersByIds(array $orderIds, float $fallbackFeePct = 15.0): array
+    {
+        if ($orderIds === []) {
+            return [];
+        }
+
+        $this->resetRuntimeCaches();
+        $selectCols = $this->resolveSelectColumnsForMeliOrders();
+
+        $orders = MeliOrder::query()
+            ->select($selectCols)
+            ->with([
+                'items:id,meli_order_id,item_id,sku,title,quantity,unit_price',
+                'claims:id,meli_order_id,type,stage,status',
+            ])
+            ->whereIn('id', $orderIds)
+            ->get()
+            ->keyBy('id');
+
+        $orderedModels = collect();
+        foreach ($orderIds as $id) {
+            $model = $orders->get($id);
+            if ($model !== null) {
+                $orderedModels->push($model);
+            }
+        }
+
+        if ($orderedModels->isEmpty()) {
+            return [];
+        }
+
+        if ($this->consolidatedEconomics === null) {
+            $this->consolidatedEconomics = app(OrderConsolidatedEconomicsService::class);
+        }
+
+        $this->preloadRelationsForOrders($orderedModels);
+        $this->consolidatedEconomics->preloadForOrders(
+            $orderedModels->pluck('id')->map(fn ($id) => (int) $id)->values()->all()
+        );
+
+        $rows = [];
+        foreach ($orderedModels as $order) {
+            try {
+                $rows[] = $this->calculateOrderProfitability($order, $fallbackFeePct);
+            } catch (\Throwable $e) {
+                Log::warning("Error calculando rentabilidad para orden #{$order->order_id}: ".$e->getMessage());
+                $rows[] = $this->fallbackOrderProfitability($order, $fallbackFeePct);
+            }
+        }
+
+        $this->preloadedData = [];
+        $this->orderChannelCache = [];
+
+        return $rows;
     }
 
     /**
@@ -250,38 +503,8 @@ class ProfitabilityService
             : 'profit';
         $fallbackFeePct = max(0, (float) ($filters['fallback_fee_pct'] ?? 15.0));
 
-        try {
-            $existingCols = array_flip(Schema::getColumnListing('meli_orders'));
-        } catch (\Throwable) {
-            $existingCols = [];
-        }
-
-        $desiredCols = [
-            'id',
-            'meli_account_id',
-            'order_id',
-            'pack_id',
-            'display_id',
-            'shipping_id',
-            'status',
-            'shipping_status',
-            'shipping_mode',
-            'delivery_type',
-            'syscom_order_folio',
-            'syscom_order_synced_at',
-            'syscom_order_cancelled_at',
-            'syscom_order_raw',
-            'shipping_raw',
-            'seller_shipping_cost',
-            'seller_shipping_cost_source',
-            'seller_shipping_cost_synced_at',
-            'raw',
-            'created_at',
-        ];
-
-        $selectCols = ! empty($existingCols)
-            ? array_values(array_filter($desiredCols, fn (string $c) => isset($existingCols[$c])))
-            : ['id', 'order_id', 'status', 'shipping_status', 'syscom_order_folio', 'syscom_order_synced_at', 'syscom_order_cancelled_at', 'syscom_order_raw', 'raw', 'created_at'];
+        $existingCols = $this->getMeliOrderColumnsCached();
+        $selectCols = $this->resolveSelectColumnsForMeliOrders();
 
         $query = MeliOrder::query()
             ->select($selectCols)
@@ -290,6 +513,17 @@ class ProfitabilityService
                 'claims:id,meli_order_id,type,stage,status',
             ])
             ->whereBetween('created_at', [$startDate->copy()->startOfDay(), $endDate->copy()->endOfDay()]);
+
+        $accessibleIds = is_array($filters['_accessible_account_ids'] ?? null)
+            ? array_values(array_map('intval', $filters['_accessible_account_ids']))
+            : null;
+        if ($accessibleIds !== null && (empty($existingCols) || isset($existingCols['meli_account_id']))) {
+            if ($accessibleIds === []) {
+                $query->whereRaw('1 = 0');
+            } else {
+                $query->whereIn('meli_account_id', $accessibleIds);
+            }
+        }
 
         if ($accountFilter !== 'all' && ctype_digit($accountFilter) && (empty($existingCols) || isset($existingCols['meli_account_id']))) {
             $query->where('meli_account_id', (int) $accountFilter);
@@ -330,13 +564,36 @@ class ProfitabilityService
             'todo' => 0,
         ];
 
-        $query->orderByDesc('created_at')->orderByDesc('id')->chunk(max(50, $chunkSize), function (Collection $chunk) use (
-            $fallbackFeePct,
-            $channelFilter,
-            $statusFilter,
-            &$channelCounts,
-            $callback,
-        ): void {
+        $batchSize = max(50, $chunkSize);
+        $lastCreatedAt = null;
+        $lastId = null;
+
+        while (true) {
+            $chunkQuery = clone $query;
+            if ($lastCreatedAt !== null && $lastId !== null) {
+                $chunkQuery->where(function (Builder $q) use ($lastCreatedAt, $lastId): void {
+                    $q->where('created_at', '<', $lastCreatedAt)
+                        ->orWhere(function (Builder $q2) use ($lastCreatedAt, $lastId): void {
+                            $q2->where('created_at', '=', $lastCreatedAt)
+                                ->where('id', '<', $lastId);
+                        });
+                });
+            }
+
+            $chunk = $chunkQuery
+                ->orderByDesc('created_at')
+                ->orderByDesc('id')
+                ->limit($batchSize)
+                ->get();
+
+            if ($chunk->isEmpty()) {
+                break;
+            }
+
+            $lastOrder = $chunk->last();
+            $lastCreatedAt = $lastOrder?->getRawOriginal('created_at');
+            $lastId = $lastOrder ? (int) $lastOrder->id : null;
+
             $this->preloadRelationsForOrders($chunk);
             $this->consolidatedEconomics->preloadForOrders(
                 $chunk->pluck('id')->map(fn ($id) => (int) $id)->values()->all()
@@ -382,7 +639,11 @@ class ProfitabilityService
             // Liberar cachés del lote actual antes del siguiente chunk para acotar memoria pico
             $this->preloadedData = [];
             $this->orderChannelCache = [];
-        });
+
+            if ($chunk->count() < $batchSize || $lastCreatedAt === null || $lastId === null) {
+                break;
+            }
+        }
 
         return [
             'startDate' => $startDate,
@@ -459,8 +720,9 @@ class ProfitabilityService
         $grossSale = $this->resolveOrderGrossSale($order);
         $reconciliation = $this->resolveFinancialReconciliation($order);
 
-        $classifier = $this->modalityClassifier ?? new MeliSaleModalityClassifier();
-        $modalityInfo = $classifier->classify($order, $reconciliation, $grossSale);
+        $classifier = $this->modalityClassifier ??= new MeliSaleModalityClassifier();
+        $localPubMeta = $this->resolvePreloadedPublicationMetaForOrder($order);
+        $modalityInfo = $classifier->classify($order, $reconciliation, $grossSale, $localPubMeta);
         $saleModality = $modalityInfo['modality'];
         $isReventa = $saleModality === MeliSaleModalityClassifier::MODALITY_REVENTA;
         $isPendingClassification = $saleModality === MeliSaleModalityClassifier::MODALITY_PENDING_CLASSIFICATION;
@@ -1855,8 +2117,13 @@ class ProfitabilityService
         }
 
         try {
-            $this->preloadedData['meliPubsByAccountAndMlm'] = (! empty($uniqueMlms) && ! empty($uniqueAccountIds))
+            $pubCols = $this->hasColumnCached('meli_publications', 'raw')
+                ? ['id', 'meli_account_id', 'mlm', 'llanta_id', 'raw']
+                : ['id', 'meli_account_id', 'mlm', 'llanta_id'];
+
+            $this->preloadedData['meliPubsByAccountAndMlm'] = (! empty($uniqueMlms) && ! empty($uniqueAccountIds) && $this->hasTableCached('meli_publications'))
                 ? MeliPublication::query()
+                    ->select($pubCols)
                     ->whereIn('meli_account_id', $uniqueAccountIds)
                     ->whereIn('mlm', $uniqueMlms)
                     ->with('llanta')
@@ -1868,7 +2135,7 @@ class ProfitabilityService
         }
 
         try {
-            $this->preloadedData['inventorySkus'] = ! empty($uniqueSkus)
+            $this->preloadedData['inventorySkus'] = (! empty($uniqueSkus) && $this->hasTableCached('inventory_products'))
                 ? InventoryProduct::query()->whereIn('sku', $uniqueSkus)->pluck('sku')->flip()->all()
                 : [];
         } catch (\Throwable) {
@@ -1876,9 +2143,9 @@ class ProfitabilityService
         }
 
         try {
-            $listingCol = Schema::hasColumn('inventory_channel_links', 'external_listing_id')
+            $listingCol = $this->hasColumnCached('inventory_channel_links', 'external_listing_id')
                 ? 'external_listing_id'
-                : (Schema::hasColumn('inventory_channel_links', 'remote_listing_id') ? 'remote_listing_id' : null);
+                : ($this->hasColumnCached('inventory_channel_links', 'remote_listing_id') ? 'remote_listing_id' : null);
 
             $this->preloadedData['inventoryMlms'] = (! empty($uniqueMlms) && $listingCol !== null)
                 ? InventoryChannelLink::query()->whereIn($listingCol, $uniqueMlms)->pluck($listingCol)->flip()->all()
@@ -1888,39 +2155,53 @@ class ProfitabilityService
         }
 
         try {
-            $this->preloadedData['meliAccountsById'] = ! empty($uniqueAccountIds)
-                ? MeliAccount::query()->whereIn('id', $uniqueAccountIds)->get()->keyBy('id')
+            $this->preloadedData['meliAccountsById'] = (! empty($uniqueAccountIds) && $this->hasTableCached('meli_accounts'))
+                ? MeliAccount::query()->whereIn('id', $uniqueAccountIds)->get(['id', 'nickname', 'meli_user_id', 'is_default'])->keyBy('id')
                 : collect();
         } catch (\Throwable) {
             $this->preloadedData['meliAccountsById'] = collect();
         }
 
         try {
-            $this->preloadedData['taxProfilesByAccountId'] = (! empty($uniqueAccountIds) && Schema::hasTable('meli_account_tax_profiles'))
+            $this->preloadedData['taxProfilesByAccountId'] = (! empty($uniqueAccountIds) && $this->hasTableCached('meli_account_tax_profiles'))
                 ? MeliAccountTaxProfile::query()->whereIn('meli_account_id', $uniqueAccountIds)->get()->keyBy('meli_account_id')
                 : collect();
         } catch (\Throwable) {
             $this->preloadedData['taxProfilesByAccountId'] = collect();
         }
 
-        // Precargar todas las órdenes que comparten shipping_id (incluso si alguna no está en el filtro actual)
+        // Precargar únicamente órdenes hermanas para shipping_id que REALMENTE aparecen >1 vez en BD
+        // (evita hidratar nuevamente 250 payloads raw JSON por cada chunk para envíos individuales)
         $sharedByShipping = [];
-        if (! empty($uniqueShippingIds) && Schema::hasColumn('meli_orders', 'shipping_id')) {
+        if (! empty($uniqueShippingIds) && $this->hasColumnCached('meli_orders', 'shipping_id')) {
             try {
-                $siblingOrders = MeliOrder::query()
+                $multiShippingIds = DB::table('meli_orders')
+                    ->select('shipping_id')
                     ->whereIn('shipping_id', $uniqueShippingIds)
-                    ->with('items:id,meli_order_id,quantity,unit_price')
-                    ->get(['id', 'order_id', 'shipping_id', 'raw']);
+                    ->groupBy('shipping_id')
+                    ->havingRaw('COUNT(*) > 1')
+                    ->pluck('shipping_id')
+                    ->map(static fn ($s): string => trim((string) $s))
+                    ->filter(static fn (string $s): bool => $s !== '')
+                    ->values()
+                    ->all();
 
-                foreach ($siblingOrders as $sib) {
-                    $sid = trim((string) ($sib->shipping_id ?? ''));
-                    if ($sid === '') {
-                        continue;
+                if ($multiShippingIds !== []) {
+                    $siblingOrders = MeliOrder::query()
+                        ->whereIn('shipping_id', $multiShippingIds)
+                        ->with('items:id,meli_order_id,quantity,unit_price')
+                        ->get(['id', 'order_id', 'shipping_id', 'raw']);
+
+                    foreach ($siblingOrders as $sib) {
+                        $sid = trim((string) ($sib->shipping_id ?? ''));
+                        if ($sid === '') {
+                            continue;
+                        }
+                        $sharedByShipping[$sid][(string) $sib->order_id] = [
+                            'order_id' => (string) $sib->order_id,
+                            'gross_sale' => $this->resolveOrderGrossSale($sib),
+                        ];
                     }
-                    $sharedByShipping[$sid][(string) $sib->order_id] = [
-                        'order_id' => (string) $sib->order_id,
-                        'gross_sale' => $this->resolveOrderGrossSale($sib),
-                    ];
                 }
             } catch (\Throwable) {
                 $sharedByShipping = [];
@@ -1944,7 +2225,7 @@ class ProfitabilityService
 
         try {
             $orderIds = $orders->pluck('id')->filter()->values()->all();
-            $this->preloadedData['reconciliationsByOrderId'] = (! empty($orderIds) && Schema::hasTable('meli_order_financial_reconciliations'))
+            $this->preloadedData['reconciliationsByOrderId'] = (! empty($orderIds) && $this->hasTableCached('meli_order_financial_reconciliations'))
                 ? MeliOrderFinancialReconciliation::query()->whereIn('meli_order_id', $orderIds)->get()->keyBy('meli_order_id')
                 : collect();
         } catch (\Throwable) {
@@ -1953,9 +2234,9 @@ class ProfitabilityService
 
         try {
             $orderIds = $orders->pluck('id')->filter()->values()->all();
-            if (! empty($orderIds) && Schema::hasTable('return_cases')) {
+            if (! empty($orderIds) && $this->hasTableCached('return_cases')) {
                 $rcRelations = ['items', 'movements'];
-                if (Schema::hasTable('return_case_item_inspections')) {
+                if ($this->hasTableCached('return_case_item_inspections')) {
                     $rcRelations[] = 'items.inspections';
                 }
                 $this->preloadedData['returnCasesByOrderId'] = ReturnCase::query()
@@ -2096,14 +2377,17 @@ class ProfitabilityService
     /**
      * @return list<array{id:int,nickname:string,meli_user_id:string,is_default:bool,has_tax_profile:bool}>
      */
-    public function listAvailableAccounts(): array
+    public function listAvailableAccounts(?User $user = null): array
     {
-        if (! Schema::hasTable('meli_accounts')) {
+        if (! $this->hasTableCached('meli_accounts')) {
             return [];
         }
 
-        $hasTaxTable = Schema::hasTable('meli_account_tax_profiles');
+        $hasTaxTable = $this->hasTableCached('meli_account_tax_profiles');
         $query = MeliAccount::query()->orderByDesc('is_default')->orderBy('nickname')->orderBy('id');
+        if ($user !== null && ! $user->isAdmin()) {
+            $query->where('user_id', $user->id);
+        }
         if ($hasTaxTable) {
             $query->with('taxProfile');
         }
@@ -2119,6 +2403,111 @@ class ProfitabilityService
                 'has_tax_profile' => (bool) ($profile && $profile->enabled),
             ];
         })->values()->all();
+    }
+
+    /**
+     * Extrae tags de publicaciones precargadas para la orden (evita N+1 en MeliSaleModalityClassifier).
+     *
+     * @return array{tags: list<string>}|null
+     */
+    protected function resolvePreloadedPublicationMetaForOrder(MeliOrder $order): ?array
+    {
+        if (! isset($this->preloadedData['meliPubsByAccountAndMlm'])) {
+            return null;
+        }
+
+        $tags = [];
+        $accountId = (int) ($order->meli_account_id ?? 0);
+        if ($accountId > 0 && $order->relationLoaded('items')) {
+            foreach ($order->items as $it) {
+                $mlm = mb_strtoupper(trim((string) $it->item_id));
+                if ($mlm === '') {
+                    continue;
+                }
+                $pubs = $this->preloadedData['meliPubsByAccountAndMlm']->get($accountId.'|'.$mlm, collect());
+                foreach ($pubs as $pub) {
+                    $pRaw = is_array($pub->raw) ? $pub->raw : [];
+                    foreach ((array) ($pRaw['tags'] ?? []) as $t) {
+                        if (is_scalar($t) && trim((string) $t) !== '') {
+                            $tags[] = (string) $t;
+                        }
+                    }
+                }
+            }
+        }
+
+        return ['tags' => array_values(array_unique($tags))];
+    }
+
+    protected function hasTableCached(string $table): bool
+    {
+        $key = 'table:'.$table;
+        if (! array_key_exists($key, $this->schemaCache)) {
+            $this->schemaCache[$key] = Schema::hasTable($table);
+        }
+
+        return (bool) $this->schemaCache[$key];
+    }
+
+    protected function hasColumnCached(string $table, string $column): bool
+    {
+        $key = 'col:'.$table.':'.$column;
+        if (! array_key_exists($key, $this->schemaCache)) {
+            $this->schemaCache[$key] = $this->hasTableCached($table) && Schema::hasColumn($table, $column);
+        }
+
+        return (bool) $this->schemaCache[$key];
+    }
+
+    /**
+     * @return array<string, int>
+     */
+    protected function getMeliOrderColumnsCached(): array
+    {
+        $key = 'cols:meli_orders';
+        if (! array_key_exists($key, $this->schemaCache)) {
+            try {
+                $this->schemaCache[$key] = array_flip(Schema::getColumnListing('meli_orders'));
+            } catch (\Throwable) {
+                $this->schemaCache[$key] = [];
+            }
+        }
+
+        return $this->schemaCache[$key];
+    }
+
+    /**
+     * @return list<string>
+     */
+    protected function resolveSelectColumnsForMeliOrders(): array
+    {
+        $existingCols = $this->getMeliOrderColumnsCached();
+        $desiredCols = [
+            'id',
+            'meli_account_id',
+            'order_id',
+            'pack_id',
+            'display_id',
+            'shipping_id',
+            'status',
+            'shipping_status',
+            'shipping_mode',
+            'delivery_type',
+            'syscom_order_folio',
+            'syscom_order_synced_at',
+            'syscom_order_cancelled_at',
+            'syscom_order_raw',
+            'shipping_raw',
+            'seller_shipping_cost',
+            'seller_shipping_cost_source',
+            'seller_shipping_cost_synced_at',
+            'raw',
+            'created_at',
+        ];
+
+        return ! empty($existingCols)
+            ? array_values(array_filter($desiredCols, fn (string $c) => isset($existingCols[$c])))
+            : ['id', 'order_id', 'status', 'shipping_status', 'syscom_order_folio', 'syscom_order_synced_at', 'syscom_order_cancelled_at', 'syscom_order_raw', 'raw', 'created_at'];
     }
 
     protected function extractSyscomIdFromSku(string $sku): ?string

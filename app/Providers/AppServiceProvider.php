@@ -34,6 +34,8 @@ class AppServiceProvider extends ServiceProvider
     {
         Gate::policy(PurchaseOrder::class, PurchaseOrderPolicy::class);
 
+        $this->registerProfitabilityCacheInvalidation();
+
         PilotDatabaseGuard::enforceIfConfigured();
 
         $this->app->extend('queue.failer', function ($defaultFailer, $app) {
@@ -66,5 +68,39 @@ class AppServiceProvider extends ServiceProvider
                 exceptionClass: $ex !== null ? $ex::class : null
             );
         });
+    }
+
+    /**
+     * Invalida la caché de métricas de Rentabilidad y Comisiones ante cambios relevantes
+     * de órdenes, ledger, costos, perfiles fiscales, devoluciones o cierres mensuales.
+     */
+    private function registerProfitabilityCacheInvalidation(): void
+    {
+        $invalidate = static function (object $model): void {
+            $accountId = null;
+            if (isset($model->meli_account_id) && is_numeric($model->meli_account_id)) {
+                $accountId = (int) $model->meli_account_id;
+            }
+            app(\App\Services\Profitability\ProfitabilityCacheService::class)->invalidate($accountId);
+        };
+
+        foreach ([
+            \App\Models\MeliOrder::class,
+            \App\Models\MeliOrderFinancialReconciliation::class,
+            \App\Models\FinancialSourceEvent::class,
+            \App\Models\ReturnCase::class,
+            \App\Models\ReturnCaseMovement::class,
+            \App\Models\ReturnCaseItemInspection::class,
+            \App\Models\MonthlyClose::class,
+            \App\Models\CommissionRule::class,
+            \App\Models\MeliAccountTaxProfile::class,
+            \App\Models\Llanta::class,
+            \App\Models\SyscomProduct::class,
+        ] as $modelClass) {
+            if (class_exists($modelClass)) {
+                $modelClass::saved($invalidate);
+                $modelClass::deleted($invalidate);
+            }
+        }
     }
 }
