@@ -153,3 +153,26 @@ test('AutopartesLayout provides hamburger button, drawer navigation, accessibili
     assert.ok(source.includes('w-[min(20.5rem,88vw)]'))
     assert.ok(source.includes('overflow-x-clip'))
 })
+
+test('Mercado Libre nav entry appears only when feature flag is enabled and user has MELI capability', () => {
+    const C = AUTOPARTES_CAPABILITIES
+    const capsWithMeli = [C.CATALOG_VIEW, C.MELI_VIEW]
+    const capsWithoutMeli = [C.CATALOG_VIEW]
+
+    const disabledNav = { meli_panel_enabled: false, routes: { meli: '/autopartes/HMO/mercado-libre' } }
+    const enabledNav = { meli_panel_enabled: true, routes: { meli: '/autopartes/HMO/mercado-libre' } }
+
+    assert.equal(
+        getAutopartesNavigationSections(HMO_BRANCH, capsWithMeli, disabledNav).primary.some(i => i.key === 'meli'),
+        false,
+    )
+    assert.equal(
+        getAutopartesNavigationSections(HMO_BRANCH, capsWithoutMeli, enabledNav).primary.some(i => i.key === 'meli'),
+        false,
+    )
+    const enabledSections = getAutopartesNavigationSections(HMO_BRANCH, capsWithMeli, enabledNav)
+    const meliItem = enabledSections.primary.find(i => i.key === 'meli')
+    assert.ok(meliItem)
+    assert.equal(meliItem.href, '/autopartes/HMO/mercado-libre')
+    assert.equal(isAutopartesRouteActive('/autopartes/HMO/mercado-libre/12/editar', meliItem), true)
+})
