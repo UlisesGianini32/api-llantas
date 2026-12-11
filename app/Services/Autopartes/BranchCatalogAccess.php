@@ -60,6 +60,38 @@ final class BranchCatalogAccess
 
     public const REPORTS_EXPORT = 'automotive.reports.export';
 
+    public const MELI_VIEW = 'automotive.meli.view';
+
+    public const MELI_EDIT = 'automotive.meli.edit';
+
+    public const MELI_AI_RUN = 'automotive.meli.ai.run';
+
+    public const MELI_APPROVE = 'automotive.meli.approve';
+
+    public const MELI_MEDIA_VIEW = 'automotive.meli.media.view';
+
+    public const MELI_MEDIA_MANAGE = 'automotive.meli.media.manage';
+
+    public const MELI_MEDIA_APPROVE = 'automotive.meli.media.approve';
+
+    public const MELI_MEDIA_UPLOAD = 'automotive.meli.media.upload';
+
+    public const MELI_PREVIEW = 'automotive.meli.preview';
+
+    public const MELI_VALIDATE = 'automotive.meli.validate';
+
+    public const MELI_PUBLISH = 'automotive.meli.publish';
+
+    public const MELI_PUBLISH_BULK = 'automotive.meli.publish.bulk';
+
+    public const MELI_PAUSE = 'automotive.meli.pause';
+
+    public const MELI_PUBLICATIONS_MANAGE = 'automotive.meli.publications.manage';
+
+    public const MELI_RECONCILE = 'automotive.meli.reconcile';
+
+    public const MELI_QUOTA_MANAGE = 'automotive.meli.quota.manage';
+
     public const ALL_CAPABILITIES = [
         self::CATALOG_VIEW,
         self::STOCK_VIEW,
@@ -85,6 +117,22 @@ final class BranchCatalogAccess
         self::SALES_RETURN,
         self::REPORTS_VIEW,
         self::REPORTS_EXPORT,
+        self::MELI_VIEW,
+        self::MELI_EDIT,
+        self::MELI_AI_RUN,
+        self::MELI_APPROVE,
+        self::MELI_MEDIA_VIEW,
+        self::MELI_MEDIA_MANAGE,
+        self::MELI_MEDIA_APPROVE,
+        self::MELI_MEDIA_UPLOAD,
+        self::MELI_PREVIEW,
+        self::MELI_VALIDATE,
+        self::MELI_PUBLISH,
+        self::MELI_PUBLISH_BULK,
+        self::MELI_PAUSE,
+        self::MELI_PUBLICATIONS_MANAGE,
+        self::MELI_RECONCILE,
+        self::MELI_QUOTA_MANAGE,
     ];
 
     public function allows(User $user, AutomotiveBranch $branch, string $catalog, string $capability): bool
