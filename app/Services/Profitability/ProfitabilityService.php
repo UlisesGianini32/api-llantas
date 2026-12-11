@@ -49,6 +49,7 @@ class ProfitabilityService
         protected SyscomProductPricingService $syscomPricing,
         protected ?OrderConsolidatedEconomicsService $consolidatedEconomics = null,
         protected ?AccountingPeriodSummaryService $accountingPeriodSummary = null,
+        protected ?MeliSaleModalityClassifier $modalityClassifier = null,
     ) {}
 
     /**
@@ -77,6 +78,14 @@ class ProfitabilityService
                 'order_id' => $row['order_id'],
                 'date_raw' => $row['date_raw'],
                 'channel' => $row['channel'],
+                'sale_modality' => $row['sale_modality'] ?? MeliSaleModalityClassifier::MODALITY_CONVENTIONAL,
+                'sale_modality_confidence' => $row['sale_modality_confidence'] ?? MeliSaleModalityClassifier::CONFIDENCE_CONFIRMED,
+                'sale_modality_label' => $row['sale_modality_label'] ?? 'Convencional',
+                'revenue_basis' => $row['revenue_basis'] ?? 'gross_sale',
+                'listing_price' => $row['listing_price'] ?? null,
+                'order_paid_amount' => $row['order_paid_amount'] ?? null,
+                'buyer_paid_amount' => $row['buyer_paid_amount'] ?? null,
+                'seller_revenue' => $row['seller_revenue'] ?? $row['gross_sale'],
                 'is_cancelled_or_returned' => $row['is_cancelled_or_returned'],
                 'gross_sale' => $row['gross_sale'],
                 'product_cost' => $row['product_cost'],
@@ -445,63 +454,98 @@ class ProfitabilityService
         $channel = $this->resolveOrderChannel($order);
         $isCancelledOrReturned = $this->isCancelledOrReturned($order);
 
-        // 1. Venta Bruta
+        // 1. Venta Bruta / Ingreso del vendedor y clasificación de modalidad (Convencional vs REVENTA vs Pendiente)
         $raw = is_array($order->raw) ? $order->raw : [];
         $grossSale = $this->resolveOrderGrossSale($order);
+        $reconciliation = $this->resolveFinancialReconciliation($order);
 
-        // 2. Cargo por venta (sale_fee) de Mercado Libre — diferenciando fuente exacta vs hipótesis 15%
+        $classifier = $this->modalityClassifier ?? new MeliSaleModalityClassifier();
+        $modalityInfo = $classifier->classify($order, $reconciliation, $grossSale);
+        $saleModality = $modalityInfo['modality'];
+        $isReventa = $saleModality === MeliSaleModalityClassifier::MODALITY_REVENTA;
+        $isPendingClassification = $saleModality === MeliSaleModalityClassifier::MODALITY_PENDING_CLASSIFICATION;
+
+        // 2. Cargo por venta (sale_fee) de Mercado Libre — diferenciando fuente exacta vs hipótesis 15% vs REVENTA
         $meliFee = 0.0;
         $rawItems = data_get($raw, 'order_items', []);
         $exactFeeFound = false;
         $meliFeeSource = 'unknown';
 
-        if (is_array($rawItems) && ! empty($rawItems)) {
-            foreach ($rawItems as $rItem) {
-                $fee = data_get($rItem, 'sale_fee');
-                if (is_numeric($fee) && (float) $fee > 0) {
-                    $itemQty = max(1, (int) (data_get($rItem, 'quantity') ?? 1));
-                    $meliFee += round(((float) $fee) * $itemQty, 2);
-                    $exactFeeFound = true;
-                    $meliFeeSource = 'order_sale_fee';
-                }
-            }
-        }
-
-        if (! $exactFeeFound) {
-            $payments = data_get($raw, 'payments', []);
-            if (is_array($payments)) {
-                foreach ($payments as $p) {
-                    $mpFee = data_get($p, 'marketplace_fee');
-                    if (is_numeric($mpFee) && (float) $mpFee > 0) {
-                        $meliFee += round((float) $mpFee, 2);
+        if ($isReventa) {
+            // En REVENTA el importe del vendedor ya viene neto de la comisión a cargo de ML:
+            // JAMÁS aplicar hipótesis del 15%. Solo se descontarán cargos adicionales reales de Billing.
+            $meliFee = 0.0;
+            $exactFeeFound = false;
+            $meliFeeSource = 'reventa_included';
+        } elseif ($isPendingClassification) {
+            // Modalidad ambigua: no inventar hipótesis del 15% ni asumir $0 confirmado.
+            $meliFee = 0.0;
+            $exactFeeFound = false;
+            $meliFeeSource = 'pending_classification';
+        } else {
+            if (is_array($rawItems) && ! empty($rawItems)) {
+                foreach ($rawItems as $rItem) {
+                    $fee = data_get($rItem, 'sale_fee');
+                    if (is_numeric($fee) && (float) $fee > 0) {
+                        $itemQty = max(1, (int) (data_get($rItem, 'quantity') ?? 1));
+                        $meliFee += round(((float) $fee) * $itemQty, 2);
                         $exactFeeFound = true;
                         $meliFeeSource = 'order_sale_fee';
                     }
                 }
             }
-        }
 
-        if (! $exactFeeFound && $grossSale > 0) {
-            $meliFee = round($grossSale * ($fallbackFeePct / 100), 2);
-            $meliFeeSource = 'hypothesis_15pct';
+            if (! $exactFeeFound) {
+                $payments = data_get($raw, 'payments', []);
+                if (is_array($payments)) {
+                    foreach ($payments as $p) {
+                        $mpFee = data_get($p, 'marketplace_fee');
+                        if (is_numeric($mpFee) && (float) $mpFee > 0) {
+                            $meliFee += round((float) $mpFee, 2);
+                            $exactFeeFound = true;
+                            $meliFeeSource = 'order_sale_fee';
+                        }
+                    }
+                }
+            }
+
+            if (! $exactFeeFound && $grossSale > 0) {
+                $meliFee = round($grossSale * ($fallbackFeePct / 100), 2);
+                $meliFeeSource = 'hypothesis_15pct';
+            }
         }
         $meliFee = round($meliFee, 2);
         $meliFeePct = $grossSale > 0 ? round(($meliFee / $grossSale) * 100, 2) : 0.0;
 
         // 3. Costo de envío a cargo del vendedor (sin HTTP externo; soporta packs con shipping_id compartido)
-        $shippingResolution = $this->resolveSellerShippingFeeDetail($order, $grossSale);
-        $shippingFee = $shippingResolution['amount']; // ?float
-        $shippingStatus = $shippingResolution['status']; // confirmed_api | confirmed_payload | confirmed_zero | estimated | unknown
-        $shippingTotalShipmentCost = $shippingResolution['shipment_total'];
-        $shippingSharedCount = $shippingResolution['shared_orders_count'];
-        $shippingIsProrated = $shippingResolution['is_prorated'];
+        if ($isReventa) {
+            // En REVENTA el envío corre a cargo de ML salvo cargo autoritativo real en Billing (CXD).
+            $shippingFee = 0.0;
+            $shippingStatus = 'reventa_ml_borne';
+            $shippingTotalShipmentCost = 0.0;
+            $shippingSharedCount = 1;
+            $shippingIsProrated = false;
+        } elseif ($isPendingClassification) {
+            $shippingFee = null;
+            $shippingStatus = 'pending_classification';
+            $shippingTotalShipmentCost = null;
+            $shippingSharedCount = 1;
+            $shippingIsProrated = false;
+        } else {
+            $shippingResolution = $this->resolveSellerShippingFeeDetail($order, $grossSale);
+            $shippingFee = $shippingResolution['amount']; // ?float
+            $shippingStatus = $shippingResolution['status']; // confirmed_api | confirmed_payload | confirmed_zero | estimated | unknown
+            $shippingTotalShipmentCost = $shippingResolution['shipment_total'];
+            $shippingSharedCount = $shippingResolution['shared_orders_count'];
+            $shippingIsProrated = $shippingResolution['is_prorated'];
+        }
 
-        // 4. Retenciones fiscales (prioriza datos reales documentados -> perfil fiscal de cuenta por fecha -> desconocido)
-        $taxes = $this->resolveOrderTaxes($order, $grossSale);
+        // 4. Retenciones fiscales (prioriza datos reales documentados -> perfil fiscal SOLO en convencional -> pendiente en REVENTA)
+        $taxes = $this->resolveOrderTaxes($order, $grossSale, $saleModality);
         $isrFee = $taxes['isr_fee']; // ?float
         $ivaFee = $taxes['iva_fee']; // ?float
         $taxesFee = $taxes['taxes_fee']; // ?float
-        $taxStatus = $taxes['status']; // real | estimated_profile | confirmed_zero_profile | unknown
+        $taxStatus = $taxes['status']; // real | estimated_profile | confirmed_zero_profile | reventa_pending_tax_evidence | pending_classification | unknown
         $taxSource = $taxes['source'];
 
         // 5. Costo de adquisición (sin inferir desconocidos como reales; corrige par=2, juego4=4 y MLM)
@@ -514,7 +558,6 @@ class ProfitabilityService
         $physicalUnits = $costResolution['physical_units'];
 
         // 5.5 Conciliación financiera del ledger local (estrictamente solo lectura)
-        $reconciliation = $this->resolveFinancialReconciliation($order);
         $centsToMxn = static fn (?int $cents): ?float => $cents !== null ? round($cents / 100, 2) : null;
 
         $commissionOriginal = $centsToMxn($reconciliation?->commission_original_cents);
@@ -545,15 +588,18 @@ class ProfitabilityService
             $meliFee = $commissionNet;
             $meliFeePct = $grossSale > 0 ? round(($meliFee / $grossSale) * 100, 2) : 0.0;
             $exactFeeFound = true;
-            $meliFeeSource = 'ml_billing';
+            $meliFeeSource = ($isReventa && $commissionNet == 0.0) ? 'reventa_included_confirmed' : 'ml_billing';
         }
 
         $meliFeeIsHypothesis = ($meliFeeSource === 'hypothesis_15pct');
         $meliFeeLabel = match ($meliFeeSource) {
             'ml_billing' => 'Billing ML',
+            'reventa_included_confirmed' => 'Incluida en REVENTA (Billing confirmado)',
+            'reventa_included' => 'Incluida en neto REVENTA (a cargo de ML)',
             'order_sale_fee' => 'sale_fee informado',
             'documented_rule' => 'Regla estimada documentada',
             'hypothesis_15pct' => 'Hipótesis '.round($fallbackFeePct, 2).'% (sin evidencia ML)',
+            'pending_classification' => 'Pendiente clasificación de modalidad',
             default => 'Comisión desconocida',
         };
 
@@ -562,7 +608,12 @@ class ProfitabilityService
             $shippingStatus = 'confirmed_billing';
             $shippingTotalShipmentCost = $shippingOutbound;
             $shippingIsProrated = false;
-        } elseif ($shippingOutboundSource === 'ml_shipment_costs_informative' && $shippingOutbound !== null && $shippingStatus === 'unknown') {
+        } elseif ($shippingOutboundSource === 'reventa_ml_borne_confirmed' && $isReventa) {
+            $shippingFee = 0.0;
+            $shippingStatus = 'reventa_ml_borne_confirmed';
+            $shippingTotalShipmentCost = 0.0;
+            $shippingIsProrated = false;
+        } elseif ($shippingOutboundSource === 'ml_shipment_costs_informative' && $shippingOutbound !== null && $shippingStatus === 'unknown' && ! $isReventa && ! $isPendingClassification) {
             $sidForProrate = trim((string) ($order->shipping_id ?: data_get($raw, 'shipping.id') ?: ''));
             $sharedOrders = $this->sharedOrdersForShippingId($sidForProrate);
             $sharedCount = count($sharedOrders);
@@ -598,14 +649,15 @@ class ProfitabilityService
         $returnFinancialStatus = null;
 
         $blocksDefinitiveProfit = $isCancelledOrReturned
+            || $isPendingClassification
             || in_array($reconciliationStatus, ['disputed', 'return_pending_physical', 'unclassified_events'], true);
 
         if ($blocksDefinitiveProfit) {
-            // Nunca presentar una devolución/cancelación/disputa/evento no clasificado como utilidad o pérdida $0 confirmada.
+            // Nunca presentar una devolución/cancelación/disputa/evento no clasificado/modalidad ambigua como utilidad confirmada.
             $netSale = $isCancelledOrReturned ? 0.0 : $grossSale;
             $returnFinancialStatus = $isCancelledOrReturned || in_array($reconciliationStatus, ['disputed', 'return_pending_physical'], true)
                 ? 'pending_reconciliation'
-                : null;
+                : ($isPendingClassification ? 'pending_classification' : null);
         } else {
             $netSale = $grossSale;
 
@@ -629,7 +681,7 @@ class ProfitabilityService
         $isPendingReconciliation = $blocksDefinitiveProfit
             || $costStatus !== 'confirmed'
             || ! $costHasHistoricalEvidence
-            || in_array($shippingStatus, ['estimated', 'unknown'], true)
+            || in_array($shippingStatus, ['estimated', 'unknown', 'reventa_ml_borne', 'pending_classification'], true)
             || $taxStatus !== 'real'
             || ! $exactFeeFound
             || $unclassifiedEventsCount > 0
@@ -662,6 +714,19 @@ class ProfitabilityService
                 'llantas' => 'Llantas',
                 default => 'Otro',
             },
+            'sale_modality' => $saleModality,
+            'sale_modality_confidence' => $modalityInfo['confidence'],
+            'sale_modality_label' => $modalityInfo['label'],
+            'sale_modality_source' => $modalityInfo['source'],
+            'sale_modality_signals' => $modalityInfo['signals'],
+            'revenue_basis' => $modalityInfo['revenue_basis'],
+            'revenue_basis_label' => $modalityInfo['revenue_basis_label'],
+            'listing_price' => $modalityInfo['listing_price'],
+            'order_paid_amount' => $modalityInfo['order_paid_amount'],
+            'buyer_paid_amount' => $modalityInfo['buyer_paid_amount'],
+            'seller_revenue' => $modalityInfo['seller_revenue'],
+            'ml_borne_commission' => $modalityInfo['ml_borne_commission'],
+            'ml_borne_shipping' => $modalityInfo['ml_borne_shipping'],
             'status' => $order->status,
             'shipping_status' => $order->shipping_status ?? '—',
             'is_cancelled_or_returned' => $isCancelledOrReturned,
@@ -699,10 +764,12 @@ class ProfitabilityService
             'meli_net_received' => $meliNetReceived,
             'meli_net_received_pct' => $meliNetReceivedPct,
             'operating_profit_estimated' => $operatingProfitEstimated,
+            'operating_profit_estimated_cents' => $operatingProfitEstimated !== null ? (int) round($operatingProfitEstimated * 100) : null,
             'operating_margin_pct' => $operatingMarginPct,
             'total_deductions' => $totalDeductions,
             'net_sale' => $netSale,
             'net_profit' => $netProfit,
+            'net_profit_cents' => $netProfit !== null ? (int) round($netProfit * 100) : null,
             'profit_margin_pct' => $profitMarginPct,
             'is_pending_reconciliation' => $isPendingReconciliation,
             'has_syscom_raw' => ! empty($order->syscom_order_raw),
@@ -918,8 +985,11 @@ class ProfitabilityService
      *
      * @return array{isr_fee:?float,iva_fee:?float,taxes_fee:?float,status:string,source:string}
      */
-    protected function resolveOrderTaxes(MeliOrder $order, float $grossSale): array
-    {
+    protected function resolveOrderTaxes(
+        MeliOrder $order,
+        float $grossSale,
+        string $saleModality = MeliSaleModalityClassifier::MODALITY_CONVENTIONAL,
+    ): array {
         if ($grossSale <= 0) {
             return [
                 'isr_fee' => 0.0,
@@ -949,6 +1019,25 @@ class ProfitabilityService
             ];
         }
 
+        // En REVENTA, si la API o el detalle de reventa reporta explícitamente impuestos = 0.00 al vendedor,
+        // preservarlo como evidencia real sin asumir que todas las reventas son $0 cuando el campo no existe.
+        if ($saleModality === MeliSaleModalityClassifier::MODALITY_REVENTA) {
+            $explicitReventaTaxes = data_get($raw, 'resale_details.seller_taxes')
+                ?? data_get($raw, 'reventa_details.seller_taxes')
+                ?? data_get($raw, 'taxes.amount');
+            if (is_numeric($explicitReventaTaxes) && (float) $explicitReventaTaxes >= 0) {
+                $totalTax = round((float) $explicitReventaTaxes, 2);
+
+                return [
+                    'isr_fee' => 0.0,
+                    'iva_fee' => $totalTax,
+                    'taxes_fee' => $totalTax,
+                    'status' => 'real',
+                    'source' => 'order_raw_reventa_taxes',
+                ];
+            }
+        }
+
         $billingTaxDetails = data_get($raw, 'billing_tax_details');
         if (is_array($billingTaxDetails) && $billingTaxDetails !== []) {
             $parsedBilling = $this->extractRealTaxesFromBillingDetails($billingTaxDetails);
@@ -963,7 +1052,29 @@ class ProfitabilityService
             }
         }
 
-        // 2. Perfil fiscal de la cuenta (meli_account_tax_profiles) vigente en la fecha de venta
+        // En REVENTA o modalidad pendiente de clasificación, JAMÁS aplicar automáticamente
+        // el perfil fiscal estimado de ventas convencionales ni asumir $0 sin evidencia.
+        if ($saleModality === MeliSaleModalityClassifier::MODALITY_REVENTA) {
+            return [
+                'isr_fee' => null,
+                'iva_fee' => null,
+                'taxes_fee' => null,
+                'status' => 'reventa_pending_tax_evidence',
+                'source' => 'reventa_no_conventional_profile',
+            ];
+        }
+
+        if ($saleModality === MeliSaleModalityClassifier::MODALITY_PENDING_CLASSIFICATION) {
+            return [
+                'isr_fee' => null,
+                'iva_fee' => null,
+                'taxes_fee' => null,
+                'status' => 'pending_classification',
+                'source' => 'pending_classification',
+            ];
+        }
+
+        // 2. Perfil fiscal de la cuenta (meli_account_tax_profiles) vigente en la fecha de venta (solo convencional)
         $profile = $this->resolveTaxProfileForOrder($order);
         if ($profile !== null && $profile->enabled) {
             $orderDate = $order->created_at?->copy()->startOfDay() ?? now()->startOfDay();
@@ -2095,6 +2206,19 @@ class ProfitabilityService
             'date_raw' => $order->created_at?->toDateString(),
             'channel' => 'otro',
             'channel_label' => 'Estimado',
+            'sale_modality' => MeliSaleModalityClassifier::MODALITY_PENDING_CLASSIFICATION,
+            'sale_modality_confidence' => MeliSaleModalityClassifier::CONFIDENCE_AMBIGUOUS,
+            'sale_modality_label' => 'Pendiente clasificación',
+            'sale_modality_source' => 'fallback_error',
+            'sale_modality_signals' => [],
+            'revenue_basis' => 'unclassified',
+            'revenue_basis_label' => 'Pendiente clasificación',
+            'listing_price' => null,
+            'order_paid_amount' => null,
+            'buyer_paid_amount' => null,
+            'seller_revenue' => $grossSale,
+            'ml_borne_commission' => null,
+            'ml_borne_shipping' => null,
             'status' => $order->status ?? 'closed',
             'shipping_status' => $order->shipping_status ?? '—',
             'is_cancelled_or_returned' => false,
@@ -2568,19 +2692,22 @@ class ProfitabilityService
             : null;
 
         $costUnknownCount = $deliveredOrders->filter(fn (array $o) => $o['cost_status'] === 'unknown')->count();
-        $shippingUnknownCount = $deliveredOrders->filter(fn (array $o) => $o['shipping_cost_status'] === 'unknown')->count();
-        $taxesUnknownCount = $deliveredOrders->filter(fn (array $o) => $o['tax_status'] === 'unknown')->count();
+        $shippingUnknownCount = $deliveredOrders->filter(fn (array $o) => in_array($o['shipping_cost_status'], ['unknown', 'pending_classification'], true))->count();
+        $taxesUnknownCount = $deliveredOrders->filter(fn (array $o) => in_array($o['tax_status'], ['unknown', 'reventa_pending_tax_evidence', 'pending_classification'], true))->count();
 
         $dataQuality = [
             'cost_confirmed_count' => $deliveredOrders->filter(fn (array $o) => $o['cost_status'] === 'confirmed')->count(),
             'cost_estimated_count' => $deliveredOrders->filter(fn (array $o) => $o['cost_status'] === 'estimated')->count(),
             'cost_unknown_count' => $costUnknownCount,
-            'shipping_confirmed_count' => $deliveredOrders->filter(fn (array $o) => in_array($o['shipping_cost_status'], ['confirmed_billing', 'confirmed_api', 'confirmed_payload', 'confirmed_zero'], true))->count(),
+            'shipping_confirmed_count' => $deliveredOrders->filter(fn (array $o) => in_array($o['shipping_cost_status'], ['confirmed_billing', 'confirmed_api', 'confirmed_payload', 'confirmed_zero', 'reventa_ml_borne_confirmed'], true))->count(),
             'shipping_estimated_count' => $deliveredOrders->filter(fn (array $o) => $o['shipping_cost_status'] === 'estimated')->count(),
             'shipping_unknown_count' => $shippingUnknownCount,
             'taxes_real_count' => $deliveredOrders->filter(fn (array $o) => $o['tax_status'] === 'real')->count(),
             'taxes_estimated_count' => $deliveredOrders->filter(fn (array $o) => in_array($o['tax_status'], ['estimated_profile', 'confirmed_zero_profile'], true))->count(),
             'taxes_unknown_count' => $taxesUnknownCount,
+            'conventional_orders_count' => $orders->filter(fn (array $o) => ($o['sale_modality'] ?? 'conventional') === MeliSaleModalityClassifier::MODALITY_CONVENTIONAL)->count(),
+            'reventa_orders_count' => $orders->filter(fn (array $o) => ($o['sale_modality'] ?? '') === MeliSaleModalityClassifier::MODALITY_REVENTA)->count(),
+            'pending_classification_orders_count' => $orders->filter(fn (array $o) => ($o['sale_modality'] ?? '') === MeliSaleModalityClassifier::MODALITY_PENDING_CLASSIFICATION)->count(),
             'pending_reconciliation_count' => $orders->filter(fn (array $o) => $o['is_pending_reconciliation'])->count(),
             'cancelled_returned_pending_count' => $cancelledOrders->count(),
             'missing_historical_cost_snapshot_count' => $deliveredOrders->filter(fn (array $o) => ! $o['cost_has_historical_evidence'])->count(),

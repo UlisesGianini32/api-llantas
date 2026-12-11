@@ -467,11 +467,15 @@ class ProfitabilityPaso531ReviewFixesTest extends TestCase
      */
     public function test_h4_meli_order_sync_preserves_shipping_cost_under_lock_in_both_paths(): void
     {
-        $admin = $this->createUser(User::ROLE_ADMIN, 'AdminH4');
+        Carbon::setTestNow(Carbon::parse('2026-12-01 17:00:00', 'America/Hermosillo'));
+
+        try {
+            $admin = $this->createUser(User::ROLE_ADMIN, 'AdminH4');
         $acc = $this->createAccount($admin, '810400001', 'CuentaH4');
         $acc->forceFill(['is_default' => true])->save();
-        $admin->setAttribute('meli_id', '810400001');
-        $admin->setAttribute('meli_access_token', 'TOK_H4');
+            $admin->setAttribute('meli_id', '810400001');
+            $admin->setAttribute('access_token', 'TOK_H4');
+            $admin->setAttribute('meli_access_token', 'TOK_H4');
 
         // Crear orden existente con seller_shipping_cost legado en shipping_raw y columna dedicada
         $existing = MeliOrder::query()->create([
@@ -577,8 +581,11 @@ class ProfitabilityPaso531ReviewFixesTest extends TestCase
         ]);
 
         $afterPath2 = $existing->fresh();
-        $this->assertSame('delivered', $afterPath2->shipping_status);
-        $this->assertSame(142.50, (float) ($afterPath2->shipping_raw['seller_shipping_cost'] ?? 0));
-        $this->assertSame(142.50, (float) $afterPath2->seller_shipping_cost);
+            $this->assertSame('delivered', $afterPath2->shipping_status);
+            $this->assertSame(142.50, (float) ($afterPath2->shipping_raw['seller_shipping_cost'] ?? 0));
+            $this->assertSame(142.50, (float) $afterPath2->seller_shipping_cost);
+        } finally {
+            Carbon::setTestNow();
+        }
     }
 }

@@ -13,6 +13,8 @@ class OrderConsolidatedEconomicsService
 {
     public const QUALITY_ESTIMADA = 'estimada';
 
+    public const QUALITY_PENDIENTE_CLASIFICACION = 'pendiente_clasificacion';
+
     public const QUALITY_PENDIENTE_DATOS_ML = 'pendiente_datos_ml';
 
     public const QUALITY_PENDIENTE_DEVOLUCION = 'pendiente_devolucion';
@@ -32,6 +34,7 @@ class OrderConsolidatedEconomicsService
     /** @var array<string, string> */
     public const QUALITY_LABELS = [
         self::QUALITY_ESTIMADA => 'Estimada',
+        self::QUALITY_PENDIENTE_CLASIFICACION => 'Pendiente de clasificación de modalidad',
         self::QUALITY_PENDIENTE_DATOS_ML => 'Pendiente de datos financieros de ML',
         self::QUALITY_PENDIENTE_DEVOLUCION => 'Pendiente de devolución',
         self::QUALITY_PENDIENTE_INSPECCION => 'Pendiente de inspección',
@@ -92,7 +95,17 @@ class OrderConsolidatedEconomicsService
         Collection $orderReturnCases,
     ): array {
         $currencyId = $this->resolveCurrency($order);
-        $originalSaleCents = (int) round(((float) ($baseOrderData['gross_sale'] ?? 0.0)) * 100);
+        $saleModality = (string) ($baseOrderData['sale_modality'] ?? MeliSaleModalityClassifier::MODALITY_CONVENTIONAL);
+        $saleModalityLabel = (string) ($baseOrderData['sale_modality_label'] ?? 'Convencional');
+        $revenueBasis = (string) ($baseOrderData['revenue_basis'] ?? 'gross_sale');
+        $listingPriceCents = is_numeric($baseOrderData['listing_price'] ?? null)
+            ? (int) round(((float) $baseOrderData['listing_price']) * 100)
+            : null;
+        $buyerPaidAmountCents = is_numeric($baseOrderData['buyer_paid_amount'] ?? null)
+            ? (int) round(((float) $baseOrderData['buyer_paid_amount']) * 100)
+            : null;
+        $sellerRevenueCents = (int) round(((float) ($baseOrderData['seller_revenue'] ?? $baseOrderData['gross_sale'] ?? 0.0)) * 100);
+        $originalSaleCents = $sellerRevenueCents;
         $isCancelledOrReturned = (bool) ($baseOrderData['is_cancelled_or_returned'] ?? false);
         $hasReturnCases = $orderReturnCases->isNotEmpty();
 
@@ -125,7 +138,7 @@ class OrderConsolidatedEconomicsService
         $shippingFeeFloat = $baseOrderData['shipping_fee'] ?? null;
         $shippingStatus = (string) ($baseOrderData['shipping_cost_status'] ?? 'unknown');
         $mlOutboundNetCents = null;
-        if (is_numeric($shippingFeeFloat) && in_array($shippingStatus, ['confirmed_billing', 'confirmed_api', 'confirmed_payload', 'confirmed_zero'], true)) {
+        if (is_numeric($shippingFeeFloat) && in_array($shippingStatus, ['confirmed_billing', 'confirmed_api', 'confirmed_payload', 'confirmed_zero', 'reventa_ml_borne_confirmed'], true)) {
             $mlOutboundNetCents = (int) round(((float) $shippingFeeFloat) * 100);
         } elseif ($reconciliation !== null && $reconciliation->shipping_outbound_cents !== null) {
             $mlOutboundNetCents = $reconciliation->shipping_outbound_cents - ($reconciliation->shipping_bonus_cents ?? 0);
@@ -233,6 +246,9 @@ class OrderConsolidatedEconomicsService
         if ($anyCaseReopened) {
             $pendingReasons[] = self::QUALITY_REABIERTA_AJUSTES;
         }
+        if ($saleModality === MeliSaleModalityClassifier::MODALITY_PENDING_CLASSIFICATION) {
+            $pendingReasons[] = self::QUALITY_PENDIENTE_CLASIFICACION;
+        }
         if ($reconciliation === null
             || $reconciliation->unclassified_events_count > 0
             || $reconciliation->has_incomplete_source_data
@@ -300,6 +316,7 @@ class OrderConsolidatedEconomicsService
 
         // 8. Utilidad operativa conciliada y pérdida definitiva (solo con evidencia económica completa)
         $economicBlockers = array_intersect($pendingReasons, [
+            self::QUALITY_PENDIENTE_CLASIFICACION,
             self::QUALITY_PENDIENTE_DATOS_ML,
             self::QUALITY_PENDIENTE_DEVOLUCION,
             self::QUALITY_PENDIENTE_INSPECCION,
@@ -374,6 +391,12 @@ class OrderConsolidatedEconomicsService
             'meli_order_id' => $order->id,
             'meli_account_id' => $order->meli_account_id,
             'channel' => (string) ($baseOrderData['channel'] ?? 'otro'),
+            'sale_modality' => $saleModality,
+            'sale_modality_label' => $saleModalityLabel,
+            'revenue_basis' => $revenueBasis,
+            'listing_price_cents' => $listingPriceCents,
+            'buyer_paid_amount_cents' => $buyerPaidAmountCents,
+            'seller_revenue_cents' => $sellerRevenueCents,
             'currency_id' => $currencyId,
             'quality_state' => $qualityState,
             'quality_label' => self::QUALITY_LABELS[$qualityState] ?? $qualityState,
@@ -623,6 +646,9 @@ class OrderConsolidatedEconomicsService
 
         if (in_array(self::QUALITY_REABIERTA_AJUSTES, $pendingReasons, true)) {
             return self::QUALITY_REABIERTA_AJUSTES;
+        }
+        if (in_array(self::QUALITY_PENDIENTE_CLASIFICACION, $pendingReasons, true)) {
+            return self::QUALITY_PENDIENTE_CLASIFICACION;
         }
         if (in_array(self::QUALITY_PENDIENTE_DEVOLUCION, $pendingReasons, true)) {
             return self::QUALITY_PENDIENTE_DEVOLUCION;

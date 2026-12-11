@@ -169,6 +169,10 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
         switch (order.shipping_cost_status) {
             case 'confirmed_billing':
                 return <StatusPill label="Billing CXD" tone="emerald" />
+            case 'reventa_ml_borne_confirmed':
+                return <StatusPill label="Envío ML (REVENTA conf.)" tone="emerald" />
+            case 'reventa_ml_borne':
+                return <StatusPill label="Envío a cargo de ML (REVENTA)" tone="sky" />
             case 'confirmed_api':
                 return <StatusPill label="Envío API" tone="emerald" />
             case 'confirmed_payload':
@@ -177,9 +181,21 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                 return <StatusPill label="Envío $0 conf." tone="sky" />
             case 'estimated':
                 return <StatusPill label="Envío estimado" tone="amber" />
+            case 'pending_classification':
+                return <StatusPill label="Pend. clasificación" tone="rose" />
             default:
                 return <StatusPill label="Envío desconocido" tone="rose" />
         }
+    }
+
+    const renderModalityBadge = (order) => {
+        if (order.sale_modality === 'reventa') {
+            return <StatusPill label="Reventa ML" tone="purple" />
+        }
+        if (order.sale_modality === 'pending_classification') {
+            return <StatusPill label="Pend. clasificación" tone="rose" />
+        }
+        return <StatusPill label="Convencional" tone="slate" />
     }
 
     const renderReconciliationBadge = (order) => {
@@ -235,6 +251,15 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
         if (order.meli_fee_source === 'ml_billing') {
             return <StatusPill label="Com. Billing ML" tone="emerald" />
         }
+        if (order.meli_fee_source === 'reventa_included_confirmed') {
+            return <StatusPill label="REVENTA (Billing conf.)" tone="emerald" />
+        }
+        if (order.meli_fee_source === 'reventa_included') {
+            return <StatusPill label="Incluida en REVENTA" tone="purple" />
+        }
+        if (order.meli_fee_source === 'pending_classification') {
+            return <StatusPill label="Pend. clasificación" tone="rose" />
+        }
         if (order.meli_fee_source === 'order_sale_fee') {
             return <StatusPill label="Com. sale_fee" tone="sky" />
         }
@@ -250,6 +275,12 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
     const renderTaxBadge = (order) => {
         if (order.tax_status === 'real') {
             return <StatusPill label="Real ML" tone="emerald" />
+        }
+        if (order.tax_status === 'reventa_pending_tax_evidence') {
+            return <StatusPill label="Pend. evidencia REVENTA" tone="amber" />
+        }
+        if (order.tax_status === 'pending_classification') {
+            return <StatusPill label="Pend. clasificación" tone="rose" />
         }
         if (order.tax_status === 'estimated_profile' || order.tax_status === 'confirmed_zero_profile') {
             return <StatusPill label="Perfil cuenta" tone="purple" />
@@ -810,6 +841,9 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                                         <span> ({order.physical_units} pzas)</span>
                                                     )}
                                                 </p>
+                                                <div className="mt-1 flex flex-wrap gap-1">
+                                                    {renderModalityBadge(order)}
+                                                </div>
                                             </td>
 
                                             <td className="py-3 px-3 space-y-1">
@@ -840,7 +874,18 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                             </td>
 
                                             <td className={`py-3 px-3 text-right font-medium ${isCancelled ? 'line-through text-slate-400' : 'text-slate-800 dark:text-neutral-200'}`}>
-                                                {formatMoney(order.gross_sale)}
+                                                <div>{formatMoney(order.seller_revenue ?? order.gross_sale)}</div>
+                                                {order.sale_modality === 'reventa' && (
+                                                    <div className="text-[10px] font-normal text-slate-500 dark:text-neutral-400 space-y-0.5 mt-0.5">
+                                                        <div>Ingreso vendedor</div>
+                                                        {order.listing_price !== null && order.listing_price !== undefined && (
+                                                            <div>Pub: {formatMoney(order.listing_price)}</div>
+                                                        )}
+                                                        {order.buyer_paid_amount !== null && order.buyer_paid_amount !== undefined && (
+                                                            <div>Comp: {formatMoney(order.buyer_paid_amount)}</div>
+                                                        )}
+                                                    </div>
+                                                )}
                                             </td>
 
                                             <td className="py-3 px-3 text-right text-slate-600 dark:text-neutral-400">

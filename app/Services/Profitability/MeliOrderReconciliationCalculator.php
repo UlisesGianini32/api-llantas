@@ -32,33 +32,54 @@ class MeliOrderReconciliationCalculator
                 $q->where('meli_order_id', $order->id)
                     ->orWhere('order_id', (string) $order->order_id);
             })
+            ->where('reconciliation_status', '!=', 'superseded_by_repair')
             ->orderBy('id')
             ->get();
 
-        // Comisiones (CV / BV)
+        $modalityInfo = (new MeliSaleModalityClassifier())->classify($order);
+        $isReventa = $modalityInfo['modality'] === MeliSaleModalityClassifier::MODALITY_REVENTA;
+
+        // Comisiones (CV / BV) — excluir cargos informativos absorbidos por ML en REVENTA
         $cvEvents = $events->filter(fn (FinancialSourceEvent $e) => $e->source === FinancialSourceEvent::SOURCE_ML_BILLING
+            && $e->event_role === FinancialSourceEvent::ROLE_AUTHORITATIVE
+            && $e->reconciliation_status !== 'absorbed_by_ml_reventa'
             && $e->event_category === 'commission'
             && $e->movement_type === 'CHARGE');
         $bvEvents = $events->filter(fn (FinancialSourceEvent $e) => $e->source === FinancialSourceEvent::SOURCE_ML_BILLING
+            && $e->event_role === FinancialSourceEvent::ROLE_AUTHORITATIVE
+            && $e->reconciliation_status !== 'absorbed_by_ml_reventa'
             && $e->event_category === 'commission'
             && $e->movement_type === 'BONUS');
+
+        $absorbedReventaEvents = $events->filter(fn (FinancialSourceEvent $e) => $e->source === FinancialSourceEvent::SOURCE_ML_BILLING
+            && $e->reconciliation_status === 'absorbed_by_ml_reventa');
+
+        // Billing vacío (results_count=0) NO equivale a liquidación confirmada en REVENTA.
+        // Solo se considera confirmado por Billing cuando existen eventos reales de Billing (autoritativos o absorbed_by_ml_reventa).
+        $reventaBillingConfirmed = $isReventa
+            && ! $hasIncompleteSourceData
+            && ($absorbedReventaEvents->isNotEmpty() || $events->contains(fn (FinancialSourceEvent $e) => $e->source === FinancialSourceEvent::SOURCE_ML_BILLING));
 
         $hasBillingCommission = $cvEvents->isNotEmpty() || $bvEvents->isNotEmpty();
         $commissionOriginalCents = $hasBillingCommission
             ? (int) $cvEvents->sum(fn (FinancialSourceEvent $e) => abs((int) $e->amount_cents))
-            : null;
+            : ($reventaBillingConfirmed ? 0 : null);
         $commissionBonusCents = $hasBillingCommission
             ? (int) $bvEvents->sum(fn (FinancialSourceEvent $e) => abs((int) $e->amount_cents))
-            : null;
+            : ($reventaBillingConfirmed ? 0 : null);
         $commissionNetCents = $hasBillingCommission
             ? ($commissionOriginalCents - $commissionBonusCents)
-            : null;
+            : ($reventaBillingConfirmed ? 0 : null);
 
         // Envío de ida (authoritative CHARGE/CXD vs informative ml_shipment_costs)
         $cxdEvents = $events->filter(fn (FinancialSourceEvent $e) => $e->source === FinancialSourceEvent::SOURCE_ML_BILLING
+            && $e->event_role === FinancialSourceEvent::ROLE_AUTHORITATIVE
+            && $e->reconciliation_status !== 'absorbed_by_ml_reventa'
             && $e->event_category === 'shipping_outbound'
             && $e->movement_type === 'CHARGE');
         $bxdEvents = $events->filter(fn (FinancialSourceEvent $e) => $e->source === FinancialSourceEvent::SOURCE_ML_BILLING
+            && $e->event_role === FinancialSourceEvent::ROLE_AUTHORITATIVE
+            && $e->reconciliation_status !== 'absorbed_by_ml_reventa'
             && $e->event_category === 'shipping_bonus'
             && $e->movement_type === 'BONUS');
         $shipmentCostInformativeEvents = $events->filter(fn (FinancialSourceEvent $e) => $e->source === FinancialSourceEvent::SOURCE_ML_SHIPMENT_COSTS
@@ -100,7 +121,11 @@ class MeliOrderReconciliationCalculator
         if ($cxdEvents->isNotEmpty()) {
             $shippingOutboundCents = (int) $cxdEvents->sum(fn (FinancialSourceEvent $e) => abs((int) $e->amount_cents));
             $shippingOutboundSource = 'ml_billing_cxd_authoritative';
-        } elseif ($shipmentCostInformativeEvents->isNotEmpty()) {
+        } elseif ($reventaBillingConfirmed) {
+            // En REVENTA el envío corre por cuenta de ML salvo que exista un CXD autoritativo a cargo del vendedor.
+            $shippingOutboundCents = 0;
+            $shippingOutboundSource = 'reventa_ml_borne_confirmed';
+        } elseif ($shipmentCostInformativeEvents->isNotEmpty() && ! $isReventa) {
             // Usar la observación más reciente de shipments/{id}/costs (nunca sumar revisiones repetidas)
             $latestShipCost = $shipmentCostInformativeEvents->last();
             $shippingOutboundCents = abs((int) $latestShipCost->amount_cents);
@@ -109,7 +134,7 @@ class MeliOrderReconciliationCalculator
 
         $shippingBonusCents = $bxdEvents->isNotEmpty()
             ? (int) $bxdEvents->sum(fn (FinancialSourceEvent $e) => abs((int) $e->amount_cents))
-            : ($cxdEvents->isNotEmpty() ? 0 : null);
+            : (($cxdEvents->isNotEmpty() || $reventaBillingConfirmed) ? 0 : null);
 
         // Envío de devolución informado (return-cost) vs conciliado (solo Billing autoritativo de devolución)
         $returnCostEvents = $events->filter(fn (FinancialSourceEvent $e) => $e->source === FinancialSourceEvent::SOURCE_ML_RETURN_COST);
@@ -168,7 +193,8 @@ class MeliOrderReconciliationCalculator
 
         // Estado general de conciliación
         $hasAuthoritativeBilling = $events->contains(fn (FinancialSourceEvent $e) => $e->source === FinancialSourceEvent::SOURCE_ML_BILLING
-            && $e->event_role === FinancialSourceEvent::ROLE_AUTHORITATIVE);
+            && $e->event_role === FinancialSourceEvent::ROLE_AUTHORITATIVE)
+            || $reventaBillingConfirmed;
 
         $reconciliationStatus = $this->deriveReconciliationStatus(
             unclassifiedCount: $unclassifiedCount,
@@ -186,6 +212,11 @@ class MeliOrderReconciliationCalculator
             && (($taxIsrOriginalCents ?? 0) - ($taxIsrRefundedCents ?? 0)) === 0;
 
         $summaryMeta = array_merge([
+            'sale_modality' => $modalityInfo['modality'],
+            'sale_modality_confidence' => $modalityInfo['confidence'],
+            'sale_modality_source' => $modalityInfo['source'],
+            'reventa_charges_included_in_net' => $isReventa,
+            'absorbed_ml_reventa_events_count' => $absorbedReventaEvents->count(),
             'shipping_outbound_source' => $shippingOutboundSource,
             'sale_period' => $salePeriod,
             'adjustment_periods' => $adjustmentPeriods,
