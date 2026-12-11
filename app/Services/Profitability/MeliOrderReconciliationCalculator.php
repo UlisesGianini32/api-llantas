@@ -191,6 +191,13 @@ class MeliOrderReconciliationCalculator
         // Estado de reclamo, devolución y dinero
         [$returnStatus, $moneyStatus, $returnMeta] = $this->deriveReturnAndMoneyStatus($order, $events);
 
+        // P0-05 (Caso D): detectar bonificaciones sin cargo original (comisión o envío)
+        // para impedir que una comisión/envío neto negativo genere utilidad ficticia.
+        $hasOrphanCommissionBonus = $bvEvents->isNotEmpty() && $cvEvents->isEmpty();
+        $hasOrphanShippingBonus = $bxdEvents->isNotEmpty() && $cxdEvents->isEmpty();
+        $hasOrphanBonusWithoutOriginal = $hasOrphanCommissionBonus || $hasOrphanShippingBonus;
+        $effectiveIncompleteSourceData = $hasIncompleteSourceData || $hasOrphanBonusWithoutOriginal;
+
         // Estado general de conciliación
         $hasAuthoritativeBilling = $events->contains(fn (FinancialSourceEvent $e) => $e->source === FinancialSourceEvent::SOURCE_ML_BILLING
             && $e->event_role === FinancialSourceEvent::ROLE_AUTHORITATIVE)
@@ -200,7 +207,7 @@ class MeliOrderReconciliationCalculator
             unclassifiedCount: $unclassifiedCount,
             returnStatus: $returnStatus,
             moneyStatus: $moneyStatus,
-            hasIncompleteSourceData: $hasIncompleteSourceData,
+            hasIncompleteSourceData: $effectiveIncompleteSourceData,
             hasAuthoritativeBilling: $hasAuthoritativeBilling,
         );
 
@@ -224,6 +231,9 @@ class MeliOrderReconciliationCalculator
             'has_authoritative_billing' => $hasAuthoritativeBilling,
             'platform_net_charges_zero' => $platformNetChargesZero,
             'platform_net_taxes_zero' => $platformNetTaxesZero,
+            'has_orphan_bonus_without_original_charge' => $hasOrphanBonusWithoutOriginal,
+            'orphan_commission_bonus' => $hasOrphanCommissionBonus,
+            'orphan_shipping_bonus' => $hasOrphanShippingBonus,
             'physical_receipt_confirmed' => false,
             'return_cost_zero_is_informative_only' => $shippingReturnInformedCents === 0,
         ], $returnMeta, $extraMeta);
@@ -249,7 +259,7 @@ class MeliOrderReconciliationCalculator
                 'tax_isr_refunded_cents' => $taxIsrRefundedCents,
                 'unclassified_events_count' => $unclassifiedCount,
                 'has_cross_month_adjustments' => $hasCrossMonthAdjustments,
-                'has_incomplete_source_data' => $hasIncompleteSourceData,
+                'has_incomplete_source_data' => $effectiveIncompleteSourceData,
                 'last_synced_at' => $now,
                 'summary_meta' => $summaryMeta,
             ]

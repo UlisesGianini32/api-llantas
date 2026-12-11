@@ -265,24 +265,44 @@ class ProfitabilityController extends Controller
             fputcsv($handle, ['Total Retenciones Fiscales ML (Flujo, no gasto definitivo):', $fmtSummaryMoney($metrics['total_taxes_fees'] ?? null, '-$', (bool) ($dq['total_taxes_fees_is_partial'] ?? false))]);
             fputcsv($handle, ['TOTAL ESTIMADO A RECIBIR EN MERCADO LIBRE:', $fmtSummaryMoney($metrics['total_meli_net_received'] ?? null, '$', (bool) ($dq['total_taxes_fees_is_partial'] ?? false) || (bool) ($dq['total_shipping_fees_is_partial'] ?? false))]);
             fputcsv($handle, ['Costo Mercancia (SYSCOM/Llantas):', $fmtSummaryMoney($metrics['total_product_cost'] ?? null, '-$', (bool) ($dq['total_product_cost_is_partial'] ?? false))]);
-            fputcsv($handle, ['UTILIDAD OPERATIVA ESTIMADA (ANTES DE RETENCIONES):', $fmtSummaryMoney($metrics['total_operating_profit_estimated'] ?? null, '$', (bool) ($dq['total_product_cost_is_partial'] ?? false) || (bool) ($dq['total_shipping_fees_is_partial'] ?? false))]);
-            fputcsv($handle, ['FLUJO NETO ESTIMADO TRAS RETENCIONES (NO CONCILIADO):', $fmtSummaryMoney($metrics['total_net_profit'] ?? null, '$', (bool) ($dq['total_net_profit_is_partial'] ?? false))]);
-            fputcsv($handle, ['Margen Estimado tras Retenciones:', $metrics['profit_margin_pct'] !== null ? ($metrics['profit_margin_pct'].'%') : 'DESCONOCIDO']);
+            $opRec = is_array($metrics['operating_reconciliation'] ?? null) ? $metrics['operating_reconciliation'] : [];
+            $cov = is_array($metrics['coverage'] ?? null) ? $metrics['coverage'] : [];
+            $opCov = is_array($cov['operating'] ?? null) ? $cov['operating'] : [];
+            $cfCov = is_array($cov['cashflow'] ?? null) ? $cov['cashflow'] : [];
+            $pb = is_array($metrics['profit_breakdown'] ?? null) ? $metrics['profit_breakdown'] : [];
+
+            fputcsv($handle, ['UTILIDAD OPERATIVA ESTIMADA (ANTES DE RETENCIONES):', $fmtSummaryMoney($metrics['total_operating_profit_estimated'] ?? null, '$', (bool) ($opCov['is_partial'] ?? false))]);
+            fputcsv($handle, ['Cobertura Utilidad Operativa (pedidos / ventas):', ($opCov['included_count'] ?? 0).'/'.($opCov['total_active_count'] ?? 0).' ('.($opCov['orders_coverage_pct'] ?? 100).'%) | Ventas: '.($opCov['sales_coverage_pct'] ?? 100).'%']);
+            if (! empty($opRec['has_bridge_difference'])) {
+                fputcsv($handle, ['Puente de cuadre Utilidad Operativa (activas excluidas por bloqueo/faltantes):', '$'.number_format((float) ($opRec['bridge_amount'] ?? 0), 2).' ('.($opRec['excluded_orders_count'] ?? 0).' ordenes excluidas)']);
+            }
+            fputcsv($handle, ['Utilidad Operativa Verificada vs Estimada (conjuntos disjuntos):', '$'.number_format((float) ($pb['operating_profit_verified']['amount'] ?? 0), 2).' ('.($pb['operating_profit_verified']['orders_count'] ?? 0).' ord.) / $'.number_format((float) ($pb['operating_profit_estimated_only']['amount'] ?? 0), 2).' ('.($pb['operating_profit_estimated_only']['orders_count'] ?? 0).' ord.)']);
+            fputcsv($handle, ['Utilidad Operativa del Subconjunto con Informacion Fiscal:', $fmtSummaryMoney($cfCov['operating_profit_subset'] ?? null, '$', (bool) ($cfCov['is_partial'] ?? false))]);
+            fputcsv($handle, ['Retenciones del Subconjunto Fiscal:', $fmtSummaryMoney($cfCov['taxes_subset'] ?? null, '-$', (bool) ($cfCov['is_partial'] ?? false))]);
+            fputcsv($handle, ['FLUJO NETO ESTIMADO DEL SUBCONJUNTO FISCAL:', $fmtSummaryMoney($metrics['total_net_profit'] ?? null, '$', (bool) ($cfCov['is_partial'] ?? false))]);
+            fputcsv($handle, ['Cobertura Flujo Neto (pedidos / ventas):', ($cfCov['included_count'] ?? 0).'/'.($cfCov['total_active_count'] ?? 0).' ('.($cfCov['orders_coverage_pct'] ?? 100).'%) | Ventas: '.($cfCov['sales_coverage_pct'] ?? 100).'%']);
+            fputcsv($handle, ['Margen Estimado tras Retenciones (sobre subconjunto fiscal):', $metrics['profit_margin_pct'] !== null ? ($metrics['profit_margin_pct'].'%') : 'DESCONOCIDO']);
+            fputcsv($handle, ['Base Elegible para Comisiones:', '$'.number_format((float) ($pb['commission_eligible']['base_amount'] ?? 0), 2).' ('.($pb['commission_eligible']['orders_count'] ?? 0).' ordenes elegibles; '.($pb['commission_eligible']['excluded_orders_count'] ?? 0).' excluidas)']);
             fputcsv($handle, []);
             fputcsv($handle, ['INDICADORES DE CALIDAD DE DATOS:']);
             fputcsv($handle, ['Costo confirmado / estimado / desconocido:', ($dq['cost_confirmed_count'] ?? 0).' / '.($dq['cost_estimated_count'] ?? 0).' / '.($dq['cost_unknown_count'] ?? 0)]);
             fputcsv($handle, ['Envio confirmado / estimado / desconocido:', ($dq['shipping_confirmed_count'] ?? 0).' / '.($dq['shipping_estimated_count'] ?? 0).' / '.($dq['shipping_unknown_count'] ?? 0)]);
             fputcsv($handle, ['Retenciones reales / estimadas perfil / desconocidas:', ($dq['taxes_real_count'] ?? 0).' / '.($dq['taxes_estimated_count'] ?? 0).' / '.($dq['taxes_unknown_count'] ?? 0)]);
             fputcsv($handle, ['Ordenes pendientes de conciliacion:', $dq['pending_reconciliation_count'] ?? 0]);
+            fputcsv($handle, ['Ordenes Syscom con folio / sin folio (clasificadas por catalogo/SKU):', ($dq['syscom_with_folio_count'] ?? 0).' / '.($dq['syscom_without_folio_count'] ?? 0)]);
             fputcsv($handle, ['Ordenes sin snapshot historico de costo:', $dq['missing_historical_cost_snapshot_count'] ?? 0]);
             fputcsv($handle, ['Ordenes con comision ML por hipotesis (sin evidencia ML):', $dq['hypothesis_fee_orders_count'] ?? 0]);
             fputcsv($handle, ['Modalidad de venta (Convencional / Reventa ML / Pendiente clasificacion):', ($dq['conventional_orders_count'] ?? 0).' / '.($dq['reventa_orders_count'] ?? 0).' / '.($dq['pending_classification_orders_count'] ?? 0)]);
             fputcsv($handle, []);
             fputcsv($handle, ['SIMULACION REFERENCIAL DE COMISION (NO HABILITA CIERRE NI PAGO):']);
             fputcsv($handle, ['Base de calculo:', $metrics['commission']['base_label']]);
+            fputcsv($handle, ['Importe base:', '$'.number_format((float) ($metrics['commission']['base_amount'] ?? 0), 2)]);
             fputcsv($handle, ['Porcentaje simulado:', $metrics['commission']['rate_pct'].'%']);
             fputcsv($handle, ['Comision referencial estimada:', '$'.number_format($metrics['commission']['user_amount'], 2)]);
-            fputcsv($handle, ['Remanente estimado empresa:', '$'.number_format($metrics['commission']['company_amount'], 2)]);
+            fputcsv($handle, ['Remanente estimado empresa (mismo universo):', '$'.number_format($metrics['commission']['company_amount'], 2)]);
+            if (! empty($metrics['commission']['warning'])) {
+                fputcsv($handle, ['Advertencia simulador:', $metrics['commission']['warning']]);
+            }
             fputcsv($handle, []);
             fputcsv($handle, [
                 'ID Orden ML',
