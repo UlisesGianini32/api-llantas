@@ -49,11 +49,13 @@ class ProfitabilityPerformanceP0Test extends TestCase
     ): MeliOrder {
         $sku = 'SYS-P0-1';
         $mlm = 'MLM990000001';
+        $digits = preg_replace('/\D+/', '', $orderId) ?: '1';
+        $shippingId = (int) ('46'.str_pad(substr($digits, -9), 9, '0', STR_PAD_LEFT));
 
         $order = MeliOrder::query()->create([
             'meli_account_id' => $account->id,
             'order_id' => $orderId,
-            'shipping_id' => 'SHP-'.$orderId,
+            'shipping_id' => $shippingId,
             'status' => 'paid',
             'shipping_status' => 'delivered',
             'syscom_order_folio' => 'F-'.$orderId,
@@ -74,7 +76,7 @@ class ProfitabilityPerformanceP0Test extends TestCase
                     'unit_price' => $gross,
                     'sale_fee' => $saleFee,
                 ]],
-                'shipping' => ['id' => 'SHP-'.$orderId],
+                'shipping' => ['id' => $shippingId],
             ],
             'created_at' => $createdAt,
             'updated_at' => $createdAt,

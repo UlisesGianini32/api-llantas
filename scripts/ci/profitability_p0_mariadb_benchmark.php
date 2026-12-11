@@ -140,7 +140,7 @@ foreach ($sizes as $size) {
         $isCancelled = ($i % 25 === 0);
         $gross = 1000.00 + (($i % 10) * 125.50);
         $saleFee = round($gross * 0.15, 2);
-        $shippingId = ($i % 15 === 0) ? '450000'.(int) ($i / 15) : (string) (44000000000 + $i);
+        $shippingId = ($i % 15 === 0) ? (int) ('450000'.(int) ($i / 15)) : (44000000000 + $i);
 
         $orderIdStr = (string) (2000050000000000 + $i);
         $order = MeliOrder::query()->create([
@@ -212,7 +212,7 @@ foreach ($sizes as $size) {
             return [
                 'date_range_all' => DB::select('EXPLAIN SELECT id, created_at FROM meli_orders WHERE created_at BETWEEN ? AND ? ORDER BY created_at DESC, id DESC LIMIT 250', [$from, $to]),
                 'date_range_account' => DB::select('EXPLAIN SELECT id, created_at FROM meli_orders WHERE meli_account_id = ? AND created_at BETWEEN ? AND ? ORDER BY created_at DESC, id DESC LIMIT 250', [$acc1->id, $from, $to]),
-                'shared_shipping' => DB::select("EXPLAIN SELECT shipping_id FROM meli_orders WHERE shipping_id IN ('4500001', '4500002') GROUP BY shipping_id HAVING COUNT(*) > 1"),
+                'shared_shipping' => DB::select('EXPLAIN SELECT shipping_id FROM meli_orders WHERE shipping_id IN (4500001, 4500002) GROUP BY shipping_id HAVING COUNT(*) > 1'),
             ];
         };
 

@@ -67,6 +67,7 @@ jobs:
       - name: Install Composer & NPM dependencies + Vite build
         run: |
           php -v
+          test -f .env || cp .env.example .env
           composer install --no-interaction --prefer-dist --no-progress
           npm ci --no-audit --no-fund
           npm run build
