@@ -8,6 +8,7 @@ use Illuminate\Contracts\Cache\LockProvider;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Cache\Repository;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 /**
@@ -15,7 +16,9 @@ use Illuminate\Support\Facades\Schema;
  *
  * - Usa store 'file' cuando el default es 'database' para garantizar 0 escrituras en BD durante GET.
  * - Aísla claves por versión global, versión por cuenta, autorización y cuentas accesibles.
- * - Protege contra cache stampede mediante lock acotado con doble verificación.
+ * - Protege contra cache stampede mediante lock acotado + stale-while-revalidate sin re-ejecutar
+ *   el resolver ante excepciones ni permitir recálculos concurrentes tras LockTimeoutException.
+ * - Invalida únicamente después del COMMIT efectivo de transacciones BD (DB::afterCommit).
  */
 class ProfitabilityCacheService
 {
@@ -25,7 +28,16 @@ class ProfitabilityCacheService
 
     private const SUMMARY_KEY_PREFIX = 'profitability:v1:summary:';
 
+    private const STALE_KEY_SUFFIX = ':stale';
+
     private const LOCK_KEY_PREFIX = 'profitability:v1:lock:';
+
+    private const VERSION_LOCK_KEY = 'profitability:v1:version_lock';
+
+    private const MAX_CACHEABLE_ORDER_IDS = 50000;
+
+    /** @var array<string, bool> */
+    private static array $pendingAfterCommitScopes = [];
 
     public function isEnabled(): bool
     {
@@ -64,24 +76,73 @@ class ProfitabilityCacheService
     }
 
     /**
-     * Invalida la caché de rentabilidad de forma O(1) incrementando el token de versión.
-     * Si se proporciona $accountId, invalida tanto esa cuenta como vistas agregadas ('all').
+     * Invalida la caché de rentabilidad de forma segura:
+     * - Si hay una transacción BD abierta, difiere la invalidación hasta después del COMMIT efectivo
+     *   (evita que lectores concurrentes cacheen datos viejos bajo la versión nueva).
+     * - Si no hay transacción abierta, incrementa atómicamente de inmediato.
      */
     public function invalidate(?int $accountId = null): void
     {
+        $scopeToken = $accountId !== null && $accountId > 0 ? 'acc:'.$accountId : 'global';
+
+        try {
+            if (DB::transactionLevel() > 0) {
+                if (isset(self::$pendingAfterCommitScopes[$scopeToken])) {
+                    return;
+                }
+                self::$pendingAfterCommitScopes[$scopeToken] = true;
+
+                DB::afterCommit(function () use ($accountId, $scopeToken): void {
+                    unset(self::$pendingAfterCommitScopes[$scopeToken]);
+                    $this->bumpVersionsAtomically($accountId);
+                });
+
+                return;
+            }
+        } catch (\Throwable) {
+            // Si no hay conexión BD activa, continuar con invalidación inmediata
+        }
+
+        $this->bumpVersionsAtomically($accountId);
+    }
+
+    /**
+     * Incremento atómico de versión global (y por cuenta) protegido por lock corto
+     * para evitar condiciones de carrera en stores de archivo o memoria.
+     */
+    private function bumpVersionsAtomically(?int $accountId): void
+    {
         try {
             $store = $this->store();
-            $nextGlobal = ((int) $store->get(self::GLOBAL_VERSION_KEY, 1)) + 1;
-            $store->forever(self::GLOBAL_VERSION_KEY, $nextGlobal);
+            $bump = function () use ($store, $accountId): void {
+                $this->atomicIncrementForever($store, self::GLOBAL_VERSION_KEY);
+                if ($accountId !== null && $accountId > 0) {
+                    $this->atomicIncrementForever($store, self::ACCOUNT_VERSION_PREFIX.$accountId);
+                }
+            };
 
-            if ($accountId !== null && $accountId > 0) {
-                $accKey = self::ACCOUNT_VERSION_PREFIX.$accountId;
-                $nextAcc = ((int) $store->get($accKey, 1)) + 1;
-                $store->forever($accKey, $nextAcc);
+            $rawStore = $store->getStore();
+            if ($rawStore instanceof LockProvider) {
+                try {
+                    $rawStore->lock(self::VERSION_LOCK_KEY, 5)->block(2, $bump);
+
+                    return;
+                } catch (LockTimeoutException) {
+                    // Fallback seguro con incremento directo si el lock de versión expiró
+                }
             }
+
+            $bump();
         } catch (\Throwable) {
             // Nunca romper flujos de escritura de órdenes/devoluciones si el store de caché falla
         }
+    }
+
+    private function atomicIncrementForever(Repository $store, string $key): void
+    {
+        $current = (int) $store->get($key, 0);
+        $next = max($current + 1, (int) round(microtime(true) * 1000));
+        $store->forever($key, $next);
     }
 
     /**
@@ -134,11 +195,18 @@ class ProfitabilityCacheService
      */
     public function buildSummaryKey(string $scopeKey, array $normalizedParams, ?int $singleAccountId = null): string
     {
-        $store = $this->store();
-        $globalVersion = (int) $store->get(self::GLOBAL_VERSION_KEY, 1);
-        $accountVersion = ($singleAccountId !== null && $singleAccountId > 0)
-            ? (int) $store->get(self::ACCOUNT_VERSION_PREFIX.$singleAccountId, 1)
-            : 0;
+        $globalVersion = 1;
+        $accountVersion = 0;
+
+        try {
+            $store = $this->store();
+            $globalVersion = (int) $store->get(self::GLOBAL_VERSION_KEY, 1);
+            $accountVersion = ($singleAccountId !== null && $singleAccountId > 0)
+                ? (int) $store->get(self::ACCOUNT_VERSION_PREFIX.$singleAccountId, 1)
+                : 0;
+        } catch (\Throwable) {
+            // Fallback determinístico si el store no está disponible
+        }
 
         $payload = [
             'gv' => $globalVersion,
@@ -160,7 +228,11 @@ class ProfitabilityCacheService
     }
 
     /**
-     * Obtiene o calcula el resumen con protección contra cache stampede (lock + doble lectura).
+     * Obtiene o calcula el resumen con protección estricta contra cache stampede (P0.1-02):
+     * - Jamás re-ejecuta $resolver() cuando $resolver() lanza una excepción.
+     * - Ante LockTimeoutException: re-lee caché -> devuelve stale si existe -> si no, lanza
+     *   ProfitabilityCacheBusyException para impedir que múltiples peticiones recalculen en paralelo.
+     * - Aplica límite de tamaño de payload cacheable y limpieza probabilística de archivos expirados.
      *
      * @template T
      *
@@ -173,46 +245,152 @@ class ProfitabilityCacheService
             return $resolver();
         }
 
+        $store = null;
         try {
             $store = $this->store();
             $cached = $store->get($cacheKey);
             if ($cached !== null) {
                 return $cached;
             }
+        } catch (\Throwable) {
+            // Si el backend de caché falla al leer, ejecutar el resolver una sola vez sin envolverlo en reintento
+            return $resolver();
+        }
 
-            $ttl = $this->ttlSeconds();
-            $lockSeconds = max(5, (int) config('profitability.summary_cache_lock_seconds', 45));
-            $waitSeconds = max(1, (int) config('profitability.summary_cache_lock_wait_seconds', 10));
-            $lockKey = self::LOCK_KEY_PREFIX.substr(hash('sha256', $cacheKey), 0, 32);
+        $ttl = $this->ttlSeconds();
+        $staleTtl = max($ttl * 4, 1800);
+        $staleKey = $cacheKey.self::STALE_KEY_SUFFIX;
+        $lockSeconds = max(5, (int) config('profitability.summary_cache_lock_seconds', 45));
+        $waitSeconds = max(1, (int) config('profitability.summary_cache_lock_wait_seconds', 10));
+        $lockKey = self::LOCK_KEY_PREFIX.substr(hash('sha256', $cacheKey), 0, 32);
 
-            $rawStore = $store->getStore();
-            if ($rawStore instanceof LockProvider) {
-                try {
-                    return $rawStore->lock($lockKey, $lockSeconds)->block($waitSeconds, function () use ($store, $cacheKey, $ttl, $resolver) {
+        $rawStore = $store->getStore();
+        if ($rawStore instanceof LockProvider) {
+            $lock = $rawStore->lock($lockKey, $lockSeconds);
+
+            try {
+                return $lock->block($waitSeconds, function () use ($store, $cacheKey, $staleKey, $ttl, $staleTtl, $resolver) {
+                    $afterLock = null;
+                    try {
                         $afterLock = $store->get($cacheKey);
-                        if ($afterLock !== null) {
-                            return $afterLock;
+                    } catch (\Throwable) {
+                        $afterLock = null;
+                    }
+
+                    if ($afterLock !== null) {
+                        return $afterLock;
+                    }
+
+                    // Cualquier excepción de $resolver() se propaga UNA sola vez y el lock se libera en finally de block()
+                    $value = $resolver();
+                    $this->safePut($store, $cacheKey, $staleKey, $value, $ttl, $staleTtl);
+
+                    return $value;
+                });
+            } catch (LockTimeoutException) {
+                // Jamás caer en recálculo paralelo tras LockTimeoutException:
+                // 1) Re-verificar si el holder terminó justo al vencer el wait
+                try {
+                    $fresh = $store->get($cacheKey);
+                    if ($fresh !== null) {
+                        return $fresh;
+                    }
+                    // 2) Servir snapshot stale reciente si existe
+                    $stale = $store->get($staleKey);
+                    if ($stale !== null) {
+                        return $stale;
+                    }
+                } catch (\Throwable) {
+                    // Continuar a excepción controlada de ocupación
+                }
+
+                throw new ProfitabilityCacheBusyException(
+                    'El resumen financiero de este periodo se está calculando en otra solicitud. Intenta nuevamente en unos segundos.'
+                );
+            }
+        }
+
+        // Store sin soporte de LockProvider (ej. fallback) -> ejecutar resolver exactamente una vez
+        $value = $resolver();
+        $this->safePut($store, $cacheKey, $staleKey, $value, $ttl, $staleTtl);
+
+        return $value;
+    }
+
+    /**
+     * Limpieza acotada de entradas expiradas en el store 'file' (sin requerir workers).
+     */
+    public function pruneExpiredFileCache(int $maxFilesToScan = 40): int
+    {
+        if ($this->resolveStoreName() !== 'file') {
+            return 0;
+        }
+
+        $basePath = (string) config('cache.stores.file.path', storage_path('framework/cache/data'));
+        if ($basePath === '' || ! is_dir($basePath)) {
+            return 0;
+        }
+
+        $deleted = 0;
+        $scanned = 0;
+        $now = time();
+
+        try {
+            $iterator = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($basePath, \FilesystemIterator::SKIP_DOTS),
+                \RecursiveIteratorIterator::LEAVES_ONLY
+            );
+
+            foreach ($iterator as $fileInfo) {
+                if ($scanned >= $maxFilesToScan) {
+                    break;
+                }
+                if (! $fileInfo->isFile()) {
+                    continue;
+                }
+                $scanned++;
+                $path = $fileInfo->getPathname();
+                $fh = @fopen($path, 'rb');
+                if ($fh === false) {
+                    continue;
+                }
+                $header = fread($fh, 10);
+                fclose($fh);
+
+                if (is_string($header) && strlen($header) === 10 && ctype_digit($header)) {
+                    $expireAt = (int) $header;
+                    if ($expireAt > 0 && $expireAt < $now && $expireAt < 9999999999) {
+                        if (@unlink($path)) {
+                            $deleted++;
                         }
-
-                        $value = $resolver();
-                        $store->put($cacheKey, $value, $ttl);
-
-                        return $value;
-                    });
-                } catch (LockTimeoutException) {
-                    $afterTimeout = $store->get($cacheKey);
-                    if ($afterTimeout !== null) {
-                        return $afterTimeout;
                     }
                 }
             }
-
-            $value = $resolver();
-            $store->put($cacheKey, $value, $ttl);
-
-            return $value;
         } catch (\Throwable) {
-            return $resolver();
+            // Limpieza best-effort; jamás afectar la petición
+        }
+
+        return $deleted;
+    }
+
+    private function safePut(Repository $store, string $cacheKey, string $staleKey, mixed $value, int $ttl, int $staleTtl): void
+    {
+        try {
+            if (is_array($value) && isset($value['filtered_order_ids']) && is_array($value['filtered_order_ids'])) {
+                if (count($value['filtered_order_ids']) > self::MAX_CACHEABLE_ORDER_IDS) {
+                    return;
+                }
+            }
+
+            $store->put($cacheKey, $value, $ttl);
+            $store->put($staleKey, $value, $staleTtl);
+
+            // Limpieza probabilística (2% de escrituras en store file) para evitar acumulación en disco
+            if ($this->resolveStoreName() === 'file' && random_int(1, 50) === 1) {
+                $this->pruneExpiredFileCache(40);
+            }
+        } catch (\Throwable) {
+            // Fallo de escritura de caché nunca debe romper la respuesta financiera
         }
     }
 }

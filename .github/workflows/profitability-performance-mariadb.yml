@@ -1,0 +1,104 @@
+name: Profitability P0 MariaDB 10.5.29 Validation
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fix/profitability-performance-p0
+  pull_request:
+    branches:
+      - deploy/autopartes-hmo-r6
+
+concurrency:
+  group: profitability-p0-mariadb-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mariadb-10-5-29-profitability:
+    name: PHP 8.4 + MariaDB 10.5.29 Regression, Concurrency, EXPLAIN & Benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    services:
+      mariadb:
+        image: mariadb:10.5.29
+        env:
+          MARIADB_ROOT_PASSWORD: root_isolated_ci_pw
+          MARIADB_DATABASE: profitability_p0_test
+        ports:
+          - 33080:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot_isolated_ci_pw --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    env:
+      APP_ENV: testing
+      APP_KEY: base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+      DB_CONNECTION: mysql
+      DB_HOST: 127.0.0.1
+      DB_PORT: "33080"
+      DB_DATABASE: profitability_p0_test
+      DB_USERNAME: prof_test_user
+      DB_PASSWORD: prof_test_user_pw
+      CACHE_STORE: file
+      PROFITABILITY_SUMMARY_CACHE_STORE: file
+      QUEUE_CONNECTION: sync
+      SESSION_DRIVER: array
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          extensions: pdo_mysql, pdo_sqlite, mbstring, xml, bcmath, gd, curl, json, zip, fileinfo, iconv, dom, simplexml, xmlreader, xmlwriter
+          coverage: none
+
+      - name: Setup Node.js & build Vite assets
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install Composer & NPM dependencies + Vite build
+        run: |
+          php -v
+          composer install --no-interaction --prefer-dist --no-progress
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Provision isolated MariaDB 10.5.29 database & verify exact version
+        run: |
+          mysql -h 127.0.0.1 -P 33080 -uroot -proot_isolated_ci_pw -e "
+            SELECT VERSION() AS mariadb_version;
+            CREATE DATABASE IF NOT EXISTS profitability_p0_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+            CREATE USER IF NOT EXISTS 'prof_test_user'@'%' IDENTIFIED BY 'prof_test_user_pw';
+            GRANT ALL PRIVILEGES ON profitability_p0_test.* TO 'prof_test_user'@'%';
+            FLUSH PRIVILEGES;
+          "
+
+      - name: Run full Profitability regression + MariaDB concurrency + P0 performance test suite
+        run: |
+          php artisan test \
+            tests/Feature/ProfitabilityTest.php \
+            tests/Feature/ProfitabilityReventaModalityTest.php \
+            tests/Feature/ProfitabilityRealTaxNormalizationTest.php \
+            tests/Feature/ProfitabilityConsolidatedEconomicsTest.php \
+            tests/Feature/ProfitabilityCriticalFixesTest.php \
+            tests/Feature/ProfitabilityFinancialLedgerTest.php \
+            tests/Feature/ProfitabilityMonthlyCloseTest.php \
+            tests/Feature/ProfitabilityPaso531ReviewFixesTest.php \
+            tests/Feature/ProfitabilityPaso53HardeningTest.php \
+            tests/Feature/ProfitabilityRecoveredInventoryTest.php \
+            tests/Feature/ProfitabilityReturnCasesTest.php \
+            tests/Feature/ProfitabilitySyscomCostTest.php \
+            tests/Feature/ProfitabilityMariaDbConcurrencyTest.php \
+            tests/Feature/ProfitabilityPerformanceP0Test.php
+
+      - name: Run EXPLAIN (before vs after indexes) & 100/1000/5000 Cold/Hot Benchmark on MariaDB 10.5.29
+        run: |
+          BENCH_DB_DRIVER=mysql BENCH_SIZES=100,1000,5000 php scripts/ci/profitability_p0_mariadb_benchmark.php

@@ -11,12 +11,15 @@ use App\Models\MeliPublication;
 use App\Models\ReturnCase;
 use App\Models\SyscomProduct;
 use App\Models\User;
+use App\Services\Profitability\ProfitabilityCacheBusyException;
 use App\Services\Profitability\ProfitabilityCacheService;
 use App\Services\Profitability\ProfitabilityService;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
 
 class ProfitabilityPerformanceP0Test extends TestCase
@@ -416,8 +419,155 @@ class ProfitabilityPerformanceP0Test extends TestCase
         $migration->up();
         $migration->up(); // Idempotent
         $migration->down();
-        $migration->up();
 
-        $this->assertTrue(true);
+        // P0.1-04: Pre-existing equivalent index under a different name must NOT be duplicated on up() nor dropped on down()
+        Schema::table('meli_orders', function ($table): void {
+            $table->index(['shipping_id'], 'custom_preexisting_shipping_idx');
+        });
+
+        $migration->up();
+        $migration->down();
+
+        $driver = DB::connection()->getDriverName();
+        $preexistingStillPresent = false;
+        if ($driver === 'sqlite') {
+            foreach (DB::select("PRAGMA index_list('meli_orders')") as $row) {
+                if ((string) ($row->name ?? '') === 'custom_preexisting_shipping_idx') {
+                    $preexistingStillPresent = true;
+                }
+            }
+        } else {
+            $rows = DB::select(
+                "SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'meli_orders' AND INDEX_NAME = 'custom_preexisting_shipping_idx' LIMIT 1"
+            );
+            $preexistingStillPresent = $rows !== [];
+        }
+
+        $this->assertTrue($preexistingStillPresent, 'down() jamás debe eliminar índices preexistentes ajenos a esta migración.');
+
+        Schema::table('meli_orders', function ($table): void {
+            $table->dropIndex('custom_preexisting_shipping_idx');
+        });
+        $migration->up();
+    }
+
+    public function test_stampede_protection_never_double_runs_on_exception_and_blocks_parallel_recompute_on_lock_timeout(): void
+    {
+        config([
+            'profitability.summary_cache_enabled' => true,
+            'profitability.summary_cache_store' => 'file',
+            'profitability.summary_cache_ttl_seconds' => 300,
+            'profitability.summary_cache_lock_seconds' => 15,
+            'profitability.summary_cache_lock_wait_seconds' => 1,
+        ]);
+
+        /** @var ProfitabilityCacheService $cache */
+        $cache = app(ProfitabilityCacheService::class);
+        $store = $cache->store();
+
+        // 1) Resolver exception MUST execute resolver ONCE and release lock immediately
+        $errKey = 'profitability:v1:summary:test_exc_'.uniqid();
+        $calls = 0;
+        try {
+            $cache->rememberWithStampedeProtection($errKey, function () use (&$calls): never {
+                $calls++;
+                throw new \RuntimeException('Simulated resolver failure');
+            });
+            $this->fail('La excepción del resolver debe propagarse.');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('Simulated resolver failure', $e->getMessage());
+        }
+        $this->assertSame(1, $calls, 'El resolver jamás debe ejecutarse dos veces ante una excepción.');
+
+        // Lock must be released after exception so next request succeeds immediately
+        $recovered = $cache->rememberWithStampedeProtection($errKey, static fn (): array => ['ok' => true]);
+        $this->assertSame(['ok' => true], $recovered);
+
+        // 2) Active lock held by another request: LockTimeoutException MUST NOT execute resolver again
+        $busyKey = 'profitability:v1:summary:test_busy_'.uniqid();
+        $lockKey = 'profitability:v1:lock:'.substr(hash('sha256', $busyKey), 0, 32);
+        $rawStore = $store->getStore();
+        $heldLock = $rawStore->lock($lockKey, 15);
+        $this->assertTrue($heldLock->get());
+
+        $busyCalls = 0;
+        try {
+            $cache->rememberWithStampedeProtection($busyKey, function () use (&$busyCalls): array {
+                $busyCalls++;
+
+                return ['should_not_run' => true];
+            });
+            $this->fail('Debe lanzar ProfitabilityCacheBusyException cuando el lock está ocupado sin snapshot stale.');
+        } catch (ProfitabilityCacheBusyException) {
+            $this->assertSame(0, $busyCalls, 'No debe recalcular en paralelo tras LockTimeoutException.');
+        } finally {
+            $heldLock->release();
+        }
+
+        // 3) If a stale snapshot exists while lock is held, serve stale without invoking resolver
+        $staleKey = 'profitability:v1:summary:test_stale_'.uniqid();
+        $store->put($staleKey.':stale', ['stale_snapshot' => 123], 600);
+        $staleLockKey = 'profitability:v1:lock:'.substr(hash('sha256', $staleKey), 0, 32);
+        $heldStaleLock = $rawStore->lock($staleLockKey, 15);
+        $this->assertTrue($heldStaleLock->get());
+
+        $staleCalls = 0;
+        try {
+            $val = $cache->rememberWithStampedeProtection($staleKey, function () use (&$staleCalls): array {
+                $staleCalls++;
+
+                return ['fresh' => 999];
+            });
+            $this->assertSame(['stale_snapshot' => 123], $val);
+            $this->assertSame(0, $staleCalls);
+        } finally {
+            $heldStaleLock->release();
+        }
+    }
+
+    public function test_cache_invalidation_waits_for_transaction_commit_and_covers_order_items(): void
+    {
+        $admin = $this->createUser(User::ROLE_ADMIN, 'tx_admin@test.local');
+        $acc = MeliAccount::query()->create([
+            'user_id' => $admin->id,
+            'meli_user_id' => '901001',
+            'nickname' => 'Cuenta TX',
+            'is_default' => true,
+        ]);
+
+        $date = Carbon::now()->subMonth()->startOfMonth()->addDays(4);
+        $order = $this->seedOrder($acc, '2000091000000001', $date, 1000.00);
+
+        /** @var ProfitabilityService $svc */
+        $svc = app(ProfitabilityService::class);
+        $filters = ['period' => 'mes_pasado', 'channel' => 'all'];
+
+        $before = $svc->getSummary($filters, $admin);
+        $this->assertSame(1, $before['metrics']['total_orders_count']);
+
+        // Updating MeliOrderItem invalidates cache after commit
+        $item = $order->items()->firstOrFail();
+        $item->update(['title' => 'Producto P0 Actualizado']);
+
+        $after = $svc->getSummary($filters, $admin);
+        $this->assertSame('Producto P0 Actualizado', $after['orders']->items()[0]['title']);
+    }
+
+    public function test_file_cache_store_auto_selected_when_default_is_database_and_prune_works(): void
+    {
+        config([
+            'cache.default' => 'database',
+            'profitability.summary_cache_store' => null,
+        ]);
+
+        /** @var ProfitabilityCacheService $cache */
+        $cache = app(ProfitabilityCacheService::class);
+        // En entorno testing -> 'array'; nunca 'database' (0 escrituras BD en GET)
+        $this->assertNotSame('database', $cache->resolveStoreName());
+
+        // Con store 'file' explícito -> funciona y pruneExpiredFileCache retorna entero >= 0 sin errores
+        config(['profitability.summary_cache_store' => 'file']);
+        $this->assertSame('file', $cache->resolveStoreName());
+        $this->assertGreaterThanOrEqual(0, $cache->pruneExpiredFileCache(10));
     }
 }

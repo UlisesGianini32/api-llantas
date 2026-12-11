@@ -86,16 +86,25 @@ class AppServiceProvider extends ServiceProvider
 
         foreach ([
             \App\Models\MeliOrder::class,
+            \App\Models\MeliOrderItem::class,
+            \App\Models\MeliClaim::class,
             \App\Models\MeliOrderFinancialReconciliation::class,
             \App\Models\FinancialSourceEvent::class,
+            \App\Models\MpReportImport::class,
             \App\Models\ReturnCase::class,
+            \App\Models\ReturnCaseItem::class,
             \App\Models\ReturnCaseMovement::class,
             \App\Models\ReturnCaseItemInspection::class,
             \App\Models\MonthlyClose::class,
+            \App\Models\MonthlyCloseAdjustment::class,
             \App\Models\CommissionRule::class,
             \App\Models\MeliAccountTaxProfile::class,
             \App\Models\Llanta::class,
+            \App\Models\LlantaSkuAlias::class,
+            \App\Models\ProductoCompuesto::class,
             \App\Models\SyscomProduct::class,
+            \App\Models\MeliPublication::class,
+            \App\Models\SyscomMeliQueue::class,
         ] as $modelClass) {
             if (class_exists($modelClass)) {
                 $modelClass::saved($invalidate);
