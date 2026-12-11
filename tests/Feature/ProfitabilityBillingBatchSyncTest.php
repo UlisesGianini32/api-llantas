@@ -2,18 +2,22 @@
 
 namespace Tests\Feature;
 
+use App\Console\Commands\SyncMeliFinancialEventsCommand;
 use App\Models\FinancialSourceEvent;
 use App\Models\FinancialSyncRun;
+use App\Models\Llanta;
 use App\Models\MeliAccount;
 use App\Models\MeliOrder;
 use App\Models\MeliOrderFinancialReconciliation;
 use App\Models\MeliOrderItem;
+use App\Models\ProductoCompuesto;
 use App\Models\User;
 use App\Services\Profitability\MeliFinancialEventSyncService;
 use App\Services\Profitability\ProfitabilityService;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
@@ -320,11 +324,24 @@ class ProfitabilityBillingBatchSyncTest extends TestCase
         $recBefore = MeliOrderFinancialReconciliation::query()->where('meli_order_id', $orderIncomplete->id)->firstOrFail();
         $this->assertSame('partial', $recBefore->reconciliation_status);
 
-        // 2) Reanudación segura desde checkpoint con --resume-run
-        $resumed = $sync->sync([
+        // 2) Reanudación inmediata ANTES de vencer Retry-After se bloquea con 0 HTTP
+        $tooEarly = $sync->sync([
             'resume_run_id' => $run->id,
             'delay_ms' => 0,
         ]);
+        $this->assertSame('rate_limited', $tooEarly['status']);
+        $this->assertSame(0, $tooEarly['http_requests_count']);
+
+        // 3) Reanudación segura desde checkpoint tras vencer Retry-After
+        Carbon::setTestNow(Carbon::now()->addSeconds(50));
+        try {
+            $resumed = $sync->sync([
+                'resume_run_id' => $run->id,
+                'delay_ms' => 0,
+            ]);
+        } finally {
+            Carbon::setTestNow();
+        }
 
         $this->assertSame('completed', $resumed['status']);
         $this->assertSame(2, $resumed['orders_processed']);
@@ -526,6 +543,7 @@ class ProfitabilityBillingBatchSyncTest extends TestCase
 
         $syscomAcc1 = $this->createOrder($acc1, '2000019900000001', 1200.00, 489900001, 'SYS-A1');
         $llantaAcc1 = $this->createOrder($acc1, '2000019900000002', 2500.00, 489900002, null);
+        $llantaAcc1->items()->update(['sku' => 'LL-205-55-16', 'title' => 'Llanta 205/55R16 Michelin']);
         $syscomAcc2 = $this->createOrder($acc2, '2000019900000003', 1300.00, 489900003, 'SYS-A2');
 
         $requestsLog = [];
@@ -762,11 +780,16 @@ class ProfitabilityBillingBatchSyncTest extends TestCase
         $run = FinancialSyncRun::query()->findOrFail($first['run_id']);
         $this->assertSame('CUR-1', $run->options['checkpoint']['cursors']["{$account->id}:BILL"] ?? null);
 
-        // Reanudar desde el checkpoint
-        $resumed = $sync->sync([
-            'resume_run_id' => $run->id,
-            'delay_ms' => 0,
-        ]);
+        // Reanudar desde el checkpoint tras vencer Retry-After (30s)
+        Carbon::setTestNow(Carbon::now()->addSeconds(35));
+        try {
+            $resumed = $sync->sync([
+                'resume_run_id' => $run->id,
+                'delay_ms' => 0,
+            ]);
+        } finally {
+            Carbon::setTestNow();
+        }
 
         $this->assertSame('completed', $resumed['status']);
         $this->assertSame(1, $resumed['events_created']); // Solo CUR-2, sin duplicar CUR-1
@@ -776,5 +799,485 @@ class ProfitabilityBillingBatchSyncTest extends TestCase
         $this->assertFalse($recFinal->has_incomplete_source_data);
         $this->assertSame(16398, $recFinal->commission_net_cents);
         $this->assertSame(9500, $recFinal->shipping_outbound_cents);
+    }
+
+    public function test_p0_01_channel_classification_reuses_profitability_service_and_never_misclassifies_beauty_or_unknown(): void
+    {
+        $account = $this->createAccount('AutopartesHMO');
+
+        $llanta = Llanta::query()->create([
+            'sku' => 'MICH-205-1',
+            'marca' => 'Michelin',
+            'medida' => '205/55R16',
+            'descripcion' => 'Llanta 205/55R16 Michelin',
+            'costo' => 1100.00,
+            'precio_ML' => 1650.00,
+            'MLM' => 'MLM-LLANTA-1',
+            'stock' => 10,
+        ]);
+
+        ProductoCompuesto::query()->create([
+            'llanta_id' => $llanta->id,
+            'sku' => 'MICH-205-2',
+            'tipo' => 'par',
+            'stock' => 4,
+            'costo' => 2200.00,
+            'precio_ML' => 3200.00,
+            'MLM' => 'MLM-PAR-2',
+        ]);
+
+        ProductoCompuesto::query()->create([
+            'llanta_id' => $llanta->id,
+            'sku' => 'MICH-205-4',
+            'tipo' => 'juego4',
+            'stock' => 4,
+            'costo' => 4400.00,
+            'precio_ML' => 6200.00,
+            'MLM' => 'MLM-J4-4',
+        ]);
+
+        $makeOrderWithItems = function (string $orderId, int $shipId, ?string $folio, array $items) use ($account): MeliOrder {
+            $order = MeliOrder::query()->create([
+                'meli_account_id' => $account->id,
+                'order_id' => $orderId,
+                'status' => 'paid',
+                'total_amount' => 1500.00,
+                'currency_id' => 'MXN',
+                'shipping_id' => $shipId,
+                'shipping_status' => 'delivered',
+                'syscom_order_folio' => $folio,
+                'raw' => ['id' => $orderId, 'status' => 'paid', 'total_amount' => 1500.00, 'shipping' => ['id' => $shipId]],
+                'created_at' => Carbon::now()->subDay(),
+            ]);
+
+            foreach ($items as $it) {
+                MeliOrderItem::query()->create(array_merge([
+                    'meli_order_id' => $order->id,
+                    'quantity' => 1,
+                    'unit_price' => 1500.00,
+                ], $it));
+            }
+
+            return $order->fresh(['items']);
+        };
+
+        // 1) Venta Syscom
+        $syscomOrder = $makeOrderWithItems('2000019100000001', 491000001, 'SYS-001', [
+            ['item_id' => 'MLM-SYS-1', 'sku' => 'DS-2CD1023G0', 'title' => 'Cámara Hikvision 2MP'],
+        ]);
+        // 2) Llanta individual
+        $llantaIndiv = $makeOrderWithItems('2000019100000002', 491000002, null, [
+            ['item_id' => 'MLM-LLANTA-1', 'sku' => 'MICH-205-1', 'title' => 'Llanta 205/55R16 Michelin'],
+        ]);
+        // 3) Compuesto par
+        $llantaPar = $makeOrderWithItems('2000019100000003', 491000003, null, [
+            ['item_id' => 'MLM-PAR-2', 'sku' => 'MICH-205-2', 'title' => 'Par 205/55R16 Michelin'],
+        ]);
+        // 4) Compuesto juego4
+        $llantaJuego4 = $makeOrderWithItems('2000019100000004', 491000004, null, [
+            ['item_id' => 'MLM-J4-4', 'sku' => 'MICH-205-4', 'title' => 'Juego 4 205/55R16 Michelin'],
+        ]);
+        // 5) Producto de belleza sin folio Syscom -> NUNCA llantas
+        $beautyOrder = $makeOrderWithItems('2000019100000005', 491000005, null, [
+            ['item_id' => 'MLM-SBS-1', 'sku' => 'TERMIX-43', 'title' => 'Cepillo Termix Profesional Peluquería'],
+        ]);
+        // 6) SKU desconocido / ambiguo sin folio Syscom -> NUNCA llantas
+        $unknownOrder = $makeOrderWithItems('2000019100000006', 491000006, null, [
+            ['item_id' => 'MLM-UNK-1', 'sku' => 'GEN-99999', 'title' => 'Artículo Genérico Sin Catálogo'],
+        ]);
+        // 7) Venta mixta (folio Syscom + ítem Syscom + ítem Llanta) -> consistente con ProfitabilityService
+        $mixedOrder = $makeOrderWithItems('2000019100000007', 491000007, 'SYS-MIX-7', [
+            ['item_id' => 'MLM-SYS-7', 'sku' => 'SYS-CAM-7', 'title' => 'Cámara Hikvision'],
+            ['item_id' => 'MLM-LLANTA-1', 'sku' => 'MICH-205-1', 'title' => 'Llanta 205/55R16 Michelin'],
+        ]);
+
+        $prof = app(ProfitabilityService::class);
+        $this->assertSame('syscom', $prof->resolveOrderChannel($syscomOrder));
+        $this->assertSame('llantas', $prof->resolveOrderChannel($llantaIndiv));
+        $this->assertSame('llantas', $prof->resolveOrderChannel($llantaPar));
+        $this->assertSame('llantas', $prof->resolveOrderChannel($llantaJuego4));
+        $this->assertSame('otro', $prof->resolveOrderChannel($beautyOrder));
+        $this->assertSame('otro', $prof->resolveOrderChannel($unknownOrder));
+        $this->assertSame('syscom', $prof->resolveOrderChannel($mixedOrder));
+
+        $capturedLlantasIds = [];
+        $capturedSyscomIds = [];
+
+        Http::fake(function (Request $request) use (&$capturedLlantasIds, &$capturedSyscomIds) {
+            parse_str((string) parse_url($request->url(), PHP_URL_QUERY), $q);
+            $ids = array_values(array_filter(explode(',', (string) ($q['order_ids'] ?? ''))));
+            if (in_array('2000019100000002', $ids, true)) {
+                $capturedLlantasIds = $ids;
+            }
+            if (in_array('2000019100000001', $ids, true)) {
+                $capturedSyscomIds = $ids;
+            }
+
+            return Http::response(['results' => []], 200);
+        });
+
+        $sync = app(MeliFinancialEventSyncService::class);
+
+        // Filtrar llantas: SOLO individual, par y juego4 (NI belleza, NI desconocido, NI syscom)
+        $llantasRes = $sync->sync([
+            'account' => $account->id,
+            'mode' => 'batch',
+            'channel' => 'llantas',
+            'skip_shipping_costs' => true,
+            'delay_ms' => 0,
+            'dry_run' => true,
+        ]);
+        sort($capturedLlantasIds);
+        $this->assertSame(3, $llantasRes['orders_selected']);
+        $this->assertSame(['2000019100000002', '2000019100000003', '2000019100000004'], $capturedLlantasIds);
+
+        // Filtrar syscom: venta Syscom + venta mixta con folio Syscom
+        $syscomRes = $sync->sync([
+            'account' => $account->id,
+            'mode' => 'batch',
+            'channel' => 'syscom',
+            'skip_shipping_costs' => true,
+            'delay_ms' => 0,
+            'dry_run' => true,
+        ]);
+        sort($capturedSyscomIds);
+        $this->assertSame(2, $syscomRes['orders_selected']);
+        $this->assertSame(['2000019100000001', '2000019100000007'], $capturedSyscomIds);
+    }
+
+    public function test_p0_02_artisan_resume_preserves_options_enforces_retry_after_and_rejects_invalid_checkpoints(): void
+    {
+        $acc1 = $this->createAccount('Cuenta1', 'TOK_1');
+        $acc2 = $this->createAccount('Cuenta2', 'TOK_2');
+
+        $o1 = $this->createOrder($acc1, '2000019281344266', 1628.60, 485520001, 'SYS-A1-1');
+        $o2 = $this->createOrder($acc1, '2000019303249936', 1981.00, 485520002, 'SYS-A1-2');
+        // Orden de cuenta 2 NO debe entrar al reanudar corrida de cuenta 1
+        $this->createOrder($acc2, '2000019999999999', 1500.00, 485529999, 'SYS-A2-9');
+
+        $billingHits = 0;
+        Http::fake(function (Request $request) use (&$billingHits) {
+            if (! str_contains($request->url(), '/billing/integration/group/ML/order/details')) {
+                return Http::response([], 404);
+            }
+
+            $billingHits++;
+            if ($billingHits === 1) {
+                return Http::response(
+                    ['message' => '[REPORTING_CORE_API][ML_DETAILS_BY_ORDER][429] rate limited'],
+                    400,
+                    ['Retry-After' => '40'],
+                );
+            }
+
+            return Http::response([
+                'results' => [
+                    $this->billingRow('2000019281344266', 485520001, 'D-CV-1', 283.38, 'D-CXD-1', 95.00, 'P-1', 130.29, 40.72),
+                    $this->billingRow('2000019303249936', 485520002, 'D-CV-2', 264.27, 'D-CXD-2', 95.00, 'P-2', 158.48, 49.53),
+                ],
+            ], 200);
+        });
+
+        // 1) Corrida inicial vía Artisan: cuenta 1, syscom, batch-size=2 -> 429 -> exit code 3
+        $this->artisan('meli:sync-financial-events', [
+            '--account' => $acc1->id,
+            '--mode' => 'batch',
+            '--batch-size' => 2,
+            '--channel' => 'syscom',
+            '--reconciliation-status' => 'pending_or_partial',
+            '--max' => 10,
+            '--delay-ms' => 0,
+        ])->assertExitCode(SyncMeliFinancialEventsCommand::EXIT_RATE_LIMITED);
+
+        $firstRun = FinancialSyncRun::query()->latest('id')->firstOrFail();
+        $this->assertSame('rate_limited', $firstRun->status);
+        $this->assertSame(1, $billingHits);
+
+        // 2) Reanudar vía Artisan SIN otras banderas ANTES de vencer Retry-After -> exit code 3 y 0 HTTP
+        $this->artisan('meli:sync-financial-events', [
+            '--resume-run' => $firstRun->id,
+        ])->assertExitCode(SyncMeliFinancialEventsCommand::EXIT_RATE_LIMITED);
+        $this->assertSame(1, $billingHits);
+
+        // 3) Reanudar vía Artisan con opción incompatible (--channel=llantas o --account distinta) -> exit code 6
+        $this->artisan('meli:sync-financial-events', [
+            '--resume-run' => $firstRun->id,
+            '--channel' => 'llantas',
+        ])->assertExitCode(SyncMeliFinancialEventsCommand::EXIT_INVALID_OPTIONS);
+
+        $this->artisan('meli:sync-financial-events', [
+            '--resume-run' => $firstRun->id,
+            '--account' => $acc2->id,
+        ])->assertExitCode(SyncMeliFinancialEventsCommand::EXIT_INVALID_OPTIONS);
+        $this->assertSame(1, $billingHits);
+
+        // 4) Reanudar vía Artisan SOLO con --resume-run tras vencer Retry-After -> conserva cuenta 1, syscom, batch_size=2
+        Carbon::setTestNow(Carbon::now()->addSeconds(45));
+        try {
+            $this->artisan('meli:sync-financial-events', [
+                '--resume-run' => $firstRun->id,
+            ])->assertExitCode(SyncMeliFinancialEventsCommand::SUCCESS);
+        } finally {
+            Carbon::setTestNow();
+        }
+
+        $resumedRun = FinancialSyncRun::query()->latest('id')->firstOrFail();
+        $this->assertSame('completed', $resumedRun->status);
+        $this->assertSame($acc1->id, $resumedRun->meli_account_id);
+        $this->assertSame('syscom', $resumedRun->options['channel'] ?? null);
+        $this->assertSame(2, $resumedRun->options['batch_size'] ?? null);
+        $this->assertSame('pending_or_partial', $resumedRun->options['reconciliation_status'] ?? null);
+        $this->assertSame(2, $resumedRun->orders_processed);
+        $this->assertSame(2, $billingHits); // Solo 1 batch adicional para las 2 órdenes de cuenta 1 (NO tocó cuenta 2)
+
+        // 5) Reanudar una corrida ya completada o inexistente -> exit code 6 y 0 HTTP (nunca abre nueva selección)
+        $this->artisan('meli:sync-financial-events', [
+            '--resume-run' => $resumedRun->id,
+        ])->assertExitCode(SyncMeliFinancialEventsCommand::EXIT_INVALID_OPTIONS);
+
+        $this->artisan('meli:sync-financial-events', [
+            '--resume-run' => 999999,
+        ])->assertExitCode(SyncMeliFinancialEventsCommand::EXIT_INVALID_OPTIONS);
+        $this->assertSame(2, $billingHits);
+
+        $this->assertSame('platform_reconciled', MeliOrderFinancialReconciliation::query()->where('meli_order_id', $o1->id)->value('reconciliation_status'));
+        $this->assertSame('platform_reconciled', MeliOrderFinancialReconciliation::query()->where('meli_order_id', $o2->id)->value('reconciliation_status'));
+    }
+
+    public function test_p0_03_excludes_ambiguous_historical_tax_order_2000019436668172_and_recovers_partial_2000019338518478(): void
+    {
+        $this->assertFalse((bool) config('profitability.tax_repair_enabled', false));
+
+        $account = $this->createAccount('AutopartesHMO');
+        $ambiguousOrder = $this->createOrder($account, '2000019436668172', 1750.00, 485520172, 'SYS-1172');
+        $partialShipOrder = $this->createOrder($account, '2000019338518478', 1500.00, 485520078, 'SYS-1078');
+
+        // Caso protegido 2000019436668172: eventos históricos TAX_WITHHOLDING OTHER y TAX_REFUND OTHER
+        FinancialSourceEvent::query()->create([
+            'meli_account_id' => $account->id,
+            'meli_order_id' => $ambiguousOrder->id,
+            'order_id' => '2000019436668172',
+            'source' => FinancialSourceEvent::SOURCE_ML_BILLING,
+            'external_event_id' => 'tax:amb:orig',
+            'idempotency_key' => hash('sha256', 'amb:orig:2000019436668172'),
+            'event_role' => FinancialSourceEvent::ROLE_AUTHORITATIVE,
+            'event_category' => 'unclassified',
+            'movement_type' => 'TAX_WITHHOLDING',
+            'movement_subtype' => 'OTHER',
+            'amount_cents' => -12000,
+            'raw_amount_cents' => 12000,
+            'currency_id' => 'MXN',
+            'currency_source' => 'api_explicit',
+            'event_date' => Carbon::parse('2026-11-15T10:00:00Z'),
+            'accounting_period' => '2026-11',
+            'observed_at' => Carbon::now()->subDays(5),
+            'reconciliation_status' => 'unclassified',
+            'revision_number' => 1,
+            'payload' => ['concept' => 'other'],
+        ]);
+        FinancialSourceEvent::query()->create([
+            'meli_account_id' => $account->id,
+            'meli_order_id' => $ambiguousOrder->id,
+            'order_id' => '2000019436668172',
+            'source' => FinancialSourceEvent::SOURCE_ML_BILLING,
+            'external_event_id' => 'tax:amb:ref',
+            'idempotency_key' => hash('sha256', 'amb:ref:2000019436668172'),
+            'event_role' => FinancialSourceEvent::ROLE_AUTHORITATIVE,
+            'event_category' => 'unclassified',
+            'movement_type' => 'TAX_REFUND',
+            'movement_subtype' => 'OTHER',
+            'amount_cents' => 12000,
+            'raw_amount_cents' => 12000,
+            'currency_id' => 'MXN',
+            'currency_source' => 'api_explicit',
+            'event_date' => Carbon::parse('2026-11-16T10:00:00Z'),
+            'accounting_period' => '2026-11',
+            'observed_at' => Carbon::now()->subDays(4),
+            'reconciliation_status' => 'unclassified',
+            'revision_number' => 1,
+            'payload' => ['concept' => 'other'],
+        ]);
+        MeliOrderFinancialReconciliation::query()->create([
+            'meli_account_id' => $account->id,
+            'meli_order_id' => $ambiguousOrder->id,
+            'order_id' => '2000019436668172',
+            'reconciliation_status' => 'partial',
+            'has_incomplete_source_data' => true,
+        ]);
+
+        // Caso recuperable 2000019338518478: solo evidencia de envío almacenada (sin impuestos ambiguos)
+        FinancialSourceEvent::query()->create([
+            'meli_account_id' => $account->id,
+            'meli_order_id' => $partialShipOrder->id,
+            'order_id' => '2000019338518478',
+            'shipping_id' => '485520078',
+            'source' => FinancialSourceEvent::SOURCE_ML_SHIPMENT_COSTS,
+            'external_event_id' => 'shipment_cost:485520078',
+            'idempotency_key' => hash('sha256', 'ship:485520078'),
+            'event_role' => FinancialSourceEvent::ROLE_INFORMATIVE,
+            'event_category' => 'shipping_outbound',
+            'movement_type' => 'SHIPMENT_COST_INFORMED',
+            'movement_subtype' => 'SENDER_COST',
+            'amount_cents' => -9500,
+            'raw_amount_cents' => 9500,
+            'currency_id' => 'MXN',
+            'currency_source' => 'api_explicit',
+            'event_date' => Carbon::parse('2026-11-20T10:00:00Z'),
+            'accounting_period' => '2026-11',
+            'observed_at' => Carbon::now()->subDays(2),
+            'reconciliation_status' => 'observed',
+            'revision_number' => 1,
+            'payload' => ['cost' => 95.00],
+        ]);
+        MeliOrderFinancialReconciliation::query()->create([
+            'meli_account_id' => $account->id,
+            'meli_order_id' => $partialShipOrder->id,
+            'order_id' => '2000019338518478',
+            'reconciliation_status' => 'partial',
+            'has_incomplete_source_data' => true,
+        ]);
+
+        $requestedIds = [];
+        Http::fake(function (Request $request) use (&$requestedIds) {
+            parse_str((string) parse_url($request->url(), PHP_URL_QUERY), $q);
+            $requestedIds = array_values(array_filter(explode(',', (string) ($q['order_ids'] ?? ''))));
+
+            return Http::response([
+                'results' => [
+                    $this->billingRow('2000019338518478', 485520078, 'D-CV-78', 210.00, 'D-CXD-78', 95.00, 'P-78', 110.50, 34.50),
+                ],
+            ], 200);
+        });
+
+        $stats = app(MeliFinancialEventSyncService::class)->sync([
+            'account' => $account->id,
+            'mode' => 'batch',
+            'batch_size' => 10,
+            'channel' => 'syscom',
+            'reconciliation_status' => 'pending_or_partial',
+            'delay_ms' => 0,
+        ]);
+
+        $this->assertSame('completed', $stats['status']);
+        $this->assertSame(1, $stats['orders_excluded_ambiguous_tax']);
+        $this->assertSame(1, $stats['orders_selected']);
+        $this->assertSame(['2000019338518478'], $requestedIds);
+
+        // Eventos históricos de 2000019436668172 intactos
+        $this->assertSame(2, FinancialSourceEvent::query()->where('meli_order_id', $ambiguousOrder->id)->count());
+        $this->assertSame('partial', MeliOrderFinancialReconciliation::query()->where('meli_order_id', $ambiguousOrder->id)->value('reconciliation_status'));
+
+        // Pedido 2000019338518478 recuperado limpiamente
+        $rec78 = MeliOrderFinancialReconciliation::query()->where('meli_order_id', $partialShipOrder->id)->firstOrFail();
+        $this->assertSame('platform_reconciled', $rec78->reconciliation_status);
+        $this->assertSame(21000, $rec78->commission_net_cents);
+        $this->assertSame(9500, $rec78->shipping_outbound_cents);
+    }
+
+    public function test_p0_04_concurrent_locks_prevent_overlap_between_global_and_account_runs(): void
+    {
+        $acc1 = $this->createAccount('Cuenta1');
+        $this->createOrder($acc1, '2000019700000001', 1200.00, 487000001, 'SYS-L1');
+
+        Http::fake(['*' => Http::response(['results' => []], 200)]);
+
+        // 1) Si lock global está activo, corrida de cuenta 1 debe bloquearse (exit code 5)
+        $globalLock = Cache::lock('profitability:sync-financial-events:global', 60);
+        $this->assertTrue($globalLock->get());
+        try {
+            $this->artisan('meli:sync-financial-events', [
+                '--account' => $acc1->id,
+                '--delay-ms' => 0,
+            ])->assertExitCode(SyncMeliFinancialEventsCommand::EXIT_LOCKED);
+        } finally {
+            $globalLock->release();
+        }
+
+        // 2) Si lock de cuenta 1 está activo, corrida global debe bloquearse (exit code 5) y liberar global
+        $accLock = Cache::lock("profitability:sync-financial-events:account:{$acc1->id}", 60);
+        $this->assertTrue($accLock->get());
+        try {
+            $this->artisan('meli:sync-financial-events', [
+                '--delay-ms' => 0,
+            ])->assertExitCode(SyncMeliFinancialEventsCommand::EXIT_LOCKED);
+        } finally {
+            $accLock->release();
+        }
+
+        // 3) Al liberar ambos locks, la corrida global ejecuta normalmente (exit code 0)
+        $this->artisan('meli:sync-financial-events', [
+            '--skip-shipping-costs' => true,
+            '--delay-ms' => 0,
+        ])->assertExitCode(SyncMeliFinancialEventsCommand::SUCCESS);
+    }
+
+    public function test_p0_05_exit_codes_checkpoint_on_shipping_interrupt_and_period_single_doc_type_partial(): void
+    {
+        $account = $this->createAccount('AutopartesHMO');
+        $order = $this->createOrder($account, '2000019600000001', 1500.00, 486000001, 'SYS-P5-1');
+
+        // 1) Interrupción por presupuesto durante shipments/costs -> exit code 4 y orden conservada en checkpoint
+        Http::fake([
+            'https://api.mercadolibre.com/billing/integration/group/ML/order/details*' => Http::response([
+                'results' => [[
+                    'order_info' => ['order_id' => '2000019600000001'],
+                    // Solo CV (sin CXD) -> intentará /shipments/486000001/costs pero max-http=1 lo detiene
+                    'charge_info' => [
+                        ['detail_id' => 'P5-CV-1', 'detail_type' => 'CHARGE', 'detail_sub_type' => 'CV', 'detail_amount' => 225.00, 'currency_id' => 'MXN'],
+                    ],
+                ]],
+            ], 200),
+            'https://api.mercadolibre.com/shipments/486000001/costs*' => Http::response(['senders' => [['cost' => 95.00]]], 200),
+        ]);
+
+        $this->artisan('meli:sync-financial-events', [
+            '--account' => $account->id,
+            '--mode' => 'batch',
+            '--batch-size' => 5,
+            '--max-http' => 1,
+            '--delay-ms' => 0,
+        ])->assertExitCode(SyncMeliFinancialEventsCommand::EXIT_BUDGET_REACHED);
+
+        $budgetRun = FinancialSyncRun::query()->latest('id')->firstOrFail();
+        $this->assertSame('budget_reached', $budgetRun->status);
+        $this->assertSame(
+            [['account_id' => $account->id, 'order_id' => '2000019600000001']],
+            $budgetRun->options['checkpoint']['remaining_order_targets'] ?? [],
+        );
+
+        // 2) Modo period con SOLO document_type=BILL (sin CREDIT_NOTE) -> nunca marca platform_reconciled
+        Http::fake([
+            'https://api.mercadolibre.com/billing/integration/periods/key/2026-11-01/group/ML/details*' => Http::response([
+                'results' => [[
+                    'charge_info' => [
+                        'detail_id' => 'P5-CXD-1',
+                        'detail_type' => 'CHARGE',
+                        'detail_sub_type' => 'CXD',
+                        'detail_amount' => 95.00,
+                        'currency_id' => 'MXN',
+                        'creation_date_time' => '2026-11-20T10:00:00Z',
+                    ],
+                    'sales_info' => [['order_id' => '2000019600000001', 'currency_id' => 'MXN']],
+                ]],
+                'last_id' => 'P5-CXD-1',
+            ], 200),
+        ]);
+
+        $this->artisan('meli:sync-financial-events', [
+            '--account' => $account->id,
+            '--mode' => 'period',
+            '--period-key' => '2026-11-01',
+            '--document-types' => 'BILL',
+            '--delay-ms' => 0,
+        ])->assertExitCode(SyncMeliFinancialEventsCommand::SUCCESS);
+
+        $recPartial = MeliOrderFinancialReconciliation::query()->where('meli_order_id', $order->id)->firstOrFail();
+        $this->assertTrue($recPartial->has_incomplete_source_data);
+        $this->assertSame('partial', $recPartial->reconciliation_status);
+
+        // 3) Modo period sin --period-key -> exit code 6 (invalid_options)
+        $this->artisan('meli:sync-financial-events', [
+            '--mode' => 'period',
+        ])->assertExitCode(SyncMeliFinancialEventsCommand::EXIT_INVALID_OPTIONS);
     }
 }

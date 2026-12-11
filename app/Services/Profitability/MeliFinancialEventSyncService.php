@@ -37,6 +37,7 @@ class MeliFinancialEventSyncService
         private readonly MeliAccountApiClient $apiClient,
         private readonly MeliBillingNormalizer $normalizer,
         private readonly MeliOrderReconciliationCalculator $calculator,
+        private readonly ?ProfitabilityService $profitabilityService = null,
     ) {}
 
     /**
@@ -68,65 +69,149 @@ class MeliFinancialEventSyncService
      */
     public function sync(array $options = []): array
     {
+        $dryRun = (bool) ($options['dry_run'] ?? false);
+        $hasLedgerTables = Schema::hasTable('financial_source_events')
+            && Schema::hasTable('meli_order_financial_reconciliations')
+            && Schema::hasTable('financial_sync_runs');
+
         $resumeRunId = isset($options['resume_run_id']) && $options['resume_run_id'] !== null && (int) $options['resume_run_id'] > 0
             ? (int) $options['resume_run_id']
             : null;
 
         $resumeCheckpoint = null;
         $resumeBaseOptions = [];
-        if ($resumeRunId !== null && Schema::hasTable('financial_sync_runs')) {
+        $previousRun = null;
+
+        if ($resumeRunId !== null) {
+            if (! Schema::hasTable('financial_sync_runs')) {
+                return $this->earlyErrorResult(
+                    status: 'schema_missing',
+                    mode: self::MODE_BATCH,
+                    dryRun: $dryRun,
+                    message: 'Las tablas del ledger financiero aún no existen.',
+                    note: 'No es posible reanudar sin tabla financial_sync_runs.',
+                );
+            }
+
             $previousRun = FinancialSyncRun::query()->find($resumeRunId);
-            if ($previousRun !== null && is_array($previousRun->options)) {
-                $resumeBaseOptions = $previousRun->options;
-                $resumeCheckpoint = is_array($previousRun->options['checkpoint'] ?? null)
-                    ? $previousRun->options['checkpoint']
-                    : null;
+            if ($previousRun === null || ! is_array($previousRun->options)) {
+                return $this->earlyErrorResult(
+                    status: 'invalid_options',
+                    mode: self::MODE_BATCH,
+                    dryRun: $dryRun,
+                    message: "No existe la corrida #{$resumeRunId} o no contiene opciones válidas para reanudar.",
+                    note: "Corrida #{$resumeRunId} inexistente o sin metadatos.",
+                );
+            }
+
+            $resumeBaseOptions = $previousRun->options;
+            $resumeCheckpoint = is_array($resumeBaseOptions['checkpoint'] ?? null)
+                ? $resumeBaseOptions['checkpoint']
+                : null;
+            $prevMode = (string) ($resumeBaseOptions['mode'] ?? self::MODE_BATCH);
+
+            if ($previousRun->status === 'completed' || $resumeCheckpoint === null || ($resumeCheckpoint['completed'] ?? false) === true) {
+                return $this->earlyErrorResult(
+                    status: 'invalid_options',
+                    mode: $prevMode,
+                    dryRun: $dryRun,
+                    message: "La corrida #{$resumeRunId} ya se encuentra completada o sin checkpoint reanudable.",
+                    note: "Checkpoint de corrida #{$resumeRunId} completado o inexistente.",
+                );
+            }
+
+            // Validar compatibilidad de opciones explícitas al reanudar (evitar ampliar alcance accidentalmente)
+            $incompatibility = $this->validateResumeCompatibility($options, $resumeBaseOptions);
+            if ($incompatibility !== null) {
+                return $this->earlyErrorResult(
+                    status: 'invalid_options',
+                    mode: $prevMode,
+                    dryRun: $dryRun,
+                    message: $incompatibility,
+                    note: $incompatibility,
+                );
+            }
+
+            // Validar que el checkpoint realmente tenga trabajo pendiente
+            if (! $this->checkpointHasPendingWork($prevMode, $resumeCheckpoint)) {
+                return $this->earlyErrorResult(
+                    status: 'invalid_options',
+                    mode: $prevMode,
+                    dryRun: $dryRun,
+                    message: "El checkpoint de la corrida #{$resumeRunId} no tiene elementos pendientes por procesar.",
+                    note: "Checkpoint vacío en corrida #{$resumeRunId}; se rechaza para evitar una selección nueva inesperada.",
+                );
+            }
+
+            // Respetar Retry-After antes de emitir nuevas solicitudes
+            $retryAfterUntilRaw = $resumeCheckpoint['retry_after_until'] ?? null;
+            if (is_string($retryAfterUntilRaw) && trim($retryAfterUntilRaw) !== '') {
+                $retryAfterUntil = $this->parseDate($retryAfterUntilRaw);
+                if ($retryAfterUntil !== null && $retryAfterUntil->isFuture()) {
+                    $remainingWait = max(1, (int) Carbon::now()->diffInSeconds($retryAfterUntil, false));
+                    $res = $this->earlyErrorResult(
+                        status: 'rate_limited',
+                        mode: $prevMode,
+                        dryRun: $dryRun,
+                        message: "Retry-After activo para la corrida #{$resumeRunId}: espere {$remainingWait}s antes de reanudar.",
+                        note: "Reanudación diferida por Retry-After vigente ({$remainingWait}s restantes).",
+                        errorsCount: 0,
+                    );
+                    $res['retry_after_seconds'] = $remainingWait;
+                    $res['checkpoint'] = $resumeCheckpoint;
+
+                    return $res;
+                }
             }
         }
 
-        $accountId = array_key_exists('account', $options)
-            ? ($options['account'] !== null && $options['account'] !== '' ? (int) $options['account'] : null)
-            : (isset($resumeBaseOptions['account']) && $resumeBaseOptions['account'] !== null ? (int) $resumeBaseOptions['account'] : null);
-        $orderId = isset($options['order_id']) && trim((string) $options['order_id']) !== ''
-            ? trim((string) $options['order_id'])
-            : null;
-        $periodKey = isset($options['period_key']) && trim((string) $options['period_key']) !== ''
-            ? trim((string) $options['period_key'])
-            : (isset($resumeBaseOptions['period_key']) && trim((string) $resumeBaseOptions['period_key']) !== ''
-                ? trim((string) $resumeBaseOptions['period_key'])
-                : null);
+        $accountId = $resumeRunId !== null
+            ? (isset($resumeBaseOptions['account']) && $resumeBaseOptions['account'] !== null ? (int) $resumeBaseOptions['account'] : null)
+            : (array_key_exists('account', $options) && $options['account'] !== null && $options['account'] !== '' ? (int) $options['account'] : null);
+        $orderId = $resumeRunId !== null
+            ? (isset($resumeBaseOptions['order_id']) && trim((string) $resumeBaseOptions['order_id']) !== '' ? trim((string) $resumeBaseOptions['order_id']) : null)
+            : (isset($options['order_id']) && trim((string) $options['order_id']) !== '' ? trim((string) $options['order_id']) : null);
+        $periodKey = $resumeRunId !== null
+            ? (isset($resumeBaseOptions['period_key']) && trim((string) $resumeBaseOptions['period_key']) !== '' ? trim((string) $resumeBaseOptions['period_key']) : null)
+            : (isset($options['period_key']) && trim((string) $options['period_key']) !== '' ? trim((string) $options['period_key']) : null);
 
-        $rawMode = strtolower(trim((string) ($options['mode'] ?? ($resumeBaseOptions['mode'] ?? ''))));
+        $rawMode = strtolower(trim((string) ($resumeRunId !== null ? ($resumeBaseOptions['mode'] ?? '') : ($options['mode'] ?? ''))));
         $mode = match (true) {
             $rawMode === self::MODE_PERIOD || $periodKey !== null => self::MODE_PERIOD,
             $rawMode === self::MODE_INDIVIDUAL || $orderId !== null => self::MODE_INDIVIDUAL,
             default => self::MODE_BATCH,
         };
 
+        $batchSizeSource = $resumeRunId !== null
+            ? ($resumeBaseOptions['batch_size'] ?? self::DEFAULT_BATCH_SIZE)
+            : ($options['batch_size'] ?? self::DEFAULT_BATCH_SIZE);
         $batchSize = $mode === self::MODE_INDIVIDUAL
             ? 1
-            : max(1, min(self::MAX_ML_BATCH_SIZE, (int) ($options['batch_size'] ?? ($resumeBaseOptions['batch_size'] ?? self::DEFAULT_BATCH_SIZE))));
-        $channel = strtolower(trim((string) ($options['channel'] ?? ($resumeBaseOptions['channel'] ?? 'all'))));
+            : max(1, min(self::MAX_ML_BATCH_SIZE, (int) $batchSizeSource));
+
+        $channel = strtolower(trim((string) ($resumeRunId !== null ? ($resumeBaseOptions['channel'] ?? 'all') : ($options['channel'] ?? 'all'))));
         if (! in_array($channel, ['all', 'syscom', 'llantas'], true)) {
             $channel = 'all';
         }
 
-        $period = isset($options['period']) && trim((string) $options['period']) !== ''
-            ? trim((string) $options['period'])
-            : (isset($resumeBaseOptions['period']) && trim((string) $resumeBaseOptions['period']) !== '' ? trim((string) $resumeBaseOptions['period']) : null);
-        $from = isset($options['from']) && trim((string) $options['from']) !== ''
-            ? trim((string) $options['from'])
-            : (isset($resumeBaseOptions['from']) && trim((string) $resumeBaseOptions['from']) !== '' ? trim((string) $resumeBaseOptions['from']) : null);
-        $to = isset($options['to']) && trim((string) $options['to']) !== ''
-            ? trim((string) $options['to'])
-            : (isset($resumeBaseOptions['to']) && trim((string) $resumeBaseOptions['to']) !== '' ? trim((string) $resumeBaseOptions['to']) : null);
+        $period = $resumeRunId !== null
+            ? (isset($resumeBaseOptions['period']) && trim((string) $resumeBaseOptions['period']) !== '' ? trim((string) $resumeBaseOptions['period']) : null)
+            : (isset($options['period']) && trim((string) $options['period']) !== '' ? trim((string) $options['period']) : null);
+        $from = $resumeRunId !== null
+            ? (isset($resumeBaseOptions['from']) && trim((string) $resumeBaseOptions['from']) !== '' ? trim((string) $resumeBaseOptions['from']) : null)
+            : (isset($options['from']) && trim((string) $options['from']) !== '' ? trim((string) $options['from']) : null);
+        $to = $resumeRunId !== null
+            ? (isset($resumeBaseOptions['to']) && trim((string) $resumeBaseOptions['to']) !== '' ? trim((string) $resumeBaseOptions['to']) : null)
+            : (isset($options['to']) && trim((string) $options['to']) !== '' ? trim((string) $options['to']) : null);
 
-        $reconciliationStatus = strtolower(trim((string) ($options['reconciliation_status'] ?? ($resumeBaseOptions['reconciliation_status'] ?? 'all'))));
+        $reconciliationStatus = strtolower(trim((string) ($resumeRunId !== null ? ($resumeBaseOptions['reconciliation_status'] ?? 'all') : ($options['reconciliation_status'] ?? 'all'))));
         if (! in_array($reconciliationStatus, ['all', 'pending', 'partial', 'pending_or_partial'], true)) {
             $reconciliationStatus = 'all';
         }
 
-        $documentTypesRaw = $options['document_types'] ?? ($resumeBaseOptions['document_types'] ?? ['BILL', 'CREDIT_NOTE']);
+        $documentTypesRaw = $resumeRunId !== null
+            ? ($resumeBaseOptions['document_types'] ?? ['BILL', 'CREDIT_NOTE'])
+            : ($options['document_types'] ?? ['BILL', 'CREDIT_NOTE']);
         $documentTypes = array_values(array_unique(array_filter(array_map(
             static fn ($v) => strtoupper(trim((string) $v)),
             is_array($documentTypesRaw) ? $documentTypesRaw : explode(',', (string) $documentTypesRaw),
@@ -135,104 +220,55 @@ class MeliFinancialEventSyncService
             $documentTypes = ['BILL', 'CREDIT_NOTE'];
         }
 
-        $periodLimit = max(1, min(self::MAX_PERIOD_LIMIT, (int) ($options['period_limit'] ?? ($resumeBaseOptions['period_limit'] ?? self::DEFAULT_PERIOD_LIMIT))));
-        $skipShippingCosts = (bool) ($options['skip_shipping_costs'] ?? ($resumeBaseOptions['skip_shipping_costs'] ?? false));
-        $days = max(1, min(365, (int) ($options['days'] ?? ($resumeBaseOptions['days'] ?? 30))));
-        $maxOrders = max(1, min(500, (int) ($options['max'] ?? ($resumeBaseOptions['max'] ?? 20))));
-        $delayMs = max(0, min(15000, (int) ($options['delay_ms'] ?? ($resumeBaseOptions['delay_ms'] ?? 250))));
-        $maxHttpRequests = isset($options['max_http_requests']) && $options['max_http_requests'] !== null
+        $periodLimit = max(1, min(self::MAX_PERIOD_LIMIT, (int) ($resumeRunId !== null ? ($resumeBaseOptions['period_limit'] ?? self::DEFAULT_PERIOD_LIMIT) : ($options['period_limit'] ?? self::DEFAULT_PERIOD_LIMIT))));
+        $skipShippingCosts = (bool) ($resumeRunId !== null ? ($resumeBaseOptions['skip_shipping_costs'] ?? false) : ($options['skip_shipping_costs'] ?? false));
+        $days = max(1, min(365, (int) ($resumeRunId !== null ? ($resumeBaseOptions['days'] ?? 30) : ($options['days'] ?? 30))));
+        $maxOrders = max(1, min(500, (int) ($resumeRunId !== null ? ($resumeBaseOptions['max'] ?? 20) : ($options['max'] ?? 20))));
+        // Al reanudar, permitir ajustar explícitamente delay_ms y max_http_requests si el operador los pasa
+        $delayMs = max(0, min(15000, (int) (array_key_exists('delay_ms', $options) && $options['delay_ms'] !== null ? $options['delay_ms'] : ($resumeBaseOptions['delay_ms'] ?? 250))));
+        $maxHttpRequests = array_key_exists('max_http_requests', $options) && $options['max_http_requests'] !== null
             ? max(1, min(600, (int) $options['max_http_requests']))
-            : max(30, min(600, $maxOrders * 6));
-        $dryRun = (bool) ($options['dry_run'] ?? false);
-        $hasLedgerTables = Schema::hasTable('financial_source_events')
-            && Schema::hasTable('meli_order_financial_reconciliations')
-            && Schema::hasTable('financial_sync_runs');
+            : (isset($resumeBaseOptions['max_http_requests']) && $resumeBaseOptions['max_http_requests'] !== null
+                ? max(1, min(600, (int) $resumeBaseOptions['max_http_requests']))
+                : max(30, min(600, $maxOrders * 6)));
 
         if (! $dryRun && ! $hasLedgerTables) {
-            return [
-                'status' => 'schema_missing',
-                'mode' => $mode,
-                'dry_run' => false,
-                'message' => 'Las tablas del ledger financiero aún no existen. Ejecute las migraciones primero.',
-                'orders_selected' => 0,
-                'orders_processed' => 0,
-                'events_created' => 0,
-                'events_skipped_idempotent' => 0,
-                'links_created' => 0,
-                'http_requests_count' => 0,
-                'http_206_count' => 0,
-                'http_429_count' => 0,
-                'retry_after_seconds' => null,
-                'batches_requested' => 0,
-                'period_pages_fetched' => 0,
-                'shipping_costs_skipped' => 0,
-                'unmatched_order_rows' => 0,
-                'unattributed_rows' => 0,
-                'errors_count' => 1,
-                'notes' => ['Tablas del ledger no migradas.'],
-                'checkpoint' => null,
-                'run_id' => null,
-            ];
+            return $this->earlyErrorResult(
+                status: 'schema_missing',
+                mode: $mode,
+                dryRun: false,
+                message: 'Las tablas del ledger financiero aún no existen. Ejecute las migraciones primero.',
+                note: 'Tablas del ledger no migradas.',
+            );
         }
 
         if ($mode === self::MODE_PERIOD && $periodKey === null) {
-            return [
-                'status' => 'invalid_options',
-                'mode' => $mode,
-                'dry_run' => $dryRun,
-                'message' => 'El modo period requiere --period-key (ej. 2026-11-01).',
-                'orders_selected' => 0,
-                'orders_processed' => 0,
-                'events_created' => 0,
-                'events_skipped_idempotent' => 0,
-                'links_created' => 0,
-                'http_requests_count' => 0,
-                'http_206_count' => 0,
-                'http_429_count' => 0,
-                'retry_after_seconds' => null,
-                'batches_requested' => 0,
-                'period_pages_fetched' => 0,
-                'shipping_costs_skipped' => 0,
-                'unmatched_order_rows' => 0,
-                'unattributed_rows' => 0,
-                'errors_count' => 1,
-                'notes' => ['Falta period_key para sincronización por periodo.'],
-                'checkpoint' => null,
-                'run_id' => null,
-            ];
+            return $this->earlyErrorResult(
+                status: 'invalid_options',
+                mode: $mode,
+                dryRun: $dryRun,
+                message: 'El modo period requiere --period-key (ej. 2026-11-01).',
+                note: 'Falta period_key para sincronización por periodo.',
+            );
         }
 
         // En dry-run NO adquirir Cache::lock para garantizar 0 escrituras en BD incluso con CACHE_STORE=database.
-        $lock = null;
+        // P0-04: TTL dinámico basado en presupuesto y pausas + exclusión mutua entre alcance global y cuenta individual.
+        $acquiredLocks = [];
         if (! $dryRun) {
-            $lockKey = 'profitability:sync-financial-events:'.($accountId !== null ? "account:{$accountId}" : 'all');
-            $lock = Cache::lock($lockKey, 300);
-
-            if (! $lock->get()) {
-                return [
-                    'status' => 'locked',
-                    'mode' => $mode,
-                    'dry_run' => false,
-                    'message' => 'Ya existe una sincronización financiera en ejecución para este alcance.',
-                    'orders_selected' => 0,
-                    'orders_processed' => 0,
-                    'events_created' => 0,
-                    'events_skipped_idempotent' => 0,
-                    'links_created' => 0,
-                    'http_requests_count' => 0,
-                    'http_206_count' => 0,
-                    'http_429_count' => 0,
-                    'retry_after_seconds' => null,
-                    'batches_requested' => 0,
-                    'period_pages_fetched' => 0,
-                    'shipping_costs_skipped' => 0,
-                    'unmatched_order_rows' => 0,
-                    'unattributed_rows' => 0,
-                    'errors_count' => 0,
-                    'checkpoint' => null,
-                    'run_id' => null,
-                ];
+            $lockTtlSeconds = $this->calculateLockTtlSeconds($maxHttpRequests, $delayMs);
+            $locks = $this->acquireSyncLocks($accountId, $lockTtlSeconds);
+            if ($locks === null) {
+                return $this->earlyErrorResult(
+                    status: 'locked',
+                    mode: $mode,
+                    dryRun: false,
+                    message: 'Ya existe una sincronización financiera en ejecución que se superpone con este alcance.',
+                    note: 'Corrida bloqueada por exclusión concurrente (global/cuenta).',
+                    errorsCount: 0,
+                );
             }
+            $acquiredLocks = $locks;
         }
 
         $startedAt = Carbon::now();
@@ -266,6 +302,7 @@ class MeliFinancialEventSyncService
             'dry_run' => $dryRun,
             'orders_selected' => 0,
             'orders_processed' => 0,
+            'orders_excluded_ambiguous_tax' => 0,
             'events_created' => 0,
             'events_skipped_idempotent' => 0,
             'links_created' => 0,
@@ -332,6 +369,9 @@ class MeliFinancialEventSyncService
                     reconciliationStatus: $reconciliationStatus,
                     maxOrders: $maxOrders,
                     resumeCheckpoint: $resumeCheckpoint,
+                    isResume: $resumeRunId !== null,
+                    hasLedgerTables: $hasLedgerTables,
+                    stats: $stats,
                 );
 
                 $stats['orders_selected'] = $orders->count();
@@ -365,6 +405,11 @@ class MeliFinancialEventSyncService
             if ($checkpoint !== []) {
                 $checkpoint['status'] = $stats['status'];
                 $checkpoint['retry_after_seconds'] = $stats['retry_after_seconds'];
+                if ($rateLimited && $stats['retry_after_seconds'] !== null && (int) $stats['retry_after_seconds'] > 0) {
+                    $checkpoint['retry_after_until'] = Carbon::now()->addSeconds((int) $stats['retry_after_seconds'])->toIso8601String();
+                } else {
+                    unset($checkpoint['retry_after_until']);
+                }
                 $checkpoint['updated_at'] = Carbon::now()->toIso8601String();
                 $stats['checkpoint'] = $checkpoint;
                 $runOptions['checkpoint'] = $checkpoint;
@@ -390,15 +435,251 @@ class MeliFinancialEventSyncService
 
             return $stats;
         } finally {
-            $lock?->release();
+            $this->releaseSyncLocks($acquiredLocks);
         }
     }
 
     /**
-     * Selecciona órdenes candidatas aplicando filtros por cuenta, canal, periodo y estado de conciliación,
-     * o reanudando las órdenes pendientes de un checkpoint previo.
+     * @return array<string, mixed>
+     */
+    private function earlyErrorResult(
+        string $status,
+        string $mode,
+        bool $dryRun,
+        string $message,
+        string $note,
+        int $errorsCount = 1,
+    ): array {
+        return [
+            'status' => $status,
+            'mode' => $mode,
+            'dry_run' => $dryRun,
+            'message' => $message,
+            'orders_selected' => 0,
+            'orders_processed' => 0,
+            'orders_excluded_ambiguous_tax' => 0,
+            'events_created' => 0,
+            'events_skipped_idempotent' => 0,
+            'links_created' => 0,
+            'http_requests_count' => 0,
+            'http_206_count' => 0,
+            'http_429_count' => 0,
+            'retry_after_seconds' => null,
+            'batches_requested' => 0,
+            'period_pages_fetched' => 0,
+            'shipping_costs_skipped' => 0,
+            'unmatched_order_rows' => 0,
+            'unattributed_rows' => 0,
+            'errors_count' => $errorsCount,
+            'notes' => [$note],
+            'checkpoint' => null,
+            'run_id' => null,
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $options
+     * @param  array<string, mixed>  $resumeBaseOptions
+     */
+    private function validateResumeCompatibility(array $options, array $resumeBaseOptions): ?string
+    {
+        if (array_key_exists('account', $options)) {
+            $reqAcc = $options['account'] !== null && $options['account'] !== '' ? (int) $options['account'] : null;
+            $baseAcc = isset($resumeBaseOptions['account']) && $resumeBaseOptions['account'] !== null ? (int) $resumeBaseOptions['account'] : null;
+            if ($reqAcc !== $baseAcc) {
+                return 'La opción --account no coincide con la corrida que se intenta reanudar.';
+            }
+        }
+
+        if (array_key_exists('mode', $options) && trim((string) $options['mode']) !== '') {
+            $reqMode = strtolower(trim((string) $options['mode']));
+            $baseMode = strtolower(trim((string) ($resumeBaseOptions['mode'] ?? self::MODE_BATCH)));
+            if ($reqMode !== $baseMode) {
+                return "La opción --mode ({$reqMode}) es incompatible con la corrida original ({$baseMode}).";
+            }
+        }
+
+        if (array_key_exists('channel', $options) && trim((string) $options['channel']) !== '') {
+            $reqChannel = strtolower(trim((string) $options['channel']));
+            $baseChannel = strtolower(trim((string) ($resumeBaseOptions['channel'] ?? 'all')));
+            if ($reqChannel !== $baseChannel) {
+                return "La opción --channel ({$reqChannel}) es incompatible con la corrida original ({$baseChannel}).";
+            }
+        }
+
+        if (array_key_exists('period_key', $options) && trim((string) $options['period_key']) !== '') {
+            $reqKey = trim((string) $options['period_key']);
+            $baseKey = trim((string) ($resumeBaseOptions['period_key'] ?? ''));
+            if ($reqKey !== $baseKey) {
+                return "La opción --period-key ({$reqKey}) es incompatible con la corrida original ({$baseKey}).";
+            }
+        }
+
+        if (array_key_exists('order_id', $options) && trim((string) $options['order_id']) !== '') {
+            $reqOrder = trim((string) $options['order_id']);
+            $baseOrder = trim((string) ($resumeBaseOptions['order_id'] ?? ''));
+            if ($reqOrder !== $baseOrder) {
+                return 'La opción --order-id es incompatible con la corrida que se intenta reanudar.';
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param  array<string, mixed>  $checkpoint
+     */
+    private function checkpointHasPendingWork(string $mode, array $checkpoint): bool
+    {
+        if (($checkpoint['completed'] ?? false) === true) {
+            return false;
+        }
+
+        if ($mode === self::MODE_PERIOD) {
+            $cursors = is_array($checkpoint['cursors'] ?? null) ? $checkpoint['cursors'] : [];
+            $pendingAccountDocs = is_array($checkpoint['pending_account_documents'] ?? null) ? $checkpoint['pending_account_documents'] : [];
+
+            return $cursors !== [] || $pendingAccountDocs !== [];
+        }
+
+        $targets = is_array($checkpoint['remaining_order_targets'] ?? null) ? $checkpoint['remaining_order_targets'] : [];
+        $legacyIds = is_array($checkpoint['remaining_order_ids'] ?? null) ? $checkpoint['remaining_order_ids'] : [];
+
+        return $targets !== [] || $legacyIds !== [];
+    }
+
+    private function calculateLockTtlSeconds(int $maxHttpRequests, int $delayMs): int
+    {
+        $estimated = (int) ceil(($maxHttpRequests * (max(1000, $delayMs) / 1000)) + ($maxHttpRequests * 15) + 120);
+
+        return max(600, min(3600, $estimated));
+    }
+
+    /**
+     * Adquiere locks de exclusión mutua entre alcance global y cuenta individual (P0-04).
+     *
+     * @return list<\Illuminate\Contracts\Cache\Lock>|null
+     */
+    private function acquireSyncLocks(?int $accountId, int $ttlSeconds): ?array
+    {
+        $prefix = 'profitability:sync-financial-events:';
+        $globalKey = $prefix.'global';
+        $acquired = [];
+
+        if ($accountId === null) {
+            $globalLock = Cache::lock($globalKey, $ttlSeconds);
+            if (! $globalLock->get()) {
+                return null;
+            }
+            $acquired[] = $globalLock;
+
+            $accountIds = Schema::hasTable('meli_accounts')
+                ? MeliAccount::query()->orderBy('id')->pluck('id')->all()
+                : [];
+
+            foreach ($accountIds as $accId) {
+                $accLock = Cache::lock($prefix."account:{$accId}", $ttlSeconds);
+                if (! $accLock->get()) {
+                    $this->releaseSyncLocks($acquired);
+
+                    return null;
+                }
+                $acquired[] = $accLock;
+            }
+
+            return $acquired;
+        }
+
+        $accountLock = Cache::lock($prefix."account:{$accountId}", $ttlSeconds);
+        if (! $accountLock->get()) {
+            return null;
+        }
+        $acquired[] = $accountLock;
+
+        // Verificar que no exista una corrida global activa
+        $probeGlobalLock = Cache::lock($globalKey, 5);
+        if (! $probeGlobalLock->get()) {
+            $this->releaseSyncLocks($acquired);
+
+            return null;
+        }
+        $probeGlobalLock->release();
+
+        return $acquired;
+    }
+
+    /**
+     * @param  list<\Illuminate\Contracts\Cache\Lock>  $locks
+     */
+    private function releaseSyncLocks(array $locks): void
+    {
+        foreach (array_reverse($locks) as $lock) {
+            try {
+                $lock->release();
+            } catch (\Throwable) {
+                // Ignorar fallos de liberación al finalizar
+            }
+        }
+    }
+
+    private function resolveOrderChannel(MeliOrder $order): string
+    {
+        $service = $this->profitabilityService ?? app(ProfitabilityService::class);
+
+        return $service->resolveOrderChannel($order);
+    }
+
+    /**
+     * Devuelve el mapa de `meli_order_id` que poseen eventos fiscales históricos ambiguos
+     * (`TAX_WITHHOLDING`/`TAX_REFUND` con `OTHER` o `unclassified`) no reemplazados (P0-03).
+     *
+     * @param  Collection<int, MeliOrder>  $orders
+     * @return array<int, true>
+     */
+    private function findOrderIdsWithAmbiguousHistoricalTaxEvents(Collection $orders, bool $hasLedgerTables): array
+    {
+        if (! $hasLedgerTables || $orders->isEmpty()) {
+            return [];
+        }
+
+        if ((bool) config('profitability.tax_repair_enabled', false)) {
+            return [];
+        }
+
+        $ids = $orders->pluck('id')->filter()->values()->all();
+        if ($ids === []) {
+            return [];
+        }
+
+        $ambiguousIds = FinancialSourceEvent::query()
+            ->whereIn('meli_order_id', $ids)
+            ->where('source', FinancialSourceEvent::SOURCE_ML_BILLING)
+            ->whereIn('movement_type', ['TAX_WITHHOLDING', 'TAX_REFUND'])
+            ->where('reconciliation_status', '!=', 'superseded_by_repair')
+            ->where(static function (Builder $q): void {
+                $q->where('movement_subtype', 'OTHER')
+                    ->orWhere('event_category', 'unclassified')
+                    ->orWhere('reconciliation_status', 'unclassified');
+            })
+            ->distinct()
+            ->pluck('meli_order_id')
+            ->all();
+
+        $map = [];
+        foreach ($ambiguousIds as $id) {
+            $map[(int) $id] = true;
+        }
+
+        return $map;
+    }
+
+    /**
+     * Selecciona órdenes candidatas aplicando clasificación real de canal (P0-01),
+     * exclusión segura de eventos fiscales históricos ambiguos (P0-03),
+     * o reanudación estricta por (account_id, order_id) desde checkpoint (P0-02).
      *
      * @param  array<string, mixed>|null  $resumeCheckpoint
+     * @param  array<string, mixed>  $stats
      * @return Collection<int, MeliOrder>
      */
     private function selectCandidateOrders(
@@ -412,9 +693,12 @@ class MeliFinancialEventSyncService
         string $reconciliationStatus,
         int $maxOrders,
         ?array $resumeCheckpoint,
+        bool $isResume,
+        bool $hasLedgerTables,
+        array &$stats,
     ): Collection {
         $ordersQuery = MeliOrder::query()
-            ->with(['meliAccount', 'claims'])
+            ->with(['meliAccount', 'claims', 'items'])
             ->whereNotNull('meli_account_id')
             ->whereNotNull('order_id');
 
@@ -422,28 +706,81 @@ class MeliFinancialEventSyncService
             $ordersQuery->where('meli_account_id', $accountId);
         }
 
-        $remainingIds = is_array($resumeCheckpoint['remaining_order_ids'] ?? null)
-            ? array_values(array_filter(array_map('strval', $resumeCheckpoint['remaining_order_ids']), static fn (string $id) => $id !== ''))
-            : [];
-
         if ($orderId !== null) {
             $ordersQuery->where('order_id', $orderId);
-        } elseif ($remainingIds !== []) {
-            $ordersQuery->whereIn('order_id', $remainingIds);
+        } elseif ($isResume) {
+            $targets = is_array($resumeCheckpoint['remaining_order_targets'] ?? null)
+                ? $resumeCheckpoint['remaining_order_targets']
+                : [];
+            $legacyIds = is_array($resumeCheckpoint['remaining_order_ids'] ?? null)
+                ? array_values(array_filter(array_map('strval', $resumeCheckpoint['remaining_order_ids']), static fn (string $id) => $id !== ''))
+                : [];
+
+            if ($targets !== []) {
+                $ordersQuery->where(static function (Builder $sub) use ($targets): void {
+                    foreach ($targets as $target) {
+                        if (! is_array($target)) {
+                            continue;
+                        }
+                        $tAcc = isset($target['account_id']) ? (int) $target['account_id'] : 0;
+                        $tOrd = trim((string) ($target['order_id'] ?? ''));
+                        if ($tAcc > 0 && $tOrd !== '') {
+                            $sub->orWhere(static function (Builder $pair) use ($tAcc, $tOrd): void {
+                                $pair->where('meli_account_id', $tAcc)->where('order_id', $tOrd);
+                            });
+                        }
+                    }
+                });
+            } elseif ($legacyIds !== []) {
+                $ordersQuery->whereIn('order_id', $legacyIds);
+            } else {
+                return collect();
+            }
         } else {
             $this->applyDateRangeFilter($ordersQuery, $period, $from, $to, $days);
-        }
-
-        $this->applyChannelFilter($ordersQuery, $channel);
-
-        if ($orderId === null && $remainingIds === []) {
             $this->applyReconciliationStatusFilter($ordersQuery, $reconciliationStatus);
         }
 
-        return $ordersQuery
-            ->orderByDesc('id')
-            ->limit($maxOrders)
-            ->get();
+        $selected = collect();
+        $excludeAmbiguousTax = $orderId === null;
+
+        $ordersQuery->orderByDesc('id')->chunk(200, function (Collection $chunk) use (
+            &$selected,
+            $channel,
+            $maxOrders,
+            $excludeAmbiguousTax,
+            $hasLedgerTables,
+            &$stats,
+        ): bool {
+            $ambiguousTaxMap = $excludeAmbiguousTax
+                ? $this->findOrderIdsWithAmbiguousHistoricalTaxEvents($chunk, $hasLedgerTables)
+                : [];
+
+            foreach ($chunk as $order) {
+                if ($channel !== 'all' && $this->resolveOrderChannel($order) !== $channel) {
+                    continue;
+                }
+
+                if ($excludeAmbiguousTax && isset($ambiguousTaxMap[(int) $order->id])) {
+                    $stats['orders_excluded_ambiguous_tax']++;
+
+                    continue;
+                }
+
+                $selected->push($order);
+                if ($selected->count() >= $maxOrders) {
+                    return false;
+                }
+            }
+
+            return true;
+        });
+
+        if ($stats['orders_excluded_ambiguous_tax'] > 0) {
+            $stats['notes'][] = "Se excluyeron {$stats['orders_excluded_ambiguous_tax']} orden(es) con eventos fiscales históricos ambiguos (PROFITABILITY_TAX_REPAIR_ENABLED=false).";
+        }
+
+        return $selected;
     }
 
     /**
@@ -477,22 +814,6 @@ class MeliFinancialEventSyncService
         }
 
         $query->where('created_at', '>=', Carbon::now()->subDays($days));
-    }
-
-    /**
-     * @param  Builder<MeliOrder>  $query
-     */
-    private function applyChannelFilter(Builder $query, string $channel): void
-    {
-        if ($channel === 'syscom') {
-            $query->whereNotNull('syscom_order_folio')
-                ->where('syscom_order_folio', '!=', '');
-        } elseif ($channel === 'llantas') {
-            $query->where(static function (Builder $sub): void {
-                $sub->whereNull('syscom_order_folio')
-                    ->orWhere('syscom_order_folio', '');
-            });
-        }
     }
 
     /**
@@ -553,8 +874,11 @@ class MeliFinancialEventSyncService
         bool &$rateLimited,
         bool &$budgetReached,
     ): void {
-        $allOrderIds = $orders->map(static fn (MeliOrder $o): string => (string) $o->order_id)->values()->all();
-        $processedOrderIds = [];
+        $allTargets = $orders->map(static fn (MeliOrder $o): array => [
+            'account_id' => (int) $o->meli_account_id,
+            'order_id' => (string) $o->order_id,
+        ])->values()->all();
+        $processedTargetKeys = [];
 
         /** @var Collection<int, Collection<int, MeliOrder>> $ordersByAccount */
         $ordersByAccount = $orders->groupBy(static fn (MeliOrder $o): int => (int) $o->meli_account_id);
@@ -890,37 +1214,63 @@ class MeliFinancialEventSyncService
 
                     $stats['orders_processed']++;
                     if (! $orderIncomplete) {
-                        $processedOrderIds[(string) $order->order_id] = true;
+                        $processedTargetKeys["{$order->meli_account_id}:{$order->order_id}"] = true;
                     }
                 }
 
-                // Actualizar checkpoint persistente tras cada lote completado
-                $remainingOrderIds = array_values(array_filter(
-                    $allOrderIds,
-                    static fn (string $id): bool => ! isset($processedOrderIds[$id]),
-                ));
-                $checkpoint = [
-                    'mode' => $batchSize > 1 ? self::MODE_BATCH : self::MODE_INDIVIDUAL,
-                    'last_processed_order_id' => $processedOrderIds !== [] ? array_key_last($processedOrderIds) : null,
-                    'remaining_order_ids' => $remainingOrderIds,
-                    'processed_count' => count($processedOrderIds),
-                    'remaining_count' => count($remainingOrderIds),
-                ];
+                // Actualizar checkpoint persistente tras cada lote completado (identificado por cuenta + order_id)
+                $checkpoint = $this->buildOrderCheckpoint(
+                    batchSize: $batchSize,
+                    allTargets: $allTargets,
+                    processedTargetKeys: $processedTargetKeys,
+                    rateLimited: $rateLimited,
+                    budgetReached: $budgetReached,
+                );
                 $this->persistCheckpoint($run, $runOptions, $checkpoint);
             }
         }
 
         // Asegurar checkpoint actualizado incluso si el primer lote sufrió 429 antes de concluir
-        $remainingOrderIds = array_values(array_filter(
-            $allOrderIds,
-            static fn (string $id): bool => ! isset($processedOrderIds[$id]),
+        $checkpoint = $this->buildOrderCheckpoint(
+            batchSize: $batchSize,
+            allTargets: $allTargets,
+            processedTargetKeys: $processedTargetKeys,
+            rateLimited: $rateLimited,
+            budgetReached: $budgetReached,
+        );
+    }
+
+    /**
+     * @param  list<array{account_id: int, order_id: string}>  $allTargets
+     * @param  array<string, true>  $processedTargetKeys
+     * @return array<string, mixed>
+     */
+    private function buildOrderCheckpoint(
+        int $batchSize,
+        array $allTargets,
+        array $processedTargetKeys,
+        bool $rateLimited,
+        bool $budgetReached,
+    ): array {
+        $remainingTargets = array_values(array_filter(
+            $allTargets,
+            static fn (array $t): bool => ! isset($processedTargetKeys["{$t['account_id']}:{$t['order_id']}"]),
         ));
-        $checkpoint = [
+        $remainingOrderIds = array_values(array_map(
+            static fn (array $t): string => $t['order_id'],
+            $remainingTargets,
+        ));
+        $lastKey = $processedTargetKeys !== [] ? (string) array_key_last($processedTargetKeys) : null;
+        $lastOrderId = $lastKey !== null && str_contains($lastKey, ':') ? explode(':', $lastKey, 2)[1] : $lastKey;
+
+        return [
             'mode' => $batchSize > 1 ? self::MODE_BATCH : self::MODE_INDIVIDUAL,
-            'last_processed_order_id' => $processedOrderIds !== [] ? array_key_last($processedOrderIds) : null,
+            'last_processed_order_id' => $lastOrderId,
+            'remaining_order_targets' => $remainingTargets,
             'remaining_order_ids' => $remainingOrderIds,
-            'processed_count' => count($processedOrderIds),
-            'remaining_count' => count($remainingOrderIds),
+            'processed_count' => count($processedTargetKeys),
+            'remaining_count' => count($remainingTargets),
+            'completed' => $remainingTargets === [] && ! $rateLimited && ! $budgetReached,
         ];
     }
 
@@ -966,6 +1316,14 @@ class MeliFinancialEventSyncService
             : [];
         $cursors = is_array($checkpoint['cursors'] ?? null) ? $checkpoint['cursors'] : [];
 
+        $allExpectedAccountDocs = [];
+        foreach ($accounts as $acc) {
+            foreach ($documentTypes as $dt) {
+                $allExpectedAccountDocs[] = "{$acc->id}:{$dt}";
+            }
+        }
+        $hasBothDocumentTypes = in_array('BILL', $documentTypes, true) && in_array('CREDIT_NOTE', $documentTypes, true);
+
         foreach ($accounts as $account) {
             if ($rateLimited || $budgetReached) {
                 break;
@@ -990,7 +1348,8 @@ class MeliFinancialEventSyncService
             $observedAt = Carbon::now();
             /** @var array<int, MeliOrder> $touchedOrders */
             $touchedOrders = [];
-            $accountPeriodIncomplete = false;
+            // Si no se consultan AMBOS tipos (BILL y CREDIT_NOTE), nunca marcar como periodo completo
+            $accountPeriodIncomplete = ! $hasBothDocumentTypes;
 
             foreach ($documentTypes as $docType) {
                 $cursorKey = "{$account->id}:{$docType}";
@@ -1051,19 +1410,30 @@ class MeliFinancialEventSyncService
 
                     $orderIdsInPage = array_keys($grouped['by_order']);
                     if ($orderIdsInPage !== []) {
-                        $ordersQuery = MeliOrder::query()
-                            ->with(['meliAccount', 'claims'])
+                        $matchedCollection = MeliOrder::query()
+                            ->with(['meliAccount', 'claims', 'items'])
                             ->where('meli_account_id', $account->id)
-                            ->whereIn('order_id', $orderIdsInPage);
-                        $this->applyChannelFilter($ordersQuery, $channel);
+                            ->whereIn('order_id', $orderIdsInPage)
+                            ->get();
 
-                        $matchedOrders = $ordersQuery->get()->keyBy(static fn (MeliOrder $o): string => (string) $o->order_id);
+                        $ambiguousTaxMap = $this->findOrderIdsWithAmbiguousHistoricalTaxEvents($matchedCollection, $hasLedgerTables);
+                        $matchedOrders = $matchedCollection->keyBy(static fn (MeliOrder $o): string => (string) $o->order_id);
 
                         foreach ($grouped['by_order'] as $rowOrderId => $rowsForOrder) {
                             /** @var MeliOrder|null $matchedOrder */
                             $matchedOrder = $matchedOrders->get((string) $rowOrderId);
                             if (! $matchedOrder instanceof MeliOrder) {
                                 $stats['unmatched_order_rows'] += count($rowsForOrder);
+
+                                continue;
+                            }
+
+                            if ($channel !== 'all' && $this->resolveOrderChannel($matchedOrder) !== $channel) {
+                                continue;
+                            }
+
+                            if (isset($ambiguousTaxMap[(int) $matchedOrder->id])) {
+                                $stats['orders_excluded_ambiguous_tax']++;
 
                                 continue;
                             }
@@ -1102,11 +1472,17 @@ class MeliFinancialEventSyncService
                         $cursors[$cursorKey] = $nextCursor;
                     }
 
+                    $pendingAccountDocs = array_values(array_filter(
+                        $allExpectedAccountDocs,
+                        static fn (string $k): bool => ! isset($completedKeys[$k]),
+                    ));
                     $checkpoint = [
                         'mode' => self::MODE_PERIOD,
                         'period_key' => $periodKey,
                         'completed_account_documents' => array_keys($completedKeys),
+                        'pending_account_documents' => $pendingAccountDocs,
                         'cursors' => $cursors,
+                        'completed' => false,
                     ];
                     $this->persistCheckpoint($run, $runOptions, $checkpoint);
 
@@ -1118,11 +1494,17 @@ class MeliFinancialEventSyncService
                     ) {
                         $completedKeys[$cursorKey] = true;
                         unset($cursors[$cursorKey]);
+                        $pendingAccountDocs = array_values(array_filter(
+                            $allExpectedAccountDocs,
+                            static fn (string $k): bool => ! isset($completedKeys[$k]),
+                        ));
                         $checkpoint = [
                             'mode' => self::MODE_PERIOD,
                             'period_key' => $periodKey,
                             'completed_account_documents' => array_keys($completedKeys),
+                            'pending_account_documents' => $pendingAccountDocs,
                             'cursors' => $cursors,
+                            'completed' => $pendingAccountDocs === [] && $cursors === [] && ! $rateLimited && ! $budgetReached,
                         ];
                         $this->persistCheckpoint($run, $runOptions, $checkpoint);
                         break;
@@ -1152,6 +1534,19 @@ class MeliFinancialEventSyncService
                 $stats['orders_processed']++;
             }
         }
+
+        $pendingAccountDocs = array_values(array_filter(
+            $allExpectedAccountDocs,
+            static fn (string $k): bool => ! isset($completedKeys[$k]),
+        ));
+        $checkpoint = [
+            'mode' => self::MODE_PERIOD,
+            'period_key' => $periodKey,
+            'completed_account_documents' => array_keys($completedKeys),
+            'pending_account_documents' => $pendingAccountDocs,
+            'cursors' => $cursors,
+            'completed' => $pendingAccountDocs === [] && $cursors === [] && ! $rateLimited && ! $budgetReached,
+        ];
     }
 
     /**
