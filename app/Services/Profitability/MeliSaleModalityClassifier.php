@@ -67,6 +67,10 @@ class MeliSaleModalityClassifier
     /** @var ?bool */
     private ?bool $hasMeliPublicationsRawColumn = null;
 
+    public function __construct(
+        private readonly bool $allowStaticTagsDefault = true,
+    ) {}
+
     /**
      * @param  array<string, mixed>|null  $localPublicationMeta  Metadatos locales persistidos de la publicación (sin HTTP).
      * @return array{
@@ -92,8 +96,9 @@ class MeliSaleModalityClassifier
         ?MeliOrderFinancialReconciliation $reconciliation = null,
         ?float $resolvedGrossSale = null,
         ?array $localPublicationMeta = null,
-        bool $allowStaticTags = true,
+        ?bool $allowStaticTags = null,
     ): array {
+        $useStaticTags = $allowStaticTags ?? $this->allowStaticTagsDefault;
         $raw = is_array($order->raw) ? $order->raw : [];
         $shippingRaw = is_array($order->shipping_raw) ? $order->shipping_raw : [];
         $recMeta = is_array($reconciliation?->summary_meta) ? $reconciliation->summary_meta : [];
@@ -107,7 +112,7 @@ class MeliSaleModalityClassifier
 
         $signals = [];
         $explicitSource = null;
-        $hasStaticTagReventa = false;
+        $hasTagOrFlowExplicitReventa = false;
 
         // 1. Señales explícitas directas de modalidad REVENTA
         $orderTags = $this->normalizeStringList($raw['tags'] ?? []);
@@ -115,16 +120,17 @@ class MeliSaleModalityClassifier
             if (in_array($tag, self::EXPLICIT_REVENTA_TOKENS, true)) {
                 $signals[] = "order_tag:{$tag}";
                 $explicitSource ??= 'api_order_tags';
+                $hasTagOrFlowExplicitReventa = true;
             }
         }
 
         // PASO 5.9.1-D (P0-01): reconocer raw.static_tags (ej. ["meli_resale"]) como fuente explícita
-        $orderStaticTags = $allowStaticTags ? $this->normalizeStringList($raw['static_tags'] ?? []) : [];
+        $orderStaticTags = $useStaticTags ? $this->normalizeStringList($raw['static_tags'] ?? []) : [];
         foreach ($orderStaticTags as $staticTag) {
             if (in_array($staticTag, self::EXPLICIT_REVENTA_TOKENS, true)) {
                 $signals[] = "order_static_tag:{$staticTag}";
                 $explicitSource ??= 'api_order_static_tags';
-                $hasStaticTagReventa = true;
+                $hasTagOrFlowExplicitReventa = true;
             }
         }
 
@@ -194,15 +200,24 @@ class MeliSaleModalityClassifier
         }
 
         $hasPositiveSaleFee = $this->hasPositiveSaleFee($raw);
+        $hasConfirmedBillingReventaResolution = ($recMeta['sale_modality'] ?? null) === self::MODALITY_REVENTA
+            && ($recMeta['sale_modality_confidence'] ?? null) === self::CONFIDENCE_CONFIRMED
+            && (
+                (bool) ($recMeta['has_authoritative_billing'] ?? false)
+                || (int) ($recMeta['absorbed_ml_reventa_events_count'] ?? 0) > 0
+            );
+        $hasExplicitResaleDetails = $resaleDetails !== null && $resaleDetails !== [];
 
         if ($explicitSource !== null) {
-            // Señal contradictoria: static_tags indica REVENTA pero la propia orden reporta sale_fee/marketplace_fee positivo
-            // (sin respaldo explícito adicional de Billing/resale_details/tags que confirme Reventa).
+            // PASO 5.9.1-D.1 (P1-01): Cualquier etiqueta explícita Reventa (en tags o static_tags, incluso duplicadas)
+            // combinada con sale_fee/marketplace_fee positivo es una contradicción que NO se resuelve por
+            // metadata Reventa probable/no confirmada ni por etiquetas duplicadas. Solo evidencia explícita y
+            // confiable (resale_details o Billing confirmado) puede resolver la contradicción.
             if (
-                $hasStaticTagReventa
-                && $explicitSource === 'api_order_static_tags'
+                $hasTagOrFlowExplicitReventa
                 && $hasPositiveSaleFee
-                && ($recMeta['sale_modality'] ?? null) !== self::MODALITY_REVENTA
+                && ! $hasConfirmedBillingReventaResolution
+                && ! $hasExplicitResaleDetails
             ) {
                 $contradictorySignals = array_values(array_unique(array_merge(
                     $signals,
@@ -212,7 +227,7 @@ class MeliSaleModalityClassifier
                 return $this->buildResult(
                     modality: self::MODALITY_PENDING_CLASSIFICATION,
                     confidence: self::CONFIDENCE_AMBIGUOUS,
-                    source: 'contradictory_static_tags_and_positive_sale_fee',
+                    source: 'contradictory_reventa_signal_and_positive_sale_fee',
                     listingPrice: $listingPrice,
                     orderPaidAmount: $orderPaidAmount,
                     buyerPaidAmount: $explicitBuyerPaidAmount,

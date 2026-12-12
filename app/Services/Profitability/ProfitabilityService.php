@@ -4169,6 +4169,241 @@ class ProfitabilityService
     }
 
     /**
+     * Ejecuta una auditoría de solo lectura comparando la clasificación anterior (sin raw.static_tags)
+     * frente a la corregida (con raw.static_tags) reutilizando EXACTAMENTE el pipeline canónico
+     * (prorrateo de envíos por packs, consolidado de devoluciones, pérdidas definitivas, recuperaciones,
+     * coberturas y valores nullables) sin escribir en BD ni en caché.
+     *
+     * @param  array<string, mixed>  $filters
+     * @return array<string, mixed>
+     */
+    public function auditStaticTagsImpact(array $filters = []): array
+    {
+        $originalClassifier = $this->modalityClassifier;
+
+        $collectWithClassifier = function (bool $allowStaticTags) use ($filters): array {
+            $this->modalityClassifier = new MeliSaleModalityClassifier(allowStaticTagsDefault: $allowStaticTags);
+            $this->resetRuntimeCaches();
+
+            $rowsById = [];
+            $meta = $this->forEachProcessedOrderChunk($filters, function (
+                Collection $chunkAll,
+                Collection $chunkFiltered,
+            ) use (&$rowsById): void {
+                foreach ($chunkFiltered as $row) {
+                    $rowsById[(int) $row['id']] = $row;
+                }
+            });
+
+            $payload = $this->computeSummaryPayload($filters);
+
+            return [
+                'metrics' => $payload['metrics'],
+                'rows' => $rowsById,
+                'meta' => $meta,
+            ];
+        };
+
+        try {
+            $before = $collectWithClassifier(false);
+            $after = $collectWithClassifier(true);
+        } finally {
+            $this->modalityClassifier = $originalClassifier;
+            $this->resetRuntimeCaches();
+        }
+
+        $beforeRows = $before['rows'];
+        $afterRows = $after['rows'];
+        $mBefore = $before['metrics'];
+        $mAfter = $after['metrics'];
+
+        $counts = [
+            'total_orders' => count($afterRows),
+            'with_static_tag_meli_resale' => 0,
+            'already_reventa_confirmed' => 0,
+            'already_reventa' => 0,
+            'confidence_upgraded_probable_to_confirmed' => 0,
+            'reclassified_conventional_to_reventa' => 0,
+            'reclassified_pending_to_reventa' => 0,
+            'reclassified_to_pending_contradictory' => 0,
+            'transitioned_unknown_to_calculable_count' => 0,
+            'comparable_both_calculable_count' => 0,
+        ];
+
+        $statusBreakdown = [
+            'cancelled_count' => 0,
+            'cancelled_revenue_cents' => 0,
+            'disputed_count' => 0,
+            'disputed_revenue_cents' => 0,
+            'pending_delivery_count' => 0,
+            'pending_delivery_revenue_cents' => 0,
+        ];
+
+        $affectedRevenueCents = 0;
+        $comparableBeforeOpCents = 0;
+        $comparableAfterOpCents = 0;
+        $preservedBillingOrders = 0;
+        $preservedBillingCents = 0;
+
+        foreach ($afterRows as $id => $afterRow) {
+            $beforeRow = $beforeRows[$id] ?? $afterRow;
+
+            $afterSignals = is_array($afterRow['sale_modality_signals'] ?? null) ? $afterRow['sale_modality_signals'] : [];
+            $hasStaticMeliResale = in_array('order_static_tag:meli_resale', $afterSignals, true);
+            if ($hasStaticMeliResale) {
+                $counts['with_static_tag_meli_resale']++;
+            }
+
+            $oldMod = (string) ($beforeRow['sale_modality'] ?? MeliSaleModalityClassifier::MODALITY_CONVENTIONAL);
+            $newMod = (string) ($afterRow['sale_modality'] ?? MeliSaleModalityClassifier::MODALITY_CONVENTIONAL);
+            $oldConf = (string) ($beforeRow['sale_modality_confidence'] ?? MeliSaleModalityClassifier::CONFIDENCE_CONFIRMED);
+            $newConf = (string) ($afterRow['sale_modality_confidence'] ?? MeliSaleModalityClassifier::CONFIDENCE_CONFIRMED);
+            $revCents = (int) round(((float) ($afterRow['gross_sale'] ?? 0.0)) * 100);
+
+            if ($hasStaticMeliResale) {
+                if ($oldMod === MeliSaleModalityClassifier::MODALITY_REVENTA && $newMod === MeliSaleModalityClassifier::MODALITY_REVENTA) {
+                    $counts['already_reventa']++;
+                    if ($oldConf === MeliSaleModalityClassifier::CONFIDENCE_PROBABLE && $newConf === MeliSaleModalityClassifier::CONFIDENCE_CONFIRMED) {
+                        $counts['confidence_upgraded_probable_to_confirmed']++;
+                        $affectedRevenueCents += $revCents;
+                    } else {
+                        $counts['already_reventa_confirmed']++;
+                    }
+                } elseif ($oldMod === MeliSaleModalityClassifier::MODALITY_CONVENTIONAL && $newMod === MeliSaleModalityClassifier::MODALITY_REVENTA) {
+                    $counts['reclassified_conventional_to_reventa']++;
+                    $affectedRevenueCents += $revCents;
+                } elseif ($oldMod === MeliSaleModalityClassifier::MODALITY_PENDING_CLASSIFICATION && $newMod === MeliSaleModalityClassifier::MODALITY_REVENTA) {
+                    $counts['reclassified_pending_to_reventa']++;
+                    $affectedRevenueCents += $revCents;
+                } elseif ($newMod === MeliSaleModalityClassifier::MODALITY_PENDING_CLASSIFICATION && $oldMod !== $newMod) {
+                    $counts['reclassified_to_pending_contradictory']++;
+                    $affectedRevenueCents += $revCents;
+                }
+            }
+
+            $isCancelled = (bool) ($afterRow['is_cancelled_or_returned'] ?? false);
+            $recStatus = (string) ($afterRow['reconciliation_status'] ?? 'pending');
+            $shipStatus = mb_strtolower(trim((string) ($afterRow['shipping_status'] ?? '')));
+
+            if ($isCancelled) {
+                $statusBreakdown['cancelled_count']++;
+                $statusBreakdown['cancelled_revenue_cents'] += $revCents;
+            } elseif ($recStatus === 'disputed') {
+                $statusBreakdown['disputed_count']++;
+                $statusBreakdown['disputed_revenue_cents'] += $revCents;
+            } elseif (! in_array($shipStatus, ['delivered', '—', ''], true)) {
+                $statusBreakdown['pending_delivery_count']++;
+                $statusBreakdown['pending_delivery_revenue_cents'] += $revCents;
+            }
+
+            if (! $isCancelled) {
+                $bOp = $beforeRow['operating_profit_estimated'] ?? null;
+                $aOp = $afterRow['operating_profit_estimated'] ?? null;
+                if ($bOp === null && $aOp !== null) {
+                    $counts['transitioned_unknown_to_calculable_count']++;
+                } elseif ($bOp !== null && $aOp !== null) {
+                    $counts['comparable_both_calculable_count']++;
+                    $comparableBeforeOpCents += (int) round(((float) $bOp) * 100);
+                    $comparableAfterOpCents += (int) round(((float) $aOp) * 100);
+                }
+            }
+
+            // Cargos reales de Billing preservados en pedidos Reventa
+            if ($newMod === MeliSaleModalityClassifier::MODALITY_REVENTA) {
+                $realComm = ($afterRow['meli_fee_source'] ?? '') === 'ml_billing' ? max(0.0, (float) ($afterRow['meli_fee'] ?? 0.0)) : 0.0;
+                $realShip = ($afterRow['shipping_cost_status'] ?? '') === 'confirmed_billing' ? max(0.0, (float) ($afterRow['shipping_fee'] ?? 0.0)) : 0.0;
+                $realCents = (int) round(($realComm + $realShip) * 100);
+                if ($realCents > 0) {
+                    $preservedBillingOrders++;
+                    $preservedBillingCents += $realCents;
+                }
+            }
+        }
+
+        $extractSnapshot = static function (array $m): array {
+            $econ = is_array($m['profit_breakdown']['economic_base_breakdown'] ?? null)
+                ? $m['profit_breakdown']['economic_base_breakdown']
+                : [];
+            $elig = is_array($m['profit_breakdown']['commission_eligible'] ?? null)
+                ? $m['profit_breakdown']['commission_eligible']
+                : [];
+            $opCov = is_array($m['coverage']['operating'] ?? null) ? $m['coverage']['operating'] : [];
+            $opRec = is_array($m['operating_reconciliation'] ?? null) ? $m['operating_reconciliation'] : [];
+
+            return [
+                'meli_fees' => (float) ($m['total_meli_fees'] ?? 0.0),
+                'shipping_fees' => $m['total_shipping_fees'] ?? null,
+                'operating_profit' => $m['total_operating_profit_estimated'] ?? null,
+                'verified_positive_profit' => (float) ($econ['verified_positive_profit'] ?? 0.0),
+                'verified_active_losses' => (float) ($econ['verified_active_losses'] ?? 0.0),
+                'returns_definitive_losses' => (float) ($econ['returns_definitive_losses'] ?? 0.0),
+                'confirmed_merchandise_recoveries' => (float) ($econ['confirmed_merchandise_recoveries'] ?? 0.0),
+                'verified_economic_base' => $econ['net_verified_economic_base'] ?? null,
+                'coverage' => [
+                    'active_orders_count' => (int) ($opCov['total_active_count'] ?? 0),
+                    'operating_calculable_count' => (int) ($opCov['included_count'] ?? 0),
+                    'operating_excluded_count' => (int) ($opCov['excluded_count'] ?? 0),
+                    'operating_orders_coverage_pct' => $opCov['orders_coverage_pct'] ?? null,
+                    'operating_evaluation_status' => $opRec['evaluation_status'] ?? 'no_applicable_orders',
+                    'shipping_unknown_count' => (int) ($m['data_quality']['shipping_unknown_count'] ?? 0),
+                    'eligible_orders_count' => (int) ($elig['orders_count'] ?? 0),
+                    'has_verified_base' => (bool) ($elig['has_verified_base'] ?? false),
+                    'period_completeness' => (string) ($elig['period_completeness'] ?? 'empty'),
+                ],
+            ];
+        };
+
+        $snapBefore = $extractSnapshot($mBefore);
+        $snapAfter = $extractSnapshot($mAfter);
+
+        $nullableDelta = static function (?float $afterVal, ?float $beforeVal): ?float {
+            if ($afterVal === null || $beforeVal === null) {
+                return null;
+            }
+
+            return round((((int) round($afterVal * 100)) - ((int) round($beforeVal * 100))) / 100, 2);
+        };
+
+        $toMxn = static fn (int $c): float => round($c / 100, 2);
+
+        return [
+            'scope' => [
+                'account_id' => $after['meta']['accountFilter'] !== 'all' ? (int) $after['meta']['accountFilter'] : null,
+                'channel' => (string) ($after['meta']['channelFilter'] ?? 'all'),
+                'from' => $after['meta']['startDate']->toDateString(),
+                'to' => $after['meta']['endDate']->toDateString(),
+            ],
+            'counts' => $counts,
+            'amounts' => [
+                'affected_revenue' => $toMxn($affectedRevenueCents),
+                'comparable_operating_profit_before' => $counts['comparable_both_calculable_count'] > 0 ? $toMxn($comparableBeforeOpCents) : null,
+                'comparable_operating_profit_after' => $counts['comparable_both_calculable_count'] > 0 ? $toMxn($comparableAfterOpCents) : null,
+                'comparable_operating_profit_delta' => $counts['comparable_both_calculable_count'] > 0 ? $toMxn($comparableAfterOpCents - $comparableBeforeOpCents) : null,
+            ],
+            'before' => $snapBefore,
+            'after' => $snapAfter,
+            'deltas' => [
+                'meli_fees' => $nullableDelta($snapAfter['meli_fees'], $snapBefore['meli_fees']),
+                'shipping_fees' => $nullableDelta($snapAfter['shipping_fees'], $snapBefore['shipping_fees']),
+                'operating_profit' => $nullableDelta($snapAfter['operating_profit'], $snapBefore['operating_profit']),
+                'verified_economic_base' => $nullableDelta($snapAfter['verified_economic_base'], $snapBefore['verified_economic_base']),
+            ],
+            'status_breakdown' => [
+                'cancelled_count' => $statusBreakdown['cancelled_count'],
+                'cancelled_revenue' => $toMxn($statusBreakdown['cancelled_revenue_cents']),
+                'disputed_count' => $statusBreakdown['disputed_count'],
+                'disputed_revenue' => $toMxn($statusBreakdown['disputed_revenue_cents']),
+                'pending_delivery_count' => $statusBreakdown['pending_delivery_count'],
+                'pending_delivery_revenue' => $toMxn($statusBreakdown['pending_delivery_revenue_cents']),
+            ],
+            'preserved_real_billing_charges' => [
+                'orders_count' => $preservedBillingOrders,
+                'total_amount' => $toMxn($preservedBillingCents),
+            ],
+        ];
+    }
+
+    /**
      * @param  array<string, mixed>  $filters
      * @return array<string, mixed>
      */
