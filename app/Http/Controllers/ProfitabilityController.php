@@ -272,17 +272,24 @@ class ProfitabilityController extends Controller
             $pb = is_array($metrics['profit_breakdown'] ?? null) ? $metrics['profit_breakdown'] : [];
 
             fputcsv($handle, ['UTILIDAD OPERATIVA ESTIMADA (ANTES DE RETENCIONES):', $fmtSummaryMoney($metrics['total_operating_profit_estimated'] ?? null, '$', (bool) ($opCov['is_partial'] ?? false))]);
-            fputcsv($handle, ['Cobertura Utilidad Operativa (pedidos / ventas):', ($opCov['included_count'] ?? 0).'/'.($opCov['total_active_count'] ?? 0).' ('.($opCov['orders_coverage_pct'] ?? 100).'%) | Ventas: '.($opCov['sales_coverage_pct'] ?? 100).'%']);
+            fputcsv($handle, ['Cobertura Utilidad Operativa (pedidos / ventas):', ($opCov['included_count'] ?? 0).'/'.($opCov['total_active_count'] ?? 0).' ('.($opCov['orders_coverage_pct'] ?? 100).'%) | Ventas: '.($opCov['sales_coverage_pct'] ?? 100).'% | Evaluacion cuadre: '.($opRec['evaluation_status'] ?? 'exact_match')]);
             if (! empty($opRec['has_bridge_difference'])) {
-                fputcsv($handle, ['Puente de cuadre Utilidad Operativa (activas excluidas por bloqueo/faltantes):', '$'.number_format((float) ($opRec['bridge_amount'] ?? 0), 2).' ('.($opRec['excluded_orders_count'] ?? 0).' ordenes excluidas)']);
+                $bridgeLabel = ($opRec['bridge_amount'] ?? null) !== null
+                    ? '$'.number_format((float) $opRec['bridge_amount'], 2)
+                    : 'DESCONOCIDO (no evaluable)';
+                fputcsv($handle, ['Puente de cuadre Utilidad Operativa (activas excluidas por bloqueo/faltantes):', $bridgeLabel.' ('.($opRec['excluded_orders_count'] ?? 0).' ordenes excluidas)']);
             }
-            fputcsv($handle, ['Utilidad Operativa Verificada vs Estimada (conjuntos disjuntos):', '$'.number_format((float) ($pb['operating_profit_verified']['amount'] ?? 0), 2).' ('.($pb['operating_profit_verified']['orders_count'] ?? 0).' ord.) / $'.number_format((float) ($pb['operating_profit_estimated_only']['amount'] ?? 0), 2).' ('.($pb['operating_profit_estimated_only']['orders_count'] ?? 0).' ord.)']);
+            $econBase = is_array($pb['economic_base_breakdown'] ?? null) ? $pb['economic_base_breakdown'] : [];
+            $retClass = is_array($pb['returns_classification'] ?? null) ? $pb['returns_classification'] : [];
+            fputcsv($handle, ['Utilidad Operativa Verificada vs Estimada (conjuntos disjuntos):', $fmtSummaryMoney($pb['operating_profit_verified']['amount'] ?? null).' ('.($pb['operating_profit_verified']['orders_count'] ?? 0).' ord.) / '.$fmtSummaryMoney($pb['operating_profit_estimated_only']['amount'] ?? null).' ('.($pb['operating_profit_estimated_only']['orders_count'] ?? 0).' ord.)']);
+            fputcsv($handle, ['Base Economica Neta Verificada (positivas - perdidas activas - perdidas definitivas devoluciones):', $fmtSummaryMoney($econBase['net_verified_economic_base'] ?? null).' | Positivas: $'.number_format((float) ($econBase['verified_positive_profit'] ?? 0), 2).' | Perd. activas: -$'.number_format((float) ($econBase['verified_active_losses'] ?? 0), 2).' | Perd. def. dev.: -$'.number_format((float) ($econBase['returns_definitive_losses'] ?? 0), 2).' | Recup. mercancia: $'.number_format((float) ($econBase['confirmed_merchandise_recoveries'] ?? 0), 2)]);
+            fputcsv($handle, ['Clasificacion Disjunta Devoluciones (pend. fisica / pend. financiera / canc. sin perdida / res. con perdida / res. sin perdida):', ($retClass['pending_physical_recovery']['orders_count'] ?? 0).' / '.($retClass['pending_financial_resolution']['orders_count'] ?? 0).' / '.($retClass['cancellations_without_proven_loss']['orders_count'] ?? 0).' / '.($retClass['resolved_with_definitive_loss']['orders_count'] ?? 0).' / '.($retClass['resolved_without_loss']['orders_count'] ?? 0)]);
             fputcsv($handle, ['Utilidad Operativa del Subconjunto con Informacion Fiscal:', $fmtSummaryMoney($cfCov['operating_profit_subset'] ?? null, '$', (bool) ($cfCov['is_partial'] ?? false))]);
             fputcsv($handle, ['Retenciones del Subconjunto Fiscal:', $fmtSummaryMoney($cfCov['taxes_subset'] ?? null, '-$', (bool) ($cfCov['is_partial'] ?? false))]);
             fputcsv($handle, ['FLUJO NETO ESTIMADO DEL SUBCONJUNTO FISCAL:', $fmtSummaryMoney($metrics['total_net_profit'] ?? null, '$', (bool) ($cfCov['is_partial'] ?? false))]);
             fputcsv($handle, ['Cobertura Flujo Neto (pedidos / ventas):', ($cfCov['included_count'] ?? 0).'/'.($cfCov['total_active_count'] ?? 0).' ('.($cfCov['orders_coverage_pct'] ?? 100).'%) | Ventas: '.($cfCov['sales_coverage_pct'] ?? 100).'%']);
             fputcsv($handle, ['Margen Estimado tras Retenciones (sobre subconjunto fiscal):', $metrics['profit_margin_pct'] !== null ? ($metrics['profit_margin_pct'].'%') : 'DESCONOCIDO']);
-            fputcsv($handle, ['Base Elegible para Comisiones:', '$'.number_format((float) ($pb['commission_eligible']['base_amount'] ?? 0), 2).' ('.($pb['commission_eligible']['orders_count'] ?? 0).' ordenes elegibles; '.($pb['commission_eligible']['excluded_orders_count'] ?? 0).' excluidas)']);
+            fputcsv($handle, ['Base Elegible para Comisiones:', $fmtSummaryMoney($pb['commission_eligible']['base_amount'] ?? null).' ('.($pb['commission_eligible']['orders_count'] ?? 0).' ordenes verificadas; '.($pb['commission_eligible']['excluded_orders_count'] ?? 0).' excluidas; estado: '.($pb['commission_eligible']['period_completeness'] ?? 'none_verified').')']);
             fputcsv($handle, []);
             fputcsv($handle, ['INDICADORES DE CALIDAD DE DATOS:']);
             fputcsv($handle, ['Costo confirmado / estimado / desconocido:', ($dq['cost_confirmed_count'] ?? 0).' / '.($dq['cost_estimated_count'] ?? 0).' / '.($dq['cost_unknown_count'] ?? 0)]);
@@ -296,10 +303,13 @@ class ProfitabilityController extends Controller
             fputcsv($handle, []);
             fputcsv($handle, ['SIMULACION REFERENCIAL DE COMISION (NO HABILITA CIERRE NI PAGO):']);
             fputcsv($handle, ['Base de calculo:', $metrics['commission']['base_label']]);
-            fputcsv($handle, ['Importe base:', '$'.number_format((float) ($metrics['commission']['base_amount'] ?? 0), 2)]);
+            fputcsv($handle, ['Importe base:', $fmtSummaryMoney($metrics['commission']['base_amount'] ?? null)]);
             fputcsv($handle, ['Porcentaje simulado:', $metrics['commission']['rate_pct'].'%']);
-            fputcsv($handle, ['Comision referencial estimada:', '$'.number_format($metrics['commission']['user_amount'], 2)]);
-            fputcsv($handle, ['Remanente estimado empresa (mismo universo):', '$'.number_format($metrics['commission']['company_amount'], 2)]);
+            fputcsv($handle, ['Comision referencial estimada:', $fmtSummaryMoney($metrics['commission']['user_amount'] ?? null)]);
+            fputcsv($handle, ['Remanente estimado empresa (mismo universo):', $fmtSummaryMoney($metrics['commission']['company_amount'] ?? null)]);
+            if (! empty($metrics['commission']['total_remainder_is_unknown']) && ($metrics['commission']['comparable_subset_remainder'] ?? null) !== null) {
+                fputcsv($handle, ['Remanente subconjunto comparable con utilidad calculable:', '$'.number_format((float) $metrics['commission']['comparable_subset_remainder'], 2)]);
+            }
             if (! empty($metrics['commission']['warning'])) {
                 fputcsv($handle, ['Advertencia simulador:', $metrics['commission']['warning']]);
             }
@@ -367,7 +377,8 @@ class ProfitabilityController extends Controller
                 'Flujo Efectivo Conciliado (MXN)',
             ]);
 
-            $this->profitabilityService->forEachProcessedOrderChunk($streamFilters, function ($chunkAll, $chunkFiltered) use ($handle, $fmtNullable, $safeText): void {
+            $bridgeAuditRows = [];
+            $this->profitabilityService->forEachProcessedOrderChunk($streamFilters, function ($chunkAll, $chunkFiltered) use ($handle, $fmtNullable, $safeText, &$bridgeAuditRows): void {
                 foreach ($chunkFiltered as $order) {
                     $isReturned = (bool) $order['is_cancelled_or_returned'];
                     $pendingLabel = $isReturned ? 'PENDIENTE_CALCULO_DEVOLUCION' : 'DESCONOCIDO';
@@ -435,8 +446,32 @@ class ProfitabilityController extends Controller
                     $fmtNullable($cons['recoverable_merchandise_asset'] ?? null, 'PENDIENTE'),
                         $fmtNullable($cons['reconciled_cashflow'] ?? null, 'PENDIENTE_EFECTIVO'),
                     ]);
+
+                    if (! $isReturned && ($order['operating_profit_estimated'] ?? null) === null) {
+                        $bridgeAuditRows[] = ProfitabilityService::buildBridgeAuditRow($order);
+                    }
                 }
             });
+
+            // P1-02: Evidencia auditable por pedido del puente de cuadre operativo (sin inflar la caché ni consultas N+1)
+            if ($bridgeAuditRows !== []) {
+                fputcsv($handle, []);
+                fputcsv($handle, ['DETALLE AUDITABLE DE ORDENES ACTIVAS EXCLUIDAS DEL CUADRE OPERATIVO (PUENTE):']);
+                fputcsv($handle, ['Numero Pedido', 'Cuenta', 'Canal', 'Motivo Exclusion', 'Venta', 'Costo', 'Comision ML', 'Envio ML', 'Contribucion Aritmetica Puente']);
+                foreach ($bridgeAuditRows as $bRow) {
+                    fputcsv($handle, [
+                        $bRow['order_id'],
+                        $safeText($bRow['account_nickname']),
+                        $safeText($bRow['channel']),
+                        $bRow['exclusion_reason'],
+                        number_format((float) $bRow['gross_sale'], 2, '.', ''),
+                        $fmtNullable($bRow['product_cost'], 'DESCONOCIDO'),
+                        number_format((float) $bRow['meli_fee'], 2, '.', ''),
+                        $fmtNullable($bRow['shipping_fee'], 'DESCONOCIDO'),
+                        $fmtNullable($bRow['bridge_arithmetic_contribution'], 'DESCONOCIDO'),
+                    ]);
+                }
+            }
 
             fclose($handle);
         }, 200, $headers);
