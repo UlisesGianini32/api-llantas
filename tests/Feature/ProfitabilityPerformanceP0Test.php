@@ -176,12 +176,18 @@ class ProfitabilityPerformanceP0Test extends TestCase
         // 3) Changing commission_pct and commission_base reuses cached summary and preserves exact rounding
         $commChanged = $svc->getSummary(array_merge($filters, ['commission_pct' => 17.5, 'commission_base' => 'sales']), $admin);
         $expectedUserComm = round($cold['metrics']['total_sales_net'] * 0.175, 2);
-        $expectedCompany = round(((float) $cold['metrics']['total_net_profit']) - $expectedUserComm, 2);
+        $opTotal = $cold['metrics']['total_operating_profit_estimated'];
+        $opExcluded = (int) ($cold['metrics']['coverage']['operating']['excluded_count'] ?? 0);
 
         $this->assertSame(17.5, $commChanged['metrics']['commission']['rate_pct']);
         $this->assertSame('sales', $commChanged['metrics']['commission']['base']);
         $this->assertSame($expectedUserComm, $commChanged['metrics']['commission']['user_amount']);
-        $this->assertSame($expectedCompany, $commChanged['metrics']['commission']['company_amount']);
+        if ($opTotal === null || $opExcluded > 0) {
+            $this->assertTrue($commChanged['metrics']['commission']['total_remainder_is_unknown']);
+            $this->assertNull($commChanged['metrics']['commission']['company_amount']);
+        } else {
+            $this->assertSame(round(((float) $opTotal) - $expectedUserComm, 2), $commChanged['metrics']['commission']['company_amount']);
+        }
     }
 
     public function test_cache_keys_isolate_users_and_invalidate_after_relevant_writes(): void
@@ -486,8 +492,8 @@ class ProfitabilityPerformanceP0Test extends TestCase
         $this->assertSame(['ok' => true], $recovered);
 
         // 2) Active lock held by another request: LockTimeoutException MUST NOT execute resolver again
-        $busyKey = 'profitability:v1:summary:test_busy_'.uniqid();
-        $lockKey = 'profitability:v1:lock:'.substr(hash('sha256', $busyKey), 0, 32);
+        $busyKey = 'profitability:v3:summary:test_busy_'.uniqid();
+        $lockKey = 'profitability:v3:lock:'.substr(hash('sha256', $busyKey), 0, 32);
         $rawStore = $store->getStore();
         $heldLock = $rawStore->lock($lockKey, 15);
         $this->assertTrue($heldLock->get());
@@ -507,9 +513,9 @@ class ProfitabilityPerformanceP0Test extends TestCase
         }
 
         // 3) If a stale snapshot exists while lock is held, serve stale without invoking resolver
-        $staleKey = 'profitability:v1:summary:test_stale_'.uniqid();
+        $staleKey = 'profitability:v3:summary:test_stale_'.uniqid();
         $store->put($staleKey.':stale', ['stale_snapshot' => 123], 600);
-        $staleLockKey = 'profitability:v1:lock:'.substr(hash('sha256', $staleKey), 0, 32);
+        $staleLockKey = 'profitability:v3:lock:'.substr(hash('sha256', $staleKey), 0, 32);
         $heldStaleLock = $rawStore->lock($staleLockKey, 15);
         $this->assertTrue($heldStaleLock->get());
 

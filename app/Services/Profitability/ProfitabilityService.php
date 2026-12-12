@@ -75,9 +75,9 @@ class ProfitabilityService
         $offset = ($page - 1) * $perPage;
 
         $commissionPct = max(0, (float) ($filters['commission_pct'] ?? 10.0));
-        $commissionBase = in_array($filters['commission_base'] ?? '', ['profit', 'sales'], true)
+        $commissionBase = in_array($filters['commission_base'] ?? '', ['operating_profit', 'profit', 'sales'], true)
             ? $filters['commission_base']
-            : 'profit';
+            : 'operating_profit';
 
         $cached = $this->resolveCachedSummaryPayload($filters, $user);
 
@@ -132,9 +132,9 @@ class ProfitabilityService
     public function getSummaryMetricsOnly(array $filters = [], ?User $user = null): array
     {
         $commissionPct = max(0, (float) ($filters['commission_pct'] ?? 10.0));
-        $commissionBase = in_array($filters['commission_base'] ?? '', ['profit', 'sales'], true)
+        $commissionBase = in_array($filters['commission_base'] ?? '', ['operating_profit', 'profit', 'sales'], true)
             ? $filters['commission_base']
-            : 'profit';
+            : 'operating_profit';
 
         $cached = $this->resolveCachedSummaryPayload($filters, $user);
         $metrics = $this->applyCommissionSimulation($cached['metrics'], $commissionPct, $commissionBase);
@@ -211,7 +211,7 @@ class ProfitabilityService
             $unauthorizedAccount,
         ): array {
             if ($unauthorizedAccount || ($accessibleIds !== null && $accessibleIds === [])) {
-                $emptyMetrics = $this->aggregateMetrics(collect(), 10.0, 'profit');
+                $emptyMetrics = $this->aggregateMetrics(collect(), 10.0, 'operating_profit');
                 $emptyMetrics['syscom'] = $this->aggregateChannelMetrics(collect());
                 $emptyMetrics['llantas'] = $this->aggregateChannelMetrics(collect());
                 $econService = $this->consolidatedEconomics ?? app(OrderConsolidatedEconomicsService::class);
@@ -307,11 +307,21 @@ class ProfitabilityService
                 'tax_isr_original' => $row['tax_isr_original'],
                 'tax_isr_refunded' => $row['tax_isr_refunded'],
                 'reconciliation_status' => $row['reconciliation_status'],
+                'return_status' => $row['return_status'] ?? 'none',
                 'has_cross_month_adjustments' => $row['has_cross_month_adjustments'],
                 'unclassified_events_count' => $row['unclassified_events_count'],
+                'has_incomplete_source_data' => (bool) ($row['has_incomplete_source_data'] ?? false),
+                'has_orphan_bonus_without_original_charge' => (bool) ($row['has_orphan_bonus_without_original_charge'] ?? false),
+                'meli_fee_is_exact' => (bool) ($row['meli_fee_is_exact'] ?? false),
+                'blocks_definitive_profit' => (bool) ($row['blocks_definitive_profit'] ?? false),
+                'is_verified_operating' => (bool) ($row['is_verified_operating'] ?? false),
+                'is_commission_eligible' => (bool) ($row['is_commission_eligible'] ?? false),
+                'commission_exclusion_reasons' => $row['commission_exclusion_reasons'] ?? [],
+                'has_syscom_folio' => filled($row['syscom_order_folio'] ?? null),
                 'consolidated' => $cons ? [
                     'order_id' => $cons['order_id'],
                     'quality_state' => $cons['quality_state'],
+                    'pending_reasons' => $cons['pending_reasons'] ?? [],
                     'original_sale_cents' => $cons['original_sale_cents'],
                     'buyer_refund_confirmed_cents' => $cons['buyer_refund_confirmed_cents'],
                     'operating_profit_reconciled_cents' => $cons['operating_profit_reconciled_cents'],
@@ -350,7 +360,7 @@ class ProfitabilityService
         $endDate = $meta['endDate'];
         $accountFilter = $meta['accountFilter'];
 
-        $metrics = $this->aggregateMetrics($processedOrders, 10.0, 'profit');
+        $metrics = $this->aggregateMetrics($processedOrders, 10.0, 'operating_profit');
         $metrics['syscom'] = $this->aggregateChannelMetrics($periodSyscomOrders);
         $metrics['llantas'] = $this->aggregateChannelMetrics($periodLlantasOrders);
 
@@ -368,7 +378,8 @@ class ProfitabilityService
 
         $metrics['scenarios'] = $this->calculateCommissionScenarios(
             (float) ($metrics['total_net_profit'] ?? 0.0),
-            (float) ($metrics['total_sales_net'] ?? 0.0)
+            (float) ($metrics['total_sales_net'] ?? 0.0),
+            (float) ($metrics['total_operating_profit_estimated'] ?? 0.0)
         );
 
         $timeline = $this->buildTimeline($processedOrders, $startDate, $endDate);
@@ -392,26 +403,227 @@ class ProfitabilityService
 
     /**
      * Recalcula en O(1) únicamente la simulación de comisión referencial sin volver a recorrer órdenes.
-     * Mantiene exactamente la misma semántica de commission_base y redondeos monetarios.
+     * Soporta las 3 bases: operating_profit (predeterminada), profit (flujo neto) y sales (ventas netas).
+     *
+     * Reglas PASO 5.8.2:
+     * - Sin umbral arbitrario del 50%.
+     * - Mientras PROFITABILITY_OFFICIAL_SETTLEMENTS_ENABLED=false, toda simulación es estrictamente referencial.
+     * - Preserva NULL como desconocido (nunca convierte base desconocida en $0.00).
+     * - En ventas netas, si existen órdenes sin utilidad operativa calculable, el remanente total es NULL
+     *   (desconocido) y se expone por separado el remanente del subconjunto comparable.
+     * - No trunca remanentes negativos ni genera comisiones positivas sobre base neta <= 0.
      *
      * @param  array<string, mixed>  $metrics
      * @return array<string, mixed>
      */
     protected function applyCommissionSimulation(array $metrics, float $commissionPct, string $commissionBase): array
     {
-        $netProfitForSim = (float) ($metrics['total_net_profit'] ?? 0.0);
+        $normalizedBase = in_array($commissionBase, ['operating_profit', 'profit', 'sales'], true)
+            ? $commissionBase
+            : 'operating_profit';
+
+        $officialSettlementAuthorized = (bool) config('profitability.official_settlements_enabled', false);
+        $totalActiveOrders = (int) ($metrics['delivered_orders_count'] ?? 0);
         $netSalesTotal = (float) ($metrics['total_sales_net'] ?? 0.0);
-        $baseAmount = $commissionBase === 'sales' ? $netSalesTotal : max(0, $netProfitForSim);
-        $userCommission = round($baseAmount * ($commissionPct / 100), 2);
-        $companyProfit = round($netProfitForSim - $userCommission, 2);
+        $operatingTotal = array_key_exists('total_operating_profit_estimated', $metrics)
+            ? ($metrics['total_operating_profit_estimated'] !== null ? (float) $metrics['total_operating_profit_estimated'] : null)
+            : null;
+        $netProfitTotal = array_key_exists('total_net_profit', $metrics)
+            ? ($metrics['total_net_profit'] !== null ? (float) $metrics['total_net_profit'] : null)
+            : null;
+
+        $breakdown = is_array($metrics['profit_breakdown'] ?? null) ? $metrics['profit_breakdown'] : [];
+        $eligibleInfo = is_array($breakdown['commission_eligible'] ?? null) ? $breakdown['commission_eligible'] : [];
+        $econBase = is_array($breakdown['economic_base_breakdown'] ?? null) ? $breakdown['economic_base_breakdown'] : [];
+
+        $hasVerifiedBase = (bool) ($eligibleInfo['has_verified_base'] ?? false);
+        $eligibleBaseAmount = array_key_exists('base_amount', $eligibleInfo) && $eligibleInfo['base_amount'] !== null
+            ? (float) $eligibleInfo['base_amount']
+            : null;
+        $eligibleOrdersCount = (int) ($eligibleInfo['orders_count'] ?? 0);
+        $periodCompleteness = (string) ($eligibleInfo['period_completeness'] ?? 'none_verified');
+        $hasPendingReturnsOrLosses = (bool) ($eligibleInfo['has_pending_returns_or_losses'] ?? false);
+
+        $coverage = is_array($metrics['coverage'] ?? null) ? $metrics['coverage'] : [];
+        $opCoverage = is_array($coverage['operating'] ?? null) ? $coverage['operating'] : [];
+        $cfCoverage = is_array($coverage['cashflow'] ?? null) ? $coverage['cashflow'] : [];
+        $opExcludedCount = (int) ($opCoverage['excluded_count'] ?? 0);
+        $opIncludedCount = (int) ($opCoverage['included_count'] ?? 0);
+        $opSalesIncluded = (float) ($opCoverage['sales_included'] ?? 0.0);
+
+        $isPartialUniverse = false;
+        $totalRemainderIsUnknown = false;
+        $comparableSubsetRemainder = null;
+        $warning = null;
+
+        if ($normalizedBase === 'operating_profit') {
+            if ($hasVerifiedBase && $eligibleBaseAmount !== null) {
+                $baseAmount = $eligibleBaseAmount;
+                $universeOperatingProfit = $eligibleBaseAmount;
+                $universeOrdersCount = $eligibleOrdersCount;
+                $isPartialUniverse = $periodCompleteness !== 'complete';
+                $baseLabel = $periodCompleteness === 'complete'
+                    ? 'Base Económica Neta Verificada (referencial)'
+                    : "Base Económica Neta Verificada Parcial ({$eligibleOrdersCount}/{$totalActiveOrders} activas)";
+
+                if ($baseAmount <= 0) {
+                    $warning = 'La base económica neta verificada (descontando pérdidas definitivas) es cero o negativa; no corresponde comisión positiva.';
+                } elseif ($periodCompleteness !== 'complete') {
+                    $warning = $hasPendingReturnsOrLosses
+                        ? "Base verificada parcial ({$eligibleOrdersCount} de {$totalActiveOrders} ventas activas) con devoluciones/pérdidas pendientes; solo referencial, no apta para liquidación definitiva."
+                        : "Base verificada parcial ({$eligibleOrdersCount} de {$totalActiveOrders} ventas activas); solo referencial, no apta para liquidación definitiva.";
+                }
+            } elseif ($operatingTotal !== null) {
+                $baseAmount = $operatingTotal;
+                $universeOperatingProfit = $operatingTotal;
+                $universeOrdersCount = $opIncludedCount;
+                $isPartialUniverse = $opExcludedCount > 0 || $hasPendingReturnsOrLosses;
+                $baseLabel = 'Utilidad Operativa Estimada (sin base verificada · referencial)';
+                $warning = 'No existe base económica verificada en el periodo; se muestra simulación referencial sobre utilidad operativa estimada.';
+            } else {
+                $baseAmount = null;
+                $universeOperatingProfit = null;
+                $universeOrdersCount = 0;
+                $isPartialUniverse = $totalActiveOrders > 0;
+                $baseLabel = 'Utilidad Operativa (desconocida)';
+                $warning = $totalActiveOrders > 0
+                    ? 'Ninguna venta activa cuenta con utilidad operativa calculable; la base y comisión son desconocidas.'
+                    : null;
+            }
+
+            if ($baseAmount !== null && $universeOperatingProfit !== null) {
+                $userCommissionCents = $baseAmount > 0
+                    ? (int) round(((int) round($baseAmount * 100)) * ($commissionPct / 100))
+                    : 0;
+                $userCommission = round($userCommissionCents / 100, 2);
+                $companyProfit = round((((int) round($universeOperatingProfit * 100)) - $userCommissionCents) / 100, 2);
+                $operatingRemainder = $companyProfit;
+                $comparableSubsetRemainder = $companyProfit;
+                $shareDenominator = $universeOperatingProfit;
+            } else {
+                $userCommission = null;
+                $companyProfit = null;
+                $operatingRemainder = null;
+                $comparableSubsetRemainder = null;
+                $shareDenominator = null;
+            }
+        } elseif ($normalizedBase === 'sales') {
+            $baseAmount = $netSalesTotal;
+            $universeOrdersCount = $totalActiveOrders;
+            $baseLabel = 'Ventas Netas Activas';
+            $userCommissionCents = $baseAmount > 0
+                ? (int) round(((int) round($baseAmount * 100)) * ($commissionPct / 100))
+                : 0;
+            $userCommission = round($userCommissionCents / 100, 2);
+
+            if ($totalActiveOrders === 0) {
+                $companyProfit = 0.0;
+                $operatingRemainder = 0.0;
+                $comparableSubsetRemainder = 0.0;
+                $shareDenominator = 0.0;
+            } elseif ($opExcludedCount === 0 && $operatingTotal !== null) {
+                // Mismo universo exacto (100% de ventas activas tienen utilidad operativa calculable)
+                $companyProfit = round((((int) round($operatingTotal * 100)) - $userCommissionCents) / 100, 2);
+                $operatingRemainder = $companyProfit;
+                $comparableSubsetRemainder = $companyProfit;
+                $shareDenominator = $operatingTotal;
+                if ($companyProfit < 0) {
+                    $warning = 'La comisión simulada sobre ventas netas supera la utilidad operativa del periodo (remanente negativo).';
+                }
+            } else {
+                // P0-03: La comisión abarca todas las ventas activas, pero faltan órdenes con utilidad calculable.
+                // NO presentar un remanente parcial como si fuera el remanente total del periodo.
+                $isPartialUniverse = true;
+                $totalRemainderIsUnknown = true;
+                $companyProfit = null;
+                $operatingRemainder = null;
+                $shareDenominator = null;
+
+                if ($operatingTotal !== null && $opIncludedCount > 0) {
+                    $subsetCommCents = $opSalesIncluded > 0
+                        ? (int) round(((int) round($opSalesIncluded * 100)) * ($commissionPct / 100))
+                        : 0;
+                    $comparableSubsetRemainder = round((((int) round($operatingTotal * 100)) - $subsetCommCents) / 100, 2);
+                    $warning = "La comisión abarca las {$totalActiveOrders} ventas activas, pero solo {$opIncludedCount} tienen utilidad operativa calculable. El remanente total del periodo es desconocido (remanente del subconjunto comparable: \$".number_format($comparableSubsetRemainder, 2).').';
+                } else {
+                    $comparableSubsetRemainder = null;
+                    $warning = "La comisión abarca las {$totalActiveOrders} ventas activas, pero ninguna tiene utilidad operativa calculable. El remanente total del periodo es desconocido.";
+                }
+            }
+        } else {
+            // 'profit' -> Flujo Neto Estimado (únicamente subconjunto con información fiscal suficiente)
+            $cfIncluded = (int) ($cfCoverage['included_count'] ?? 0);
+            $cfOperatingSubset = array_key_exists('operating_profit_subset', $cfCoverage) && $cfCoverage['operating_profit_subset'] !== null
+                ? (float) $cfCoverage['operating_profit_subset']
+                : null;
+            $isPartialUniverse = (bool) ($cfCoverage['is_partial'] ?? false);
+            $universeOrdersCount = $cfIncluded;
+
+            if ($netProfitTotal === null) {
+                $baseAmount = null;
+                $userCommission = null;
+                $companyProfit = null;
+                $operatingRemainder = null;
+                $comparableSubsetRemainder = null;
+                $shareDenominator = null;
+                $baseLabel = 'Flujo Neto Estimado (sin pedidos con información fiscal)';
+                $warning = $totalActiveOrders > 0
+                    ? "Ninguna de las {$totalActiveOrders} ventas activas cuenta con información fiscal disponible; el flujo neto y la comisión son desconocidos."
+                    : null;
+            } else {
+                $baseAmount = $netProfitTotal;
+                $baseLabel = $isPartialUniverse
+                    ? "Flujo Neto Estimado (subconjunto fiscal: {$cfIncluded}/{$totalActiveOrders} pedidos)"
+                    : 'Flujo Neto Estimado (sin conciliar)';
+                $userCommissionCents = $baseAmount > 0
+                    ? (int) round(((int) round($baseAmount * 100)) * ($commissionPct / 100))
+                    : 0;
+                $userCommission = round($userCommissionCents / 100, 2);
+                $companyProfit = round((((int) round($netProfitTotal * 100)) - $userCommissionCents) / 100, 2);
+                $operatingRemainder = $cfOperatingSubset !== null
+                    ? round((((int) round($cfOperatingSubset * 100)) - $userCommissionCents) / 100, 2)
+                    : null;
+                $comparableSubsetRemainder = $companyProfit;
+                $shareDenominator = $netProfitTotal;
+
+                if ($isPartialUniverse) {
+                    $warning = "El flujo neto cubre únicamente {$cfIncluded} de {$totalActiveOrders} ventas activas con información fiscal disponible. No representa el flujo total mensual.";
+                }
+            }
+        }
+
+        // Mientras los cierres oficiales estén deshabilitados, TODA simulación es estrictamente referencial.
+        $isReferentialOnly = ! $officialSettlementAuthorized || $periodCompleteness !== 'complete';
+
+        $companySharePct = ($companyProfit !== null && $shareDenominator !== null)
+            ? ($shareDenominator > 0 ? round(($companyProfit / $shareDenominator) * 100, 2) : ($companyProfit < 0 ? 0.0 : 100.0))
+            : null;
 
         $metrics['commission'] = [
             'rate_pct' => $commissionPct,
-            'base' => $commissionBase,
-            'base_label' => $commissionBase === 'sales' ? 'Venta Neta' : 'Flujo Neto Estimado (sin conciliar)',
+            'base' => $normalizedBase,
+            'base_label' => $baseLabel,
+            'base_amount' => $baseAmount !== null ? round($baseAmount, 2) : null,
             'user_amount' => $userCommission,
             'company_amount' => $companyProfit,
-            'company_share_pct' => $netProfitForSim > 0 ? round(($companyProfit / $netProfitForSim) * 100, 2) : 100.0,
+            'operating_remainder_amount' => $operatingRemainder,
+            'comparable_subset_remainder' => $comparableSubsetRemainder,
+            'total_remainder_is_unknown' => $totalRemainderIsUnknown,
+            'company_share_pct' => $companySharePct,
+            'is_referential_only' => $isReferentialOnly,
+            'official_settlement_authorized' => $officialSettlementAuthorized,
+            'is_partial_universe' => $isPartialUniverse,
+            'period_completeness' => $periodCompleteness,
+            'universe_orders_count' => $universeOrdersCount,
+            'universe_total_active_count' => $totalActiveOrders,
+            'operating_detail' => [
+                'estimated_operating_profit' => $operatingTotal,
+                'verified_operating_profit' => $breakdown['operating_profit_verified']['amount'] ?? null,
+                'net_verified_economic_base' => $econBase['net_verified_economic_base'] ?? null,
+                'orders_coverage_pct' => $eligibleInfo['orders_coverage_pct'] ?? null,
+                'sales_coverage_pct' => $eligibleInfo['sales_coverage_pct'] ?? null,
+            ],
+            'warning' => $warning,
         ];
 
         return $metrics;
@@ -910,33 +1122,49 @@ class ProfitabilityService
         $netSale = 0.0;
         $returnFinancialStatus = null;
 
+        $hasOrphanBonusWithoutOriginal = (bool) ($reconciliationMeta['has_orphan_bonus_without_original_charge'] ?? false)
+            || ($commissionNet !== null && $commissionNet < 0 && ($commissionOriginal === null || $commissionOriginal <= 0.0))
+            || ($shippingBonus !== null && $shippingBonus > 0.0 && ($shippingOutbound === null || $shippingOutbound <= 0.0));
+
         $blocksDefinitiveProfit = $isCancelledOrReturned
             || $isPendingClassification
+            || $hasOrphanBonusWithoutOriginal
             || in_array($reconciliationStatus, ['disputed', 'return_pending_physical', 'unclassified_events'], true);
 
         if ($blocksDefinitiveProfit) {
-            // Nunca presentar una devolución/cancelación/disputa/evento no clasificado/modalidad ambigua como utilidad confirmada.
+            // Nunca presentar una devolución/cancelación/disputa/evento no clasificado/bonificación huérfana/modalidad ambigua como utilidad confirmada.
             $netSale = $isCancelledOrReturned ? 0.0 : $grossSale;
-            $returnFinancialStatus = $isCancelledOrReturned || in_array($reconciliationStatus, ['disputed', 'return_pending_physical'], true)
+            $returnFinancialStatus = $isCancelledOrReturned || $hasOrphanBonusWithoutOriginal || in_array($reconciliationStatus, ['disputed', 'return_pending_physical'], true)
                 ? 'pending_reconciliation'
                 : ($isPendingClassification ? 'pending_classification' : null);
         } else {
             $netSale = $grossSale;
 
+            $grossCents = (int) round($grossSale * 100);
+            $meliFeeCents = (int) round($meliFee * 100);
+
             if ($shippingFee !== null && $productCost !== null) {
-                $operatingProfitEstimated = round($grossSale - $meliFee - $shippingFee - $productCost, 2);
+                $shipCents = (int) round($shippingFee * 100);
+                $costCents = (int) round($productCost * 100);
+                $opCents = $grossCents - $meliFeeCents - $shipCents - $costCents;
+                $operatingProfitEstimated = round($opCents / 100, 2);
                 $operatingMarginPct = $grossSale > 0 ? round(($operatingProfitEstimated / $grossSale) * 100, 2) : 0.0;
             }
 
             if ($shippingFee !== null && $taxesFee !== null) {
-                $meliNetReceived = round($grossSale - $meliFee - $shippingFee - $taxesFee, 2);
+                $shipCents = (int) round($shippingFee * 100);
+                $taxCents = (int) round($taxesFee * 100);
+                $meliNetCents = $grossCents - $meliFeeCents - $shipCents - $taxCents;
+                $meliNetReceived = round($meliNetCents / 100, 2);
                 $meliNetReceivedPct = $grossSale > 0 ? round(($meliNetReceived / $grossSale) * 100, 2) : 0.0;
             }
 
             if ($meliNetReceived !== null && $productCost !== null) {
-                $netProfit = round($meliNetReceived - $productCost, 2);
+                $meliNetCents = (int) round($meliNetReceived * 100);
+                $costCents = (int) round($productCost * 100);
+                $netProfit = round(($meliNetCents - $costCents) / 100, 2);
                 $profitMarginPct = $grossSale > 0 ? round(($netProfit / $grossSale) * 100, 2) : 0.0;
-                $totalDeductions = round($meliFee + $shippingFee + $taxesFee + $productCost, 2);
+                $totalDeductions = round((((int) round($meliFee * 100)) + ((int) round($shippingFee * 100)) + ((int) round($taxesFee * 100)) + $costCents) / 100, 2);
             }
         }
 
@@ -948,6 +1176,57 @@ class ProfitabilityService
             || ! $exactFeeFound
             || $unclassifiedEventsCount > 0
             || $hasIncompleteSourceData;
+
+        // P0-04: Validación estricta de utilidad verificada vs estimada y elegibilidad de comisiones
+        // (platform_reconciled por sí solo NO basta; se validan todos los criterios operativos y de evidencia).
+        $hasConfirmedShipping = in_array($shippingStatus, ['confirmed_billing', 'confirmed_api', 'confirmed_payload', 'confirmed_zero', 'reventa_ml_borne_confirmed'], true);
+        $hasRealCommission = $exactFeeFound && ! $meliFeeIsHypothesis && ! $hasOrphanBonusWithoutOriginal;
+        $hasConfirmedHistoricalCost = $costStatus === 'confirmed' && $costHasHistoricalEvidence && $productCost !== null;
+        $hasNoOpenReturn = ! $isCancelledOrReturned && in_array($returnStatus, ['none', 'return_cancelled', 'claim_closed_no_return'], true);
+
+        $commissionExclusionReasons = [];
+        if ($isCancelledOrReturned) {
+            $commissionExclusionReasons[] = 'cancelled_or_returned';
+        }
+        if ($isPendingClassification) {
+            $commissionExclusionReasons[] = 'pending_modality_classification';
+        }
+        if ($hasOrphanBonusWithoutOriginal) {
+            $commissionExclusionReasons[] = 'orphan_bonus_without_original_charge';
+        }
+        if (! $hasNoOpenReturn && ! $isCancelledOrReturned) {
+            $commissionExclusionReasons[] = 'open_return_or_claim';
+        }
+        if (in_array($reconciliationStatus, ['disputed', 'return_pending_physical', 'unclassified_events'], true)) {
+            $commissionExclusionReasons[] = 'reconciliation_'.$reconciliationStatus;
+        }
+        if ($unclassifiedEventsCount > 0) {
+            $commissionExclusionReasons[] = 'ambiguous_financial_events';
+        }
+        if ($hasIncompleteSourceData) {
+            $commissionExclusionReasons[] = 'incomplete_source_data';
+        }
+        if (! $hasConfirmedHistoricalCost) {
+            $commissionExclusionReasons[] = $productCost === null ? 'missing_acquisition_cost' : 'unconfirmed_acquisition_cost';
+        }
+        if (! $hasRealCommission) {
+            $commissionExclusionReasons[] = 'estimated_or_unconfirmed_commission';
+        }
+        if (! $hasConfirmedShipping) {
+            $commissionExclusionReasons[] = 'unconfirmed_shipping_cost';
+        }
+        $commissionExclusionReasons = array_values(array_unique($commissionExclusionReasons));
+
+        $isVerifiedOperating = ! $blocksDefinitiveProfit
+            && $operatingProfitEstimated !== null
+            && $hasConfirmedHistoricalCost
+            && $hasRealCommission
+            && $hasConfirmedShipping
+            && $hasNoOpenReturn
+            && $unclassifiedEventsCount === 0
+            && ! $hasIncompleteSourceData;
+
+        $isCommissionEligible = $isVerifiedOperating && $commissionExclusionReasons === [];
 
         $firstItem = $order->items->first();
         $title = $firstItem?->title ?? 'Pedido #'.$order->order_id;
@@ -1053,6 +1332,11 @@ class ProfitabilityService
             'has_cross_month_adjustments' => $hasCrossMonthAdjustments,
             'unclassified_events_count' => $unclassifiedEventsCount,
             'has_incomplete_source_data' => $hasIncompleteSourceData,
+            'has_orphan_bonus_without_original_charge' => $hasOrphanBonusWithoutOriginal,
+            'blocks_definitive_profit' => $blocksDefinitiveProfit,
+            'is_verified_operating' => $isVerifiedOperating,
+            'is_commission_eligible' => $isCommissionEligible,
+            'commission_exclusion_reasons' => $commissionExclusionReasons,
         ];
 
         $econService = $this->consolidatedEconomics ?? app(OrderConsolidatedEconomicsService::class);
@@ -3017,6 +3301,43 @@ class ProfitabilityService
     }
 
     /**
+     * Suma una métrica nullable en centavos exactos sobre órdenes activas sin presentar desconocidos como $0.00.
+     * Si existen órdenes activas y ninguna tiene dato conocido, devuelve null.
+     *
+     * @param  Collection<int, array<string, mixed>>  $orders
+     */
+    protected function sumNullableMetricCents(Collection $orders, string $field): ?int
+    {
+        if ($orders->isEmpty()) {
+            return 0;
+        }
+
+        $hasKnown = false;
+        $totalCents = 0;
+        foreach ($orders as $o) {
+            if (($o[$field] ?? null) !== null) {
+                $hasKnown = true;
+                $totalCents += (int) round(((float) $o[$field]) * 100);
+            }
+        }
+
+        return $hasKnown ? $totalCents : null;
+    }
+
+    /**
+     * @param  Collection<int, array<string, mixed>>  $orders
+     */
+    protected function sumMetricCents(Collection $orders, string $field): int
+    {
+        $totalCents = 0;
+        foreach ($orders as $o) {
+            $totalCents += (int) round(((float) ($o[$field] ?? 0.0)) * 100);
+        }
+
+        return $totalCents;
+    }
+
+    /**
      * Suma una métrica nullable sobre órdenes activas sin presentar desconocidos como $0.00.
      * Si existen órdenes activas y ninguna tiene dato conocido, devuelve null.
      *
@@ -3024,16 +3345,9 @@ class ProfitabilityService
      */
     protected function sumNullableMetric(Collection $orders, string $field): ?float
     {
-        if ($orders->isEmpty()) {
-            return 0.0;
-        }
+        $cents = $this->sumNullableMetricCents($orders, $field);
 
-        $known = $orders->filter(fn (array $o): bool => $o[$field] !== null);
-        if ($known->isEmpty()) {
-            return null;
-        }
-
-        return round((float) $known->sum($field), 2);
+        return $cents !== null ? round($cents / 100, 2) : null;
     }
 
     /**
@@ -3043,46 +3357,481 @@ class ProfitabilityService
     protected function aggregateMetrics(Collection $orders, float $commissionPct, string $commissionBase): array
     {
         $totalOrders = $orders->count();
-        $cancelledOrders = $orders->filter(fn (array $o) => $o['is_cancelled_or_returned']);
-        $deliveredOrders = $orders->filter(fn (array $o) => ! $o['is_cancelled_or_returned']);
+        $cancelledOrders = $orders->filter(fn (array $o) => (bool) ($o['is_cancelled_or_returned'] ?? false));
+        $deliveredOrders = $orders->filter(fn (array $o) => ! (bool) ($o['is_cancelled_or_returned'] ?? false));
         $deliveredCount = $deliveredOrders->count();
 
-        $grossSalesTotal = round((float) $orders->sum('gross_sale'), 2);
-        $returnsAmountTotal = round((float) $cancelledOrders->sum('gross_sale'), 2);
-        $netSalesTotal = round((float) $deliveredOrders->sum('gross_sale'), 2);
+        $centsToFloat = static fn (?int $cents): ?float => $cents !== null ? round($cents / 100, 2) : null;
 
-        $productCostTotal = $this->sumNullableMetric($deliveredOrders, 'product_cost');
-        $meliFeesTotal = round((float) $deliveredOrders->sum('meli_fee'), 2);
-        $shippingFeesTotal = $this->sumNullableMetric($deliveredOrders, 'shipping_fee');
-        $isrFeesTotal = $this->sumNullableMetric($deliveredOrders, 'isr_fee');
-        $ivaFeesTotal = $this->sumNullableMetric($deliveredOrders, 'iva_fee');
-        $taxesFeesTotal = $this->sumNullableMetric($deliveredOrders, 'taxes_fee');
-        $meliNetReceivedTotal = $this->sumNullableMetric($deliveredOrders, 'meli_net_received');
+        $grossSalesCents = $this->sumMetricCents($orders, 'gross_sale');
+        $returnsAmountCents = $this->sumMetricCents($cancelledOrders, 'gross_sale');
+        $netSalesCents = $this->sumMetricCents($deliveredOrders, 'gross_sale');
 
-        $knownMeliNetSales = round((float) $deliveredOrders->filter(fn (array $o): bool => $o['meli_net_received'] !== null)->sum('gross_sale'), 2);
+        $productCostCents = $this->sumNullableMetricCents($deliveredOrders, 'product_cost');
+        $meliFeesCents = $this->sumMetricCents($deliveredOrders, 'meli_fee');
+        $shippingFeesCents = $this->sumNullableMetricCents($deliveredOrders, 'shipping_fee');
+        $isrFeesCents = $this->sumNullableMetricCents($deliveredOrders, 'isr_fee');
+        $ivaFeesCents = $this->sumNullableMetricCents($deliveredOrders, 'iva_fee');
+        $taxesFeesCents = $this->sumNullableMetricCents($deliveredOrders, 'taxes_fee');
+        $meliNetReceivedCents = $this->sumNullableMetricCents($deliveredOrders, 'meli_net_received');
+
+        $grossSalesTotal = round($grossSalesCents / 100, 2);
+        $returnsAmountTotal = round($returnsAmountCents / 100, 2);
+        $netSalesTotal = round($netSalesCents / 100, 2);
+        $productCostTotal = $centsToFloat($productCostCents);
+        $meliFeesTotal = round($meliFeesCents / 100, 2);
+        $shippingFeesTotal = $centsToFloat($shippingFeesCents);
+        $isrFeesTotal = $centsToFloat($isrFeesCents);
+        $ivaFeesTotal = $centsToFloat($ivaFeesCents);
+        $taxesFeesTotal = $centsToFloat($taxesFeesCents);
+        $meliNetReceivedTotal = $centsToFloat($meliNetReceivedCents);
+
+        $knownMeliNetOrders = $deliveredOrders->filter(fn (array $o): bool => ($o['meli_net_received'] ?? null) !== null);
+        $knownMeliNetSales = round($this->sumMetricCents($knownMeliNetOrders, 'gross_sale') / 100, 2);
         $meliNetReceivedPct = ($meliNetReceivedTotal !== null && $knownMeliNetSales > 0)
             ? round(($meliNetReceivedTotal / $knownMeliNetSales) * 100, 2)
             : null;
 
-        $operatingProfitTotal = $this->sumNullableMetric($deliveredOrders, 'operating_profit_estimated');
-        $knownOperatingSales = round((float) $deliveredOrders->filter(fn (array $o): bool => $o['operating_profit_estimated'] !== null)->sum('gross_sale'), 2);
+        // P0-01: Cuadre exacto en centavos del universo con utilidad operativa calculable vs ventas activas totales
+        $operatingCalculableOrders = $deliveredOrders->filter(fn (array $o): bool => ($o['operating_profit_estimated'] ?? null) !== null);
+        $operatingExcludedOrders = $deliveredOrders->filter(fn (array $o): bool => ($o['operating_profit_estimated'] ?? null) === null);
+
+        $opCalcSalesCents = $this->sumMetricCents($operatingCalculableOrders, 'gross_sale');
+        $opCalcCostCents = $this->sumMetricCents($operatingCalculableOrders, 'product_cost');
+        $opCalcMeliFeesCents = $this->sumMetricCents($operatingCalculableOrders, 'meli_fee');
+        $opCalcShippingCents = $this->sumMetricCents($operatingCalculableOrders, 'shipping_fee');
+        $operatingProfitCents = $this->sumNullableMetricCents($deliveredOrders, 'operating_profit_estimated');
+        $operatingProfitTotal = $centsToFloat($operatingProfitCents);
+
+        // Identidad verificada en centavos sobre el subconjunto calculable:
+        // opCalcSales - opCalcCost - opCalcMeliFees - opCalcShipping === operatingProfitCents
+        // P1-03: si existen ventas activas pero ninguna tiene utilidad calculable, marcar explícitamente como no evaluable (null, NO 0).
+        $opIsEvaluable = $operatingCalculableOrders->isNotEmpty();
+        $opCalcFormulaCents = $opIsEvaluable
+            ? ($opCalcSalesCents - $opCalcCostCents - $opCalcMeliFeesCents - $opCalcShippingCents)
+            : ($deliveredCount === 0 ? 0 : null);
+        $opFormulaDeltaCents = ($operatingProfitCents !== null && $opCalcFormulaCents !== null)
+            ? ($operatingProfitCents - $opCalcFormulaCents)
+            : ($deliveredCount === 0 ? 0 : null);
+        $opEvaluationStatus = match (true) {
+            $deliveredCount === 0 => 'no_applicable_orders',
+            ! $opIsEvaluable => 'not_evaluable',
+            $opFormulaDeltaCents === 0 => 'exact_match',
+            default => 'delta_detected',
+        };
+
+        // Puente explícito frente a la resta de totales globales de las ventas activas
+        $opExclSalesCents = $this->sumMetricCents($operatingExcludedOrders, 'gross_sale');
+        $opExclCostCents = $this->sumNullableMetricCents($operatingExcludedOrders, 'product_cost');
+        $opExclMeliFeesCents = $this->sumMetricCents($operatingExcludedOrders, 'meli_fee');
+        $opExclShippingCents = $this->sumNullableMetricCents($operatingExcludedOrders, 'shipping_fee');
+        $activeArithmeticCents = ($productCostCents !== null && $shippingFeesCents !== null)
+            ? ($netSalesCents - $productCostCents - $meliFeesCents - $shippingFeesCents)
+            : null;
+        $bridgeCents = ($operatingProfitCents !== null && $activeArithmeticCents !== null)
+            ? ($operatingProfitCents - $activeArithmeticCents)
+            : ($deliveredCount === 0 ? 0 : null);
+
+        $opExclusionReasons = [];
+        foreach ($operatingExcludedOrders as $excl) {
+            $reason = match (true) {
+                (bool) ($excl['has_orphan_bonus_without_original_charge'] ?? false) => 'orphan_bonus_without_original_charge',
+                in_array($excl['reconciliation_status'] ?? '', ['unclassified_events', 'disputed', 'return_pending_physical'], true) => 'reconciliation_'.($excl['reconciliation_status'] ?? 'pending'),
+                ($excl['sale_modality'] ?? '') === MeliSaleModalityClassifier::MODALITY_PENDING_CLASSIFICATION => 'pending_modality_classification',
+                ($excl['product_cost'] ?? null) === null => 'missing_acquisition_cost',
+                ($excl['shipping_fee'] ?? null) === null => 'missing_shipping_cost',
+                default => 'blocked_definitive_profit',
+            };
+            if (! isset($opExclusionReasons[$reason])) {
+                $opExclusionReasons[$reason] = ['count' => 0, 'sales_cents' => 0];
+            }
+            $opExclusionReasons[$reason]['count']++;
+            $opExclusionReasons[$reason]['sales_cents'] += (int) round(((float) ($excl['gross_sale'] ?? 0.0)) * 100);
+        }
+        $opExclusionReasonsFormatted = [];
+        foreach ($opExclusionReasons as $k => $v) {
+            $opExclusionReasonsFormatted[$k] = [
+                'count' => $v['count'],
+                'sales_amount' => round($v['sales_cents'] / 100, 2),
+            ];
+        }
+
+        $knownOperatingSales = round($opCalcSalesCents / 100, 2);
         $operatingMarginPct = ($operatingProfitTotal !== null && $knownOperatingSales > 0)
             ? round(($operatingProfitTotal / $knownOperatingSales) * 100, 2)
             : null;
 
-        $totalDeductions = ($productCostTotal !== null && $shippingFeesTotal !== null && $taxesFeesTotal !== null)
-            ? round($productCostTotal + $meliFeesTotal + $shippingFeesTotal + $taxesFeesTotal, 2)
+        $totalDeductions = ($productCostCents !== null && $shippingFeesCents !== null && $taxesFeesCents !== null)
+            ? round(($productCostCents + $meliFeesCents + $shippingFeesCents + $taxesFeesCents) / 100, 2)
             : null;
 
-        $netProfitTotal = $this->sumNullableMetric($deliveredOrders, 'net_profit');
-        $knownProfitSales = round((float) $deliveredOrders->filter(fn (array $o): bool => $o['net_profit'] !== null)->sum('gross_sale'), 2);
+        // P0-02: Separación explícita de cobertura del subconjunto de Flujo Neto (con información fiscal disponible)
+        $cashflowCalculableOrders = $deliveredOrders->filter(fn (array $o): bool => ($o['net_profit'] ?? null) !== null);
+        $cashflowExcludedOrders = $deliveredOrders->filter(fn (array $o): bool => ($o['net_profit'] ?? null) === null);
+        $netProfitCents = $this->sumNullableMetricCents($deliveredOrders, 'net_profit');
+        $netProfitTotal = $centsToFloat($netProfitCents);
+
+        $cfSalesCents = $this->sumMetricCents($cashflowCalculableOrders, 'gross_sale');
+        $cfOperatingSubsetCents = $cashflowCalculableOrders->isEmpty()
+            ? ($deliveredCount === 0 ? 0 : null)
+            : $this->sumMetricCents($cashflowCalculableOrders, 'operating_profit_estimated');
+        $cfTaxesSubsetCents = $cashflowCalculableOrders->isEmpty()
+            ? ($deliveredCount === 0 ? 0 : null)
+            : $this->sumMetricCents($cashflowCalculableOrders, 'taxes_fee');
+        $cfIvaSubsetCents = $cashflowCalculableOrders->isEmpty()
+            ? ($deliveredCount === 0 ? 0 : null)
+            : $this->sumMetricCents($cashflowCalculableOrders, 'iva_fee');
+        $cfIsrSubsetCents = $cashflowCalculableOrders->isEmpty()
+            ? ($deliveredCount === 0 ? 0 : null)
+            : $this->sumMetricCents($cashflowCalculableOrders, 'isr_fee');
+
+        $knownProfitSales = round($cfSalesCents / 100, 2);
         $overallMarginPct = ($netProfitTotal !== null && $knownProfitSales > 0)
             ? round(($netProfitTotal / $knownProfitSales) * 100, 2)
             : null;
 
+        $opOrdersCoveragePct = $deliveredCount > 0 ? round(($operatingCalculableOrders->count() / $deliveredCount) * 100, 2) : 100.0;
+        $opSalesCoveragePct = $netSalesCents > 0 ? round(($opCalcSalesCents / $netSalesCents) * 100, 2) : 100.0;
+
+        $cfIncludedCount = $cashflowCalculableOrders->count();
+        $cfExcludedCount = $cashflowExcludedOrders->count();
+        $cfOrdersCoveragePct = $deliveredCount > 0 ? round(($cfIncludedCount / $deliveredCount) * 100, 2) : 100.0;
+        $cfSalesCoveragePct = $netSalesCents > 0 ? round(($cfSalesCents / $netSalesCents) * 100, 2) : 100.0;
+        $cfIsPartial = $deliveredCount > 0 && $cfExcludedCount > 0;
+        $cfWarning = $cfIsPartial
+            ? "Flujo neto parcial: solo {$cfIncludedCount} de {$deliveredCount} ventas activas ({$cfOrdersCoveragePct}%) cuentan con retenciones fiscales disponibles. Las {$cfExcludedCount} órdenes restantes no se extrapolan ni se asumen en $0."
+            : null;
+
+        $operatingReconciliation = [
+            'active_orders_count' => $deliveredCount,
+            'calculable_orders_count' => $operatingCalculableOrders->count(),
+            'excluded_orders_count' => $operatingExcludedOrders->count(),
+            'is_evaluable' => $opIsEvaluable || $deliveredCount === 0,
+            'evaluation_status' => $opEvaluationStatus,
+            'calculable_sales_net' => round($opCalcSalesCents / 100, 2),
+            'calculable_product_cost' => round($opCalcCostCents / 100, 2),
+            'calculable_meli_fees' => round($opCalcMeliFeesCents / 100, 2),
+            'calculable_shipping_fees' => round($opCalcShippingCents / 100, 2),
+            'calculable_operating_profit' => $operatingProfitTotal,
+            'formula_delta_cents' => $opFormulaDeltaCents,
+            'active_arithmetic_operating_profit' => $centsToFloat($activeArithmeticCents),
+            'excluded_sales_net' => round($opExclSalesCents / 100, 2),
+            'excluded_product_cost' => $centsToFloat($opExclCostCents),
+            'excluded_meli_fees' => round($opExclMeliFeesCents / 100, 2),
+            'excluded_shipping_fees' => $centsToFloat($opExclShippingCents),
+            'bridge_cents' => $bridgeCents,
+            'bridge_amount' => $centsToFloat($bridgeCents),
+            'has_bridge_difference' => ($bridgeCents !== null && $bridgeCents !== 0) || $operatingExcludedOrders->isNotEmpty(),
+            'exclusion_reasons' => $opExclusionReasonsFormatted,
+        ];
+
+        $coverage = [
+            'operating' => [
+                'included_count' => $operatingCalculableOrders->count(),
+                'excluded_count' => $operatingExcludedOrders->count(),
+                'total_active_count' => $deliveredCount,
+                'orders_coverage_pct' => $opOrdersCoveragePct,
+                'sales_included' => $knownOperatingSales,
+                'sales_total_active' => $netSalesTotal,
+                'sales_coverage_pct' => $opSalesCoveragePct,
+                'operating_profit_total' => $operatingProfitTotal,
+                'margin_pct' => $operatingMarginPct,
+                'is_partial' => $deliveredCount > 0 && $operatingExcludedOrders->isNotEmpty(),
+            ],
+            'cashflow' => [
+                'included_count' => $cfIncludedCount,
+                'excluded_count' => $cfExcludedCount,
+                'total_active_count' => $deliveredCount,
+                'orders_coverage_pct' => $cfOrdersCoveragePct,
+                'sales_included' => $knownProfitSales,
+                'sales_total_active' => $netSalesTotal,
+                'sales_coverage_pct' => $cfSalesCoveragePct,
+                'operating_profit_subset' => $centsToFloat($cfOperatingSubsetCents),
+                'taxes_subset' => $centsToFloat($cfTaxesSubsetCents),
+                'iva_subset' => $centsToFloat($cfIvaSubsetCents),
+                'isr_subset' => $centsToFloat($cfIsrSubsetCents),
+                'net_cashflow_subset' => $netProfitTotal,
+                'margin_pct' => $overallMarginPct,
+                'is_partial' => $cfIsPartial,
+                'warning' => $cfWarning,
+            ],
+        ];
+
+        // P0-01, P0-02, P0-04, P1-01, P1-03:
+        // Desglose compacto y disjunto de ganancias verificadas vs estimadas, pérdidas definitivas en base económica,
+        // clasificación disjunta de devoluciones y preservación estricta de valores desconocidos (sin umbral arbitrario 50%).
+        $verifiedOpOrders = $operatingCalculableOrders->filter(fn (array $o): bool => (bool) ($o['is_verified_operating'] ?? false));
+        $estimatedOnlyOpOrders = $operatingCalculableOrders->filter(fn (array $o): bool => ! (bool) ($o['is_verified_operating'] ?? false));
+
+        $verifiedOpCents = $this->sumMetricCents($verifiedOpOrders, 'operating_profit_estimated');
+        $estimatedOnlyOpCents = $this->sumMetricCents($estimatedOnlyOpOrders, 'operating_profit_estimated');
+
+        // P0-02: separar utilidades positivas verificadas vs pérdidas verificadas en ventas activas
+        $verifiedPositiveProfitCents = 0;
+        $verifiedPositiveProfitCount = 0;
+        $verifiedActiveLossesCents = 0;
+        $verifiedActiveLossesCount = 0;
+        foreach ($verifiedOpOrders as $vo) {
+            $opC = (int) round(((float) $vo['operating_profit_estimated']) * 100);
+            if ($opC >= 0) {
+                $verifiedPositiveProfitCents += $opC;
+                $verifiedPositiveProfitCount++;
+            } else {
+                $verifiedActiveLossesCents += abs($opC);
+                $verifiedActiveLossesCount++;
+            }
+        }
+
+        // P0-02: pérdidas definitivas adicionales provenientes de cancelaciones/devoluciones (sin duplicar ventas activas verificadas)
+        // y recuperaciones confirmadas de mercancía / proveedor (solo cuando existe evidencia confirmada en consolidado)
+        $returnsDefinitiveLossCents = 0;
+        $returnsDefinitiveLossCount = 0;
+        $confirmedMerchandiseRecoveryCents = 0;
+        foreach ($orders as $ord) {
+            $cons = is_array($ord['consolidated'] ?? null) ? $ord['consolidated'] : null;
+            if ($cons === null) {
+                continue;
+            }
+            if (! (bool) ($ord['is_verified_operating'] ?? false)) {
+                $defLoss = $cons['definitive_loss_cents'] ?? null;
+                if (is_int($defLoss) && $defLoss > 0) {
+                    $returnsDefinitiveLossCents += $defLoss;
+                    $returnsDefinitiveLossCount++;
+                }
+            }
+            $recAsset = $cons['recoverable_merchandise_asset_cents'] ?? null;
+            if (is_int($recAsset) && $recAsset > 0) {
+                $confirmedMerchandiseRecoveryCents += $recAsset;
+            }
+            $provRec = $cons['provider_monetary_recoveries_cents'] ?? null;
+            if (is_int($provRec) && $provRec > 0) {
+                $confirmedMerchandiseRecoveryCents += $provRec;
+            }
+        }
+
+        $confirmedLossCents = $verifiedActiveLossesCents + $returnsDefinitiveLossCents;
+        $confirmedLossCount = $verifiedActiveLossesCount + $returnsDefinitiveLossCount;
+
+        $estimatedLossCents = 0;
+        $estimatedLossCount = 0;
+        foreach ($estimatedOnlyOpOrders as $eo) {
+            $opC = (int) round(((float) $eo['operating_profit_estimated']) * 100);
+            if ($opC < 0) {
+                $estimatedLossCents += abs($opC);
+                $estimatedLossCount++;
+            }
+        }
+
+        // P1-01: Clasificación real de cancelaciones/devoluciones en 5 conjuntos estrictamente DISJUNTOS (0 doble conteo)
+        $returnsClassification = [
+            'cancellations_without_proven_loss' => ['orders_count' => 0, 'gross_amount_cents' => 0],
+            'pending_physical_recovery' => ['orders_count' => 0, 'gross_amount_cents' => 0, 'also_pending_financial_count' => 0],
+            'pending_financial_resolution' => ['orders_count' => 0, 'gross_amount_cents' => 0],
+            'resolved_with_definitive_loss' => ['orders_count' => 0, 'gross_amount_cents' => 0, 'definitive_loss_cents' => 0],
+            'resolved_without_loss' => ['orders_count' => 0, 'gross_amount_cents' => 0],
+        ];
+        $economicBlockerStates = [
+            OrderConsolidatedEconomicsService::QUALITY_PENDIENTE_CLASIFICACION,
+            OrderConsolidatedEconomicsService::QUALITY_PENDIENTE_DATOS_ML,
+            OrderConsolidatedEconomicsService::QUALITY_PENDIENTE_DEVOLUCION,
+            OrderConsolidatedEconomicsService::QUALITY_PENDIENTE_INSPECCION,
+            OrderConsolidatedEconomicsService::QUALITY_PENDIENTE_PROVEEDOR,
+            OrderConsolidatedEconomicsService::QUALITY_PENDIENTE_EVIDENCIA_COSTO,
+            OrderConsolidatedEconomicsService::QUALITY_REABIERTA_AJUSTES,
+        ];
+        $physicalPendingStates = [
+            OrderConsolidatedEconomicsService::QUALITY_PENDIENTE_DEVOLUCION,
+            OrderConsolidatedEconomicsService::QUALITY_PENDIENTE_INSPECCION,
+        ];
+        $financialPendingStates = [
+            OrderConsolidatedEconomicsService::QUALITY_PENDIENTE_PROVEEDOR,
+            OrderConsolidatedEconomicsService::QUALITY_PENDIENTE_DATOS_ML,
+            OrderConsolidatedEconomicsService::QUALITY_PENDIENTE_EVIDENCIA_COSTO,
+            OrderConsolidatedEconomicsService::QUALITY_PENDIENTE_CONCILIACION_EFECTIVO,
+            OrderConsolidatedEconomicsService::QUALITY_REABIERTA_AJUSTES,
+        ];
+
+        foreach ($cancelledOrders as $cOrd) {
+            $grossC = (int) round(((float) ($cOrd['gross_sale'] ?? 0.0)) * 100);
+            $cons = is_array($cOrd['consolidated'] ?? null) ? $cOrd['consolidated'] : null;
+            $pendingReasons = is_array($cons['pending_reasons'] ?? null) ? $cons['pending_reasons'] : [];
+            $hasEconomicBlockers = array_intersect($pendingReasons, $economicBlockerStates) !== [];
+            $opReconciled = $cons['operating_profit_reconciled_cents'] ?? null;
+            $defLoss = $cons['definitive_loss_cents'] ?? null;
+            $retStatus = (string) ($cOrd['return_status'] ?? 'none');
+            $recStatus = (string) ($cOrd['reconciliation_status'] ?? 'pending');
+
+            if ($cons !== null && $opReconciled !== null && ! $hasEconomicBlockers) {
+                if (is_int($defLoss) && $defLoss > 0) {
+                    $returnsClassification['resolved_with_definitive_loss']['orders_count']++;
+                    $returnsClassification['resolved_with_definitive_loss']['gross_amount_cents'] += $grossC;
+                    $returnsClassification['resolved_with_definitive_loss']['definitive_loss_cents'] += $defLoss;
+                } else {
+                    $returnsClassification['resolved_without_loss']['orders_count']++;
+                    $returnsClassification['resolved_without_loss']['gross_amount_cents'] += $grossC;
+                }
+
+                continue;
+            }
+
+            $isPhysicalPending = array_intersect($pendingReasons, $physicalPendingStates) !== []
+                || in_array($retStatus, ['label_generated', 'in_transit', 'refunded_pending_physical', 'delivered_pending_inspection', 'return_pending'], true);
+            $isFinancialPending = array_intersect($pendingReasons, $financialPendingStates) !== []
+                || $recStatus === 'disputed';
+
+            if ($isPhysicalPending) {
+                $returnsClassification['pending_physical_recovery']['orders_count']++;
+                $returnsClassification['pending_physical_recovery']['gross_amount_cents'] += $grossC;
+                if ($isFinancialPending) {
+                    $returnsClassification['pending_physical_recovery']['also_pending_financial_count']++;
+                }
+            } elseif ($isFinancialPending) {
+                $returnsClassification['pending_financial_resolution']['orders_count']++;
+                $returnsClassification['pending_financial_resolution']['gross_amount_cents'] += $grossC;
+            } else {
+                $returnsClassification['cancellations_without_proven_loss']['orders_count']++;
+                $returnsClassification['cancellations_without_proven_loss']['gross_amount_cents'] += $grossC;
+            }
+        }
+
+        $pendingReturnsCount = $returnsClassification['cancellations_without_proven_loss']['orders_count']
+            + $returnsClassification['pending_physical_recovery']['orders_count']
+            + $returnsClassification['pending_financial_resolution']['orders_count'];
+        $pendingReturnsGrossCents = $returnsClassification['cancellations_without_proven_loss']['gross_amount_cents']
+            + $returnsClassification['pending_physical_recovery']['gross_amount_cents']
+            + $returnsClassification['pending_financial_resolution']['gross_amount_cents'];
+
+        $returnsClassificationFormatted = [
+            'cancellations_without_proven_loss' => [
+                'orders_count' => $returnsClassification['cancellations_without_proven_loss']['orders_count'],
+                'gross_amount' => round($returnsClassification['cancellations_without_proven_loss']['gross_amount_cents'] / 100, 2),
+            ],
+            'pending_physical_recovery' => [
+                'orders_count' => $returnsClassification['pending_physical_recovery']['orders_count'],
+                'gross_amount' => round($returnsClassification['pending_physical_recovery']['gross_amount_cents'] / 100, 2),
+                'also_pending_financial_count' => $returnsClassification['pending_physical_recovery']['also_pending_financial_count'],
+            ],
+            'pending_financial_resolution' => [
+                'orders_count' => $returnsClassification['pending_financial_resolution']['orders_count'],
+                'gross_amount' => round($returnsClassification['pending_financial_resolution']['gross_amount_cents'] / 100, 2),
+            ],
+            'resolved_with_definitive_loss' => [
+                'orders_count' => $returnsClassification['resolved_with_definitive_loss']['orders_count'],
+                'gross_amount' => round($returnsClassification['resolved_with_definitive_loss']['gross_amount_cents'] / 100, 2),
+                'definitive_loss_amount' => round($returnsClassification['resolved_with_definitive_loss']['definitive_loss_cents'] / 100, 2),
+            ],
+            'resolved_without_loss' => [
+                'orders_count' => $returnsClassification['resolved_without_loss']['orders_count'],
+                'gross_amount' => round($returnsClassification['resolved_without_loss']['gross_amount_cents'] / 100, 2),
+            ],
+            'total_cancelled_or_returned_count' => $cancelledOrders->count(),
+            'total_pending_determination_count' => $pendingReturnsCount,
+            'total_pending_determination_gross' => round($pendingReturnsGrossCents / 100, 2),
+        ];
+
+        $eligibleOrders = $orders->filter(fn (array $o): bool => (bool) ($o['is_commission_eligible'] ?? false));
+        $ineligibleOrders = $orders->filter(fn (array $o): bool => ! (bool) ($o['is_commission_eligible'] ?? false));
+        $eligibleSalesCents = $this->sumMetricCents($eligibleOrders, 'gross_sale');
+        $ineligibleSalesCents = $this->sumMetricCents($ineligibleOrders, 'gross_sale');
+
+        // P0-02: Base económica neta verificada = positivas verificadas - pérdidas verificadas activas - pérdidas definitivas de devoluciones
+        $hasVerifiedBase = $eligibleOrders->isNotEmpty() || $returnsDefinitiveLossCount > 0;
+        $netVerifiedEconomicBaseCents = $hasVerifiedBase
+            ? ($verifiedPositiveProfitCents - $verifiedActiveLossesCents - $returnsDefinitiveLossCents)
+            : ($totalOrders === 0 ? 0 : null);
+
+        $commissionExclusionSummary = [];
+        foreach ($ineligibleOrders as $inOrd) {
+            $reasons = is_array($inOrd['commission_exclusion_reasons'] ?? null) && $inOrd['commission_exclusion_reasons'] !== []
+                ? $inOrd['commission_exclusion_reasons']
+                : ['not_eligible'];
+            $primaryReason = (string) $reasons[0];
+            if (! isset($commissionExclusionSummary[$primaryReason])) {
+                $commissionExclusionSummary[$primaryReason] = ['count' => 0, 'sales_cents' => 0];
+            }
+            $commissionExclusionSummary[$primaryReason]['count']++;
+            $commissionExclusionSummary[$primaryReason]['sales_cents'] += (int) round(((float) ($inOrd['gross_sale'] ?? 0.0)) * 100);
+        }
+        $commissionExclusionFormatted = [];
+        foreach ($commissionExclusionSummary as $reasonKey => $info) {
+            $commissionExclusionFormatted[$reasonKey] = [
+                'count' => $info['count'],
+                'sales_amount' => round($info['sales_cents'] / 100, 2),
+            ];
+        }
+
+        // P0-01: Eliminado el umbral arbitrario del 50%. Se separan cobertura, devoluciones pendientes, completitud y autorización oficial.
+        $hasPendingReturnsOrLosses = $pendingReturnsCount > 0 || $operatingExcludedOrders->isNotEmpty();
+        $eligibleOrdersCoveragePct = $deliveredCount > 0 ? round(($eligibleOrders->count() / $deliveredCount) * 100, 2) : null;
+        $eligibleSalesCoveragePct = $netSalesCents > 0 ? round(($eligibleSalesCents / $netSalesCents) * 100, 2) : null;
+        $periodCompleteness = match (true) {
+            $totalOrders === 0 => 'empty',
+            $deliveredCount > 0 && $eligibleOrders->count() === $deliveredCount && ! $hasPendingReturnsOrLosses => 'complete',
+            $hasVerifiedBase => 'partial',
+            default => 'none_verified',
+        };
+        $officialSettlementAuthorized = (bool) config('profitability.official_settlements_enabled', false);
+
+        $profitBreakdown = [
+            'operating_profit_verified' => [
+                'amount' => $verifiedOpOrders->isNotEmpty() ? round($verifiedOpCents / 100, 2) : ($deliveredCount === 0 ? 0.0 : null),
+                'orders_count' => $verifiedOpOrders->count(),
+            ],
+            'operating_profit_estimated_only' => [
+                'amount' => $estimatedOnlyOpOrders->isNotEmpty() ? round($estimatedOnlyOpCents / 100, 2) : ($deliveredCount === 0 ? 0.0 : null),
+                'orders_count' => $estimatedOnlyOpOrders->count(),
+            ],
+            'operating_profit_total' => [
+                'amount' => $operatingProfitTotal,
+                'orders_count' => $operatingCalculableOrders->count(),
+            ],
+            'economic_base_breakdown' => [
+                'verified_positive_profit' => round($verifiedPositiveProfitCents / 100, 2),
+                'verified_positive_orders_count' => $verifiedPositiveProfitCount,
+                'verified_active_losses' => round($verifiedActiveLossesCents / 100, 2),
+                'verified_active_losses_count' => $verifiedActiveLossesCount,
+                'returns_definitive_losses' => round($returnsDefinitiveLossCents / 100, 2),
+                'returns_definitive_losses_count' => $returnsDefinitiveLossCount,
+                'confirmed_merchandise_recoveries' => round($confirmedMerchandiseRecoveryCents / 100, 2),
+                'net_verified_economic_base' => $centsToFloat($netVerifiedEconomicBaseCents),
+                'pending_unquantifiable_exposure_count' => $pendingReturnsCount,
+                'pending_unquantifiable_exposure_gross' => round($pendingReturnsGrossCents / 100, 2),
+            ],
+            'confirmed_losses' => [
+                'amount' => round($confirmedLossCents / 100, 2),
+                'orders_count' => $confirmedLossCount,
+            ],
+            'estimated_losses' => [
+                'amount' => round($estimatedLossCents / 100, 2),
+                'orders_count' => $estimatedLossCount,
+            ],
+            'returns_pending_determination' => [
+                'orders_count' => $pendingReturnsCount,
+                'gross_amount' => round($pendingReturnsGrossCents / 100, 2),
+            ],
+            'returns_classification' => $returnsClassificationFormatted,
+            'commission_eligible' => [
+                'base_amount' => $centsToFloat($netVerifiedEconomicBaseCents),
+                'orders_count' => $eligibleOrders->count(),
+                'has_verified_base' => $hasVerifiedBase,
+                'orders_coverage_pct' => $eligibleOrdersCoveragePct,
+                'sales_coverage_pct' => $eligibleSalesCoveragePct,
+                'has_pending_returns_or_losses' => $hasPendingReturnsOrLosses,
+                'period_completeness' => $periodCompleteness,
+                'official_settlement_authorized' => $officialSettlementAuthorized,
+                'excluded_orders_count' => $ineligibleOrders->count(),
+                'excluded_sales_amount' => round($ineligibleSalesCents / 100, 2),
+                'exclusion_reasons' => $commissionExclusionFormatted,
+            ],
+        ];
+
         $costUnknownCount = $deliveredOrders->filter(fn (array $o) => $o['cost_status'] === 'unknown')->count();
         $shippingUnknownCount = $deliveredOrders->filter(fn (array $o) => in_array($o['shipping_cost_status'], ['unknown', 'pending_classification'], true))->count();
         $taxesUnknownCount = $deliveredOrders->filter(fn (array $o) => in_array($o['tax_status'], ['unknown', 'reventa_pending_tax_evidence', 'pending_classification'], true))->count();
+
+        $syscomOrdersInSet = $orders->filter(fn (array $o) => ($o['channel'] ?? '') === 'syscom');
+        $syscomWithFolioCount = $syscomOrdersInSet->filter(fn (array $o) => (bool) ($o['has_syscom_folio'] ?? filled($o['syscom_order_folio'] ?? null)))->count();
+        $syscomWithoutFolioCount = $syscomOrdersInSet->count() - $syscomWithFolioCount;
 
         $dataQuality = [
             'cost_confirmed_count' => $deliveredOrders->filter(fn (array $o) => $o['cost_status'] === 'confirmed')->count(),
@@ -3106,10 +3855,13 @@ class ProfitabilityService
             'ledger_cross_month_orders_count' => $orders->filter(fn (array $o) => (bool) ($o['has_cross_month_adjustments'] ?? false))->count(),
             'ledger_return_pending_physical_count' => $orders->filter(fn (array $o) => ($o['reconciliation_status'] ?? 'pending') === 'return_pending_physical')->count(),
             'ledger_disputed_count' => $orders->filter(fn (array $o) => ($o['reconciliation_status'] ?? 'pending') === 'disputed')->count(),
+            'orphan_bonus_orders_count' => $orders->filter(fn (array $o) => (bool) ($o['has_orphan_bonus_without_original_charge'] ?? false))->count(),
+            'syscom_with_folio_count' => $syscomWithFolioCount,
+            'syscom_without_folio_count' => $syscomWithoutFolioCount,
             'total_product_cost_is_partial' => $deliveredCount > 0 && $costUnknownCount > 0,
             'total_shipping_fees_is_partial' => $deliveredCount > 0 && $shippingUnknownCount > 0,
             'total_taxes_fees_is_partial' => $deliveredCount > 0 && $taxesUnknownCount > 0,
-            'total_net_profit_is_partial' => $deliveredCount > 0 && ($costUnknownCount > 0 || $shippingUnknownCount > 0 || $taxesUnknownCount > 0),
+            'total_net_profit_is_partial' => $cfIsPartial,
         ];
 
         $ledgerTotals = [
@@ -3126,12 +3878,7 @@ class ProfitabilityService
             'tax_isr_refunded' => $this->sumNullableMetric($orders, 'tax_isr_refunded'),
         ];
 
-        $netProfitForSim = (float) ($netProfitTotal ?? 0.0);
-        $baseAmount = $commissionBase === 'sales' ? $netSalesTotal : max(0, $netProfitForSim);
-        $userCommission = round($baseAmount * ($commissionPct / 100), 2);
-        $companyProfit = round($netProfitForSim - $userCommission, 2);
-
-        return [
+        $baseMetrics = [
             'is_estimated_mode' => true,
             'total_orders_count' => $totalOrders,
             'delivered_orders_count' => $deliveredCount,
@@ -3152,17 +3899,14 @@ class ProfitabilityService
             'total_deductions' => $totalDeductions,
             'total_net_profit' => $netProfitTotal,
             'profit_margin_pct' => $overallMarginPct,
+            'operating_reconciliation' => $operatingReconciliation,
+            'coverage' => $coverage,
+            'profit_breakdown' => $profitBreakdown,
             'data_quality' => $dataQuality,
             'ledger' => $ledgerTotals,
-            'commission' => [
-                'rate_pct' => $commissionPct,
-                'base' => $commissionBase,
-                'base_label' => $commissionBase === 'sales' ? 'Venta Neta' : 'Flujo Neto Estimado (sin conciliar)',
-                'user_amount' => $userCommission,
-                'company_amount' => $companyProfit,
-                'company_share_pct' => $netProfitForSim > 0 ? round(($companyProfit / $netProfitForSim) * 100, 2) : 100.0,
-            ],
         ];
+
+        return $this->applyCommissionSimulation($baseMetrics, $commissionPct, $commissionBase);
     }
 
     /**
@@ -3172,20 +3916,21 @@ class ProfitabilityService
     protected function aggregateChannelMetrics(Collection $orders): array
     {
         $total = $orders->count();
-        $cancelled = $orders->filter(fn (array $o) => $o['is_cancelled_or_returned']);
-        $active = $orders->filter(fn (array $o) => ! $o['is_cancelled_or_returned']);
+        $cancelled = $orders->filter(fn (array $o) => (bool) ($o['is_cancelled_or_returned'] ?? false));
+        $active = $orders->filter(fn (array $o) => ! (bool) ($o['is_cancelled_or_returned'] ?? false));
 
-        $gross = round((float) $orders->sum('gross_sale'), 2);
-        $returns = round((float) $cancelled->sum('gross_sale'), 2);
-        $netSales = round((float) $active->sum('gross_sale'), 2);
+        $gross = round($this->sumMetricCents($orders, 'gross_sale') / 100, 2);
+        $returns = round($this->sumMetricCents($cancelled, 'gross_sale') / 100, 2);
+        $netSales = round($this->sumMetricCents($active, 'gross_sale') / 100, 2);
         $cost = $this->sumNullableMetric($active, 'product_cost');
-        $shipping = $this->sumNullableMetric($active, 'shipping_fee');
-        $fees = $shipping !== null ? round((float) $active->sum('meli_fee') + $shipping, 2) : null;
+        $shippingCents = $this->sumNullableMetricCents($active, 'shipping_fee');
+        $meliFeesCents = $this->sumMetricCents($active, 'meli_fee');
+        $fees = $shippingCents !== null ? round(($meliFeesCents + $shippingCents) / 100, 2) : null;
         $taxes = $this->sumNullableMetric($active, 'taxes_fee');
         $meliReceived = $this->sumNullableMetric($active, 'meli_net_received');
         $operatingProfit = $this->sumNullableMetric($active, 'operating_profit_estimated');
         $profit = $this->sumNullableMetric($active, 'net_profit');
-        $knownProfitSales = round((float) $active->filter(fn (array $o): bool => $o['net_profit'] !== null)->sum('gross_sale'), 2);
+        $knownProfitSales = round($this->sumMetricCents($active->filter(fn (array $o): bool => ($o['net_profit'] ?? null) !== null), 'gross_sale') / 100, 2);
         $margin = ($profit !== null && $knownProfitSales > 0) ? round(($profit / $knownProfitSales) * 100, 2) : null;
 
         return [
@@ -3208,20 +3953,27 @@ class ProfitabilityService
     /**
      * @return array<int, array<string, mixed>>
      */
-    protected function calculateCommissionScenarios(float $netProfit, float $netSales): array
+    protected function calculateCommissionScenarios(float $netProfit, float $netSales, float $operatingProfit = 0.0): array
     {
         $rates = [3, 5, 8, 10, 12, 15, 20];
         $scenarios = [];
 
         foreach ($rates as $rate) {
+            $userOnOperating = round(max(0, $operatingProfit) * ($rate / 100), 2);
+            $companyOnOperating = round($operatingProfit - $userOnOperating, 2);
+
             $userOnProfit = round(max(0, $netProfit) * ($rate / 100), 2);
             $companyOnProfit = round($netProfit - $userOnProfit, 2);
 
             $userOnSales = round(max(0, $netSales) * ($rate / 100), 2);
-            $companyOnSales = round($netProfit - $userOnSales, 2);
+            $companyOnSales = round($operatingProfit - $userOnSales, 2);
 
             $scenarios[] = [
                 'rate_pct' => $rate,
+                'on_operating_profit' => [
+                    'user_commission' => $userOnOperating,
+                    'company_net' => $companyOnOperating,
+                ],
                 'on_profit' => [
                     'user_commission' => $userOnProfit,
                     'company_net' => $companyOnProfit,
@@ -3342,6 +4094,81 @@ class ProfitabilityService
     }
 
     /**
+     * Devuelve el detalle auditable por pedido de las órdenes activas excluidas de la utilidad operativa
+     * (evidencia del puente contable P1-02) sin almacenar listados masivos en la caché de indicadores.
+     *
+     * @param  array<string, mixed>  $filters
+     * @return list<array<string, mixed>>
+     */
+    public function getOperatingBridgeAuditRows(array $filters = [], ?User $user = null): array
+    {
+        $cacheService = $this->profitabilityCache ?? app(ProfitabilityCacheService::class);
+        $userScope = $cacheService->resolveUserScope($user);
+        $scopedFilters = $filters;
+        if ($userScope['accessible_account_ids'] !== null) {
+            $scopedFilters['_accessible_account_ids'] = $userScope['accessible_account_ids'];
+        }
+
+        $auditRows = [];
+        $this->forEachProcessedOrderChunk($scopedFilters, function (Collection $chunkAll, Collection $chunkFiltered) use (&$auditRows): void {
+            foreach ($chunkFiltered as $row) {
+                if ((bool) ($row['is_cancelled_or_returned'] ?? false)) {
+                    continue;
+                }
+                if (($row['operating_profit_estimated'] ?? null) !== null) {
+                    continue;
+                }
+
+                $auditRows[] = self::buildBridgeAuditRow($row);
+            }
+        });
+
+        return $auditRows;
+    }
+
+    /**
+     * @param  array<string, mixed>  $row
+     * @return array<string, mixed>
+     */
+    public static function buildBridgeAuditRow(array $row): array
+    {
+        $reason = match (true) {
+            (bool) ($row['has_orphan_bonus_without_original_charge'] ?? false) => 'orphan_bonus_without_original_charge',
+            in_array($row['reconciliation_status'] ?? '', ['unclassified_events', 'disputed', 'return_pending_physical'], true) => 'reconciliation_'.($row['reconciliation_status'] ?? 'pending'),
+            ($row['sale_modality'] ?? '') === MeliSaleModalityClassifier::MODALITY_PENDING_CLASSIFICATION => 'pending_modality_classification',
+            ($row['product_cost'] ?? null) === null => 'missing_acquisition_cost',
+            ($row['shipping_fee'] ?? null) === null => 'missing_shipping_cost',
+            default => 'blocked_definitive_profit',
+        };
+
+        $gross = (float) ($row['gross_sale'] ?? 0.0);
+        $cost = $row['product_cost'] ?? null;
+        $fee = (float) ($row['meli_fee'] ?? 0.0);
+        $ship = $row['shipping_fee'] ?? null;
+
+        $arithmeticContribution = ($cost !== null && $ship !== null)
+            ? round((
+                ((int) round($gross * 100))
+                - ((int) round(((float) $cost) * 100))
+                - ((int) round($fee * 100))
+                - ((int) round(((float) $ship) * 100))
+            ) / 100, 2)
+            : null;
+
+        return [
+            'order_id' => (string) ($row['order_id'] ?? ''),
+            'account_nickname' => (string) ($row['account_nickname'] ?? '—'),
+            'channel' => (string) ($row['channel_label'] ?? $row['channel'] ?? '—'),
+            'exclusion_reason' => $reason,
+            'gross_sale' => $gross,
+            'product_cost' => $cost !== null ? (float) $cost : null,
+            'meli_fee' => $fee,
+            'shipping_fee' => $ship !== null ? (float) $ship : null,
+            'bridge_arithmetic_contribution' => $arithmeticContribution,
+        ];
+    }
+
+    /**
      * @param  array<string, mixed>  $filters
      * @return array<string, mixed>
      */
@@ -3406,11 +4233,85 @@ class ProfitabilityService
                 ],
                 'commission' => [
                     'rate_pct' => (float) ($filters['commission_pct'] ?? 10.0),
-                    'base' => $filters['commission_base'] ?? 'profit',
-                    'base_label' => ($filters['commission_base'] ?? 'profit') === 'sales' ? 'Venta Neta' : 'Flujo Neto Estimado (sin conciliar)',
+                    'base' => $filters['commission_base'] ?? 'operating_profit',
+                    'base_label' => 'Utilidad Operativa Elegible',
+                    'base_amount' => 0.0,
                     'user_amount' => 0.0,
                     'company_amount' => 0.0,
+                    'operating_remainder_amount' => 0.0,
                     'company_share_pct' => 100.0,
+                    'is_referential_only' => true,
+                    'is_partial_universe' => false,
+                    'universe_orders_count' => 0,
+                    'universe_total_active_count' => 0,
+                    'warning' => null,
+                ],
+                'operating_reconciliation' => [
+                    'active_orders_count' => 0,
+                    'calculable_orders_count' => 0,
+                    'excluded_orders_count' => 0,
+                    'calculable_sales_net' => 0.0,
+                    'calculable_product_cost' => 0.0,
+                    'calculable_meli_fees' => 0.0,
+                    'calculable_shipping_fees' => 0.0,
+                    'calculable_operating_profit' => 0.0,
+                    'formula_delta_cents' => 0,
+                    'active_arithmetic_operating_profit' => 0.0,
+                    'excluded_sales_net' => 0.0,
+                    'excluded_product_cost' => 0.0,
+                    'excluded_meli_fees' => 0.0,
+                    'excluded_shipping_fees' => 0.0,
+                    'bridge_cents' => 0,
+                    'bridge_amount' => 0.0,
+                    'has_bridge_difference' => false,
+                    'exclusion_reasons' => [],
+                ],
+                'coverage' => [
+                    'operating' => [
+                        'included_count' => 0,
+                        'excluded_count' => 0,
+                        'total_active_count' => 0,
+                        'orders_coverage_pct' => 100.0,
+                        'sales_included' => 0.0,
+                        'sales_total_active' => 0.0,
+                        'sales_coverage_pct' => 100.0,
+                        'operating_profit_total' => 0.0,
+                        'margin_pct' => 0.0,
+                        'is_partial' => false,
+                    ],
+                    'cashflow' => [
+                        'included_count' => 0,
+                        'excluded_count' => 0,
+                        'total_active_count' => 0,
+                        'orders_coverage_pct' => 100.0,
+                        'sales_included' => 0.0,
+                        'sales_total_active' => 0.0,
+                        'sales_coverage_pct' => 100.0,
+                        'operating_profit_subset' => 0.0,
+                        'taxes_subset' => 0.0,
+                        'iva_subset' => 0.0,
+                        'isr_subset' => 0.0,
+                        'net_cashflow_subset' => 0.0,
+                        'margin_pct' => 0.0,
+                        'is_partial' => false,
+                        'warning' => null,
+                    ],
+                ],
+                'profit_breakdown' => [
+                    'operating_profit_verified' => ['amount' => 0.0, 'orders_count' => 0],
+                    'operating_profit_estimated_only' => ['amount' => 0.0, 'orders_count' => 0],
+                    'operating_profit_total' => ['amount' => 0.0, 'orders_count' => 0],
+                    'confirmed_losses' => ['amount' => 0.0, 'orders_count' => 0],
+                    'estimated_losses' => ['amount' => 0.0, 'orders_count' => 0],
+                    'returns_pending_determination' => ['orders_count' => 0, 'gross_amount' => 0.0],
+                    'commission_eligible' => [
+                        'base_amount' => 0.0,
+                        'orders_count' => 0,
+                        'is_sufficient' => false,
+                        'excluded_orders_count' => 0,
+                        'excluded_sales_amount' => 0.0,
+                        'exclusion_reasons' => [],
+                    ],
                 ],
                 'syscom' => [
                     'total_orders' => 0,
@@ -3463,7 +4364,7 @@ class ProfitabilityService
                 'account_id' => $this->normalizeAccountFilter($filters['account_id'] ?? 'all'),
                 'search' => $filters['search'] ?? '',
                 'commission_pct' => (float) ($filters['commission_pct'] ?? 10.0),
-                'commission_base' => $filters['commission_base'] ?? 'profit',
+                'commission_base' => $filters['commission_base'] ?? 'operating_profit',
                 'fallback_fee_pct' => (float) ($filters['fallback_fee_pct'] ?? 15.0),
                 'period_label' => $periodLabel,
             ],

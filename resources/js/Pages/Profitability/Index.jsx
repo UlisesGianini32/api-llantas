@@ -76,27 +76,178 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
 
     // Simulador referencial en cliente (NO habilita cierres ni pagos de comisiones)
     const [commissionPct, setCommissionPct] = useState(Number(filters.commission_pct ?? 10))
-    const [commissionBase, setCommissionBase] = useState(filters.commission_base || 'profit')
+    const [commissionBase, setCommissionBase] = useState(filters.commission_base || 'operating_profit')
 
     const dq = metrics.data_quality || {}
+    const opRec = metrics.operating_reconciliation || {}
+    const opCov = metrics.coverage?.operating || {}
+    const cfCov = metrics.coverage?.cashflow || {}
+    const profitBreakdown = metrics.profit_breakdown || {}
+    const eligibleInfo = profitBreakdown.commission_eligible || {}
+    const econBase = profitBreakdown.economic_base_breakdown || {}
+    const retClass = profitBreakdown.returns_classification || {}
 
-    const currentBaseAmount = commissionBase === 'sales'
-        ? Number(metrics.total_sales_net || 0)
-        : Math.max(0, Number(metrics.total_net_profit || 0))
+    const simulationState = useMemo(() => {
+        const totalActive = Number(metrics.delivered_orders_count || 0)
+        const opTotal = metrics.total_operating_profit_estimated !== null && metrics.total_operating_profit_estimated !== undefined
+            ? Number(metrics.total_operating_profit_estimated)
+            : null
+        const netSales = Number(metrics.total_sales_net || 0)
+        const netCashflow = metrics.total_net_profit !== null && metrics.total_net_profit !== undefined
+            ? Number(metrics.total_net_profit)
+            : null
+        const hasVerifiedBase = Boolean(eligibleInfo.has_verified_base)
+        const eligibleBase = eligibleInfo.base_amount !== null && eligibleInfo.base_amount !== undefined
+            ? Number(eligibleInfo.base_amount)
+            : null
+        const eligibleCount = Number(eligibleInfo.orders_count || 0)
+        const periodCompleteness = String(eligibleInfo.period_completeness || 'none_verified')
+        const opExcluded = Number(opCov.excluded_count || 0)
+        const opIncluded = Number(opCov.included_count || 0)
+        const opSalesIncluded = Number(opCov.sales_included || 0)
 
-    const simulatedUserCommission = useMemo(() => {
-        return Math.round(currentBaseAmount * (commissionPct / 100) * 100) / 100
-    }, [currentBaseAmount, commissionPct])
+        if (commissionBase === 'operating_profit') {
+            if (hasVerifiedBase && eligibleBase !== null) {
+                const userComm = eligibleBase > 0 ? Math.round(Math.round(eligibleBase * 100) * (commissionPct / 100)) / 100 : 0
+                const remainder = Math.round(Math.round(eligibleBase * 100) - Math.round(userComm * 100)) / 100
+                const sharePct = eligibleBase > 0 ? Math.round((remainder / eligibleBase) * 1000) / 10 : (remainder < 0 ? 0 : 100)
+                return {
+                    baseAmount: eligibleBase,
+                    userCommission: userComm,
+                    companyProfit: remainder,
+                    companySharePct: sharePct,
+                    comparableSubsetRemainder: remainder,
+                    totalRemainderIsUnknown: false,
+                    baseLabel: periodCompleteness === 'complete'
+                        ? 'base económica neta verificada (referencial)'
+                        : `base económica neta verificada parcial (${eligibleCount}/${totalActive} activas)`,
+                    isReferentialOnly: true,
+                    warning: eligibleBase <= 0
+                        ? 'La base económica neta verificada (descontando pérdidas definitivas) es cero o negativa; no corresponde comisión positiva.'
+                        : (periodCompleteness !== 'complete'
+                            ? `Base verificada parcial (${eligibleCount}/${totalActive} activas); solo referencial, no apta para liquidación definitiva.`
+                            : null),
+                }
+            }
 
-    const simulatedCompanyProfit = useMemo(() => {
-        return Math.round((Number(metrics.total_net_profit || 0) - simulatedUserCommission) * 100) / 100
-    }, [metrics.total_net_profit, simulatedUserCommission])
+            if (opTotal !== null) {
+                const userComm = opTotal > 0 ? Math.round(Math.round(opTotal * 100) * (commissionPct / 100)) / 100 : 0
+                const remainder = Math.round(Math.round(opTotal * 100) - Math.round(userComm * 100)) / 100
+                const sharePct = opTotal > 0 ? Math.round((remainder / opTotal) * 1000) / 10 : (remainder < 0 ? 0 : 100)
+                return {
+                    baseAmount: opTotal,
+                    userCommission: userComm,
+                    companyProfit: remainder,
+                    companySharePct: sharePct,
+                    comparableSubsetRemainder: remainder,
+                    totalRemainderIsUnknown: false,
+                    baseLabel: 'utilidad operativa estimada (sin base verificada · referencial)',
+                    isReferentialOnly: true,
+                    warning: 'No existe base económica verificada en el periodo; simulación referencial sobre utilidad operativa estimada.',
+                }
+            }
 
-    const simulatedCompanySharePct = useMemo(() => {
-        const netProfit = Number(metrics.total_net_profit || 0)
-        if (netProfit <= 0) return 100
-        return Math.max(0, Math.min(100, Math.round((simulatedCompanyProfit / netProfit) * 1000) / 10))
-    }, [metrics.total_net_profit, simulatedCompanyProfit])
+            return {
+                baseAmount: null,
+                userCommission: null,
+                companyProfit: null,
+                companySharePct: null,
+                comparableSubsetRemainder: null,
+                totalRemainderIsUnknown: true,
+                baseLabel: 'utilidad operativa (desconocida)',
+                isReferentialOnly: true,
+                warning: totalActive > 0 ? 'Ninguna venta activa tiene utilidad operativa calculable.' : null,
+            }
+        }
+
+        if (commissionBase === 'sales') {
+            const userComm = netSales > 0 ? Math.round(Math.round(netSales * 100) * (commissionPct / 100)) / 100 : 0
+            if (totalActive === 0) {
+                return {
+                    baseAmount: 0,
+                    userCommission: 0,
+                    companyProfit: 0,
+                    companySharePct: 100,
+                    comparableSubsetRemainder: 0,
+                    totalRemainderIsUnknown: false,
+                    baseLabel: 'ventas netas activas',
+                    isReferentialOnly: true,
+                    warning: null,
+                }
+            }
+
+            if (opExcluded === 0 && opTotal !== null) {
+                const remainder = Math.round(Math.round(opTotal * 100) - Math.round(userComm * 100)) / 100
+                const sharePct = opTotal > 0 ? Math.round((remainder / opTotal) * 1000) / 10 : (remainder < 0 ? 0 : 100)
+                return {
+                    baseAmount: netSales,
+                    userCommission: userComm,
+                    companyProfit: remainder,
+                    companySharePct: sharePct,
+                    comparableSubsetRemainder: remainder,
+                    totalRemainderIsUnknown: false,
+                    baseLabel: 'ventas netas activas (remanente vs utilidad operativa)',
+                    isReferentialOnly: true,
+                    warning: remainder < 0 ? 'La comisión simulada sobre ventas netas supera la utilidad operativa (remanente negativo).' : null,
+                }
+            }
+
+            const subsetComm = opSalesIncluded > 0 ? Math.round(Math.round(opSalesIncluded * 100) * (commissionPct / 100)) / 100 : 0
+            const comparableRem = opTotal !== null && opIncluded > 0
+                ? Math.round(Math.round(opTotal * 100) - Math.round(subsetComm * 100)) / 100
+                : null
+            return {
+                baseAmount: netSales,
+                userCommission: userComm,
+                companyProfit: null,
+                companySharePct: null,
+                comparableSubsetRemainder: comparableRem,
+                totalRemainderIsUnknown: true,
+                baseLabel: `ventas netas activas (${totalActive} activas · ${opIncluded} con utilidad calculable)`,
+                isReferentialOnly: true,
+                warning: comparableRem !== null
+                    ? `La comisión abarca ${totalActive} ventas activas, pero ${opExcluded} orden(es) no tienen utilidad calculable. Remanente total desconocido (subconjunto comparable: ${formatMoney(comparableRem)}).`
+                    : `La comisión abarca ${totalActive} ventas activas, pero ninguna tiene utilidad operativa calculable. Remanente total desconocido.`,
+            }
+        }
+
+        const cfIncluded = Number(cfCov.included_count || 0)
+        if (netCashflow === null) {
+            return {
+                baseAmount: null,
+                userCommission: null,
+                companyProfit: null,
+                companySharePct: null,
+                comparableSubsetRemainder: null,
+                totalRemainderIsUnknown: true,
+                baseLabel: 'flujo neto estimado (sin datos fiscales)',
+                isReferentialOnly: true,
+                warning: totalActive > 0 ? `Ninguna de las ${totalActive} ventas activas cuenta con información fiscal disponible.` : null,
+            }
+        }
+
+        const userComm = netCashflow > 0 ? Math.round(Math.round(netCashflow * 100) * (commissionPct / 100)) / 100 : 0
+        const remainder = Math.round(Math.round(netCashflow * 100) - Math.round(userComm * 100)) / 100
+        const sharePct = netCashflow > 0 ? Math.round((remainder / netCashflow) * 1000) / 10 : (remainder < 0 ? 0 : 100)
+        return {
+            baseAmount: netCashflow,
+            userCommission: userComm,
+            companyProfit: remainder,
+            companySharePct: sharePct,
+            comparableSubsetRemainder: remainder,
+            totalRemainderIsUnknown: false,
+            baseLabel: cfCov.is_partial ? `flujo neto parcial (${cfIncluded}/${totalActive} pedidos fiscales)` : 'flujo neto estimado',
+            isReferentialOnly: true,
+            warning: cfCov.is_partial
+                ? `Subconjunto fiscal parcial (${cfIncluded} de ${totalActive} ventas activas): no representa el flujo total mensual.`
+                : null,
+        }
+    }, [commissionBase, commissionPct, metrics, eligibleInfo, opCov, cfCov])
+
+    const currentBaseAmount = simulationState.baseAmount
+    const simulatedUserCommission = simulationState.userCommission
+    const simulatedCompanyProfit = simulationState.companyProfit
+    const simulatedCompanySharePct = simulationState.companySharePct
 
     const costBreakdown = useMemo(() => {
         const netSale = Number(metrics.total_sales_net || 0)
@@ -615,21 +766,127 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                     <StatCard
                         title="Utilidad Operativa Est."
                         value={formatMoney(metrics.total_operating_profit_estimated)}
-                        subtitle={`Antes de retenciones SAT · Margen: ${formatPercent(metrics.operating_margin_pct)}`}
-                        badge="Económica Est."
+                        subtitle={`Cobertura: ${opCov.included_count ?? metrics.delivered_orders_count}/${opCov.total_active_count ?? metrics.delivered_orders_count} (${formatPercent(opCov.orders_coverage_pct ?? 100)}) · Margen: ${formatPercent(metrics.operating_margin_pct)}`}
+                        badge={opCov.is_partial ? 'Parcial' : 'Económica Est.'}
                         badgeColor="bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300"
                         accentBorder="border-sky-200/80 dark:border-sky-900/60"
                     />
 
                     <StatCard
-                        title="Flujo Neto Estimado"
+                        title={cfCov.is_partial ? 'Flujo Neto (Subconjunto Fiscal)' : 'Flujo Neto Estimado'}
                         value={formatMoney(metrics.total_net_profit)}
-                        subtitle={`Tras retenciones ML · Margen: ${formatPercent(metrics.profit_margin_pct)} (Sin conciliar)`}
-                        badge="Estimado"
-                        badgeColor="bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
+                        subtitle={
+                            cfCov.is_partial
+                                ? `Solo ${cfCov.included_count}/${cfCov.total_active_count} pedidos con retenciones (${formatPercent(cfCov.orders_coverage_pct)}) · Ut. Op. subconj.: ${formatMoney(cfCov.operating_profit_subset)}`
+                                : `Tras retenciones ML · Margen: ${formatPercent(metrics.profit_margin_pct)} (Sin conciliar)`
+                        }
+                        badge={cfCov.is_partial ? 'Subconjunto Parcial' : 'Estimado'}
+                        badgeColor={cfCov.is_partial ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300' : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'}
                         isHighlight={true}
                         highlightBg="bg-linear-to-br from-emerald-500/10 via-emerald-500/5 to-white dark:from-emerald-950/40 dark:via-emerald-900/10 dark:bg-neutral-900 border-emerald-500/50"
                     />
+                </div>
+
+                {/* INTEGRIDAD FINANCIERA: CUADRE OPERATIVO, COBERTURA FISCAL Y DESGLOSE VERIFICADO VS ESTIMADO (PASO 5.8.1) */}
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                    <div className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-2xs dark:border-neutral-800 dark:bg-neutral-900">
+                        <div className="flex items-center justify-between gap-2">
+                            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                                Cuadre Operativo y Cobertura Fiscal
+                            </h3>
+                            <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600 dark:bg-neutral-800 dark:text-neutral-300">
+                                Universo calculable vs subconjunto fiscal
+                            </span>
+                        </div>
+
+                        <div className="mt-3 space-y-2 text-xs text-slate-600 dark:text-neutral-300">
+                            <div className="flex items-center justify-between">
+                                <span>Utilidad Operativa ({opCov.included_count ?? 0}/{opCov.total_active_count ?? 0} activas · {formatPercent(opCov.sales_coverage_pct ?? 100)} en ventas)</span>
+                                <strong className="text-slate-900 dark:text-white">{formatMoney(metrics.total_operating_profit_estimated)}</strong>
+                            </div>
+                            {opRec.evaluation_status === 'not_evaluable' ? (
+                                <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                                    <strong>Cuadre no evaluable:</strong> ninguna de las {opRec.active_orders_count} venta(s) activa(s) tiene utilidad operativa calculable.
+                                </div>
+                            ) : opRec.has_bridge_difference && (
+                                <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                                    <strong>Puente de cuadre ({formatMoney(opRec.bridge_amount)}):</strong> {opRec.excluded_orders_count} orden(es) activa(s) ({formatMoney(opRec.excluded_sales_net)} en ventas) incluidas en totales brutos pero excluidas de utilidad operativa por bloqueo/datos incompletos. El detalle auditable por pedido está disponible en el CSV exportado.
+                                </div>
+                            )}
+                            <div className="border-t border-slate-100 pt-2 dark:border-neutral-800">
+                                <div className="flex items-center justify-between">
+                                    <span>Utilidad Operativa del subconjunto fiscal ({cfCov.included_count ?? 0} pedidos)</span>
+                                    <strong className="text-slate-900 dark:text-white">{formatMoney(cfCov.operating_profit_subset)}</strong>
+                                </div>
+                                <div className="mt-1 flex items-center justify-between">
+                                    <span>Retenciones del mismo subconjunto (IVA {formatMoney(cfCov.iva_subset)} + ISR {formatMoney(cfCov.isr_subset)})</span>
+                                    <strong className="text-purple-700 dark:text-purple-300">-{formatMoney(cfCov.taxes_subset)}</strong>
+                                </div>
+                                <div className="mt-1 flex items-center justify-between">
+                                    <span>Flujo Neto del subconjunto calculable ({formatPercent(cfCov.orders_coverage_pct ?? 100)} pedidos · {formatPercent(cfCov.sales_coverage_pct ?? 100)} ventas)</span>
+                                    <strong className="text-emerald-700 dark:text-emerald-300">{formatMoney(cfCov.net_cashflow_subset)}</strong>
+                                </div>
+                            </div>
+                            {cfCov.warning && (
+                                <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                                    {cfCov.warning}
+                                </div>
+                            )}
+                        </div>
+                    </div>
+
+                    <div className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-2xs dark:border-neutral-800 dark:bg-neutral-900">
+                        <div className="flex items-center justify-between gap-2">
+                            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                                Ganancias Verificadas vs Estimadas y Base Elegible
+                            </h3>
+                            <span className="rounded-md bg-sky-100 px-2 py-0.5 text-[11px] font-semibold text-sky-700 dark:bg-sky-950 dark:text-sky-300">
+                                Conjuntos disjuntos (sin doble conteo)
+                            </span>
+                        </div>
+
+                        <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
+                            <div className="rounded-xl bg-emerald-50/70 p-2.5 dark:bg-emerald-950/25">
+                                <span className="text-[11px] text-emerald-700 dark:text-emerald-300">Respaldada por cargos reales</span>
+                                <p className="mt-0.5 text-sm font-black text-emerald-900 dark:text-emerald-200">
+                                    {formatMoney(profitBreakdown.operating_profit_verified?.amount ?? 0)}
+                                </p>
+                                <span className="text-[11px] text-emerald-700/80 dark:text-emerald-400">
+                                    {profitBreakdown.operating_profit_verified?.orders_count ?? 0} órdenes verificadas
+                                </span>
+                            </div>
+                            <div className="rounded-xl bg-sky-50/70 p-2.5 dark:bg-sky-950/25">
+                                <span className="text-[11px] text-sky-700 dark:text-sky-300">Solo estimada (sin evidencia completa)</span>
+                                <p className="mt-0.5 text-sm font-black text-sky-900 dark:text-sky-200">
+                                    {formatMoney(profitBreakdown.operating_profit_estimated_only?.amount ?? 0)}
+                                </p>
+                                <span className="text-[11px] text-sky-700/80 dark:text-sky-400">
+                                    {profitBreakdown.operating_profit_estimated_only?.orders_count ?? 0} órdenes estimadas
+                                </span>
+                            </div>
+                            <div className="rounded-xl bg-rose-50/70 p-2.5 dark:bg-rose-950/25">
+                                <span className="text-[11px] text-rose-700 dark:text-rose-300">Pérdidas confirmadas / estimadas</span>
+                                <p className="mt-0.5 text-sm font-black text-rose-900 dark:text-rose-200">
+                                    -{formatMoney(profitBreakdown.confirmed_losses?.amount ?? 0)} / -{formatMoney(profitBreakdown.estimated_losses?.amount ?? 0)}
+                                </p>
+                                <span className="text-[11px] text-rose-700/80 dark:text-rose-400">
+                                    {profitBreakdown.returns_pending_determination?.orders_count ?? 0} dev./canc. pendientes ({formatMoney(profitBreakdown.returns_pending_determination?.gross_amount ?? 0)})
+                                </span>
+                            </div>
+                            <div className="rounded-xl bg-indigo-50/70 p-2.5 dark:bg-indigo-950/25">
+                                <span className="text-[11px] text-indigo-700 dark:text-indigo-300">Base económica neta verificada</span>
+                                <p className="mt-0.5 text-sm font-black text-indigo-900 dark:text-indigo-200">
+                                    {formatMoney(econBase.net_verified_economic_base ?? null)}
+                                </p>
+                                <span className="text-[11px] text-indigo-700/80 dark:text-indigo-400">
+                                    +{formatMoney(econBase.verified_positive_profit ?? 0)} − {formatMoney(econBase.verified_active_losses ?? 0)} act. − {formatMoney(econBase.returns_definitive_losses ?? 0)} dev.
+                                </span>
+                            </div>
+                        </div>
+                        <div className="mt-2 text-[11px] text-slate-500 dark:text-neutral-400">
+                            Devoluciones disjuntas ({retClass.total_cancelled_or_returned_count ?? 0}): {retClass.pending_physical_recovery?.orders_count ?? 0} pend. física · {retClass.pending_financial_resolution?.orders_count ?? 0} pend. financiera · {retClass.cancellations_without_proven_loss?.orders_count ?? 0} canc. sin pérdida · {retClass.resolved_with_definitive_loss?.orders_count ?? 0} res. con pérdida · {retClass.resolved_without_loss?.orders_count ?? 0} res. sin pérdida.
+                        </div>
+                    </div>
                 </div>
 
                 {/* SIMULADOR REFERENCIAL DE COMISIONES */}
@@ -638,18 +895,29 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                         <div>
                             <div className="flex flex-wrap items-center gap-2">
                                 <span className="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-bold text-white uppercase tracking-wider">
-                                    Simulador Referencial · Solo Estimación
+                                    {simulationState.isReferentialOnly ? 'Simulador Referencial · Solo Estimación' : 'Simulador · Base Elegible'}
                                 </span>
                                 <h2 className="text-xl font-black text-slate-900 dark:text-white">
                                     Simulador de Comisiones (Cierres y Pagos Deshabilitados)
                                 </h2>
                             </div>
                             <p className="mt-1 text-xs text-slate-600 dark:text-neutral-400">
-                                Herramienta exploratoria sobre cifras estimadas. No genera cierres mensuales ni autoriza pagos hasta contar con conciliación financiera completa de devoluciones.
+                                Herramienta exploratoria. No fija porcentaje oficial ni autoriza pagos. El remanente se calcula sobre la utilidad del mismo universo de pedidos sin ocultar pérdidas.
                             </p>
                         </div>
 
-                        <div className="flex items-center rounded-xl bg-slate-100 p-1 dark:bg-neutral-800">
+                        <div className="flex flex-wrap items-center rounded-xl bg-slate-100 p-1 dark:bg-neutral-800">
+                            <button
+                                type="button"
+                                onClick={() => setCommissionBase('operating_profit')}
+                                className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                                    commissionBase === 'operating_profit'
+                                        ? 'bg-indigo-600 text-white shadow-2xs'
+                                        : 'text-slate-600 hover:text-slate-900 dark:text-neutral-400 dark:hover:text-white'
+                                }`}
+                            >
+                                Sobre Utilidad Operativa
+                            </button>
                             <button
                                 type="button"
                                 onClick={() => setCommissionBase('profit')}
@@ -674,6 +942,12 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                             </button>
                         </div>
                     </div>
+
+                    {simulationState.warning && (
+                        <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                            {simulationState.warning}
+                        </div>
+                    )}
 
                     <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-12">
                         <div className="space-y-4 lg:col-span-6">
@@ -723,7 +997,7 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                     {formatMoney(simulatedUserCommission)}
                                 </p>
                                 <p className="mt-1 text-xs text-indigo-700/80 dark:text-indigo-400/80">
-                                    Referencia sobre {commissionBase === 'profit' ? 'flujo neto estimado' : 'venta neta'}
+                                    Referencia sobre {simulationState.baseLabel}
                                 </p>
                             </div>
 
