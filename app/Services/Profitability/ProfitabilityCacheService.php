@@ -22,18 +22,18 @@ use Illuminate\Support\Facades\Schema;
  */
 class ProfitabilityCacheService
 {
-    // v3: esquema de resumen ampliado (PASO 5.8.2: base económica neta sin umbral 50%, devoluciones disjuntas y nullables estrictos)
-    private const GLOBAL_VERSION_KEY = 'profitability:v3:global_version';
+    // v4: esquema de resumen actualizado (PASO 5.9.1-D: reconocimiento explícito de raw.static_tags.meli_resale)
+    private const GLOBAL_VERSION_KEY = 'profitability:v4:global_version';
 
-    private const ACCOUNT_VERSION_PREFIX = 'profitability:v3:account_version:';
+    private const ACCOUNT_VERSION_PREFIX = 'profitability:v4:account_version:';
 
-    private const SUMMARY_KEY_PREFIX = 'profitability:v3:summary:';
+    private const SUMMARY_KEY_PREFIX = 'profitability:v4:summary:';
 
     private const STALE_KEY_SUFFIX = ':stale';
 
-    private const LOCK_KEY_PREFIX = 'profitability:v3:lock:';
+    private const LOCK_KEY_PREFIX = 'profitability:v4:lock:';
 
-    private const VERSION_LOCK_KEY = 'profitability:v3:version_lock';
+    private const VERSION_LOCK_KEY = 'profitability:v4:version_lock';
 
     private const MAX_CACHEABLE_ORDER_IDS = 50000;
 
