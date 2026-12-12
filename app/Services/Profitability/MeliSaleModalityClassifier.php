@@ -92,6 +92,7 @@ class MeliSaleModalityClassifier
         ?MeliOrderFinancialReconciliation $reconciliation = null,
         ?float $resolvedGrossSale = null,
         ?array $localPublicationMeta = null,
+        bool $allowStaticTags = true,
     ): array {
         $raw = is_array($order->raw) ? $order->raw : [];
         $shippingRaw = is_array($order->shipping_raw) ? $order->shipping_raw : [];
@@ -106,6 +107,7 @@ class MeliSaleModalityClassifier
 
         $signals = [];
         $explicitSource = null;
+        $hasStaticTagReventa = false;
 
         // 1. Señales explícitas directas de modalidad REVENTA
         $orderTags = $this->normalizeStringList($raw['tags'] ?? []);
@@ -113,6 +115,16 @@ class MeliSaleModalityClassifier
             if (in_array($tag, self::EXPLICIT_REVENTA_TOKENS, true)) {
                 $signals[] = "order_tag:{$tag}";
                 $explicitSource ??= 'api_order_tags';
+            }
+        }
+
+        // PASO 5.9.1-D (P0-01): reconocer raw.static_tags (ej. ["meli_resale"]) como fuente explícita
+        $orderStaticTags = $allowStaticTags ? $this->normalizeStringList($raw['static_tags'] ?? []) : [];
+        foreach ($orderStaticTags as $staticTag) {
+            if (in_array($staticTag, self::EXPLICIT_REVENTA_TOKENS, true)) {
+                $signals[] = "order_static_tag:{$staticTag}";
+                $explicitSource ??= 'api_order_static_tags';
+                $hasStaticTagReventa = true;
             }
         }
 
@@ -181,7 +193,36 @@ class MeliSaleModalityClassifier
                 : 'ml_billing_reconciliation';
         }
 
+        $hasPositiveSaleFee = $this->hasPositiveSaleFee($raw);
+
         if ($explicitSource !== null) {
+            // Señal contradictoria: static_tags indica REVENTA pero la propia orden reporta sale_fee/marketplace_fee positivo
+            // (sin respaldo explícito adicional de Billing/resale_details/tags que confirme Reventa).
+            if (
+                $hasStaticTagReventa
+                && $explicitSource === 'api_order_static_tags'
+                && $hasPositiveSaleFee
+                && ($recMeta['sale_modality'] ?? null) !== self::MODALITY_REVENTA
+            ) {
+                $contradictorySignals = array_values(array_unique(array_merge(
+                    $signals,
+                    ['contradiction:positive_order_sale_fee'],
+                )));
+
+                return $this->buildResult(
+                    modality: self::MODALITY_PENDING_CLASSIFICATION,
+                    confidence: self::CONFIDENCE_AMBIGUOUS,
+                    source: 'contradictory_static_tags_and_positive_sale_fee',
+                    listingPrice: $listingPrice,
+                    orderPaidAmount: $orderPaidAmount,
+                    buyerPaidAmount: $explicitBuyerPaidAmount,
+                    sellerRevenue: $sellerRevenue,
+                    mlBorneCommission: $mlBorneCommission,
+                    mlBorneShipping: $mlBorneShipping,
+                    signals: $contradictorySignals,
+                );
+            }
+
             return $this->buildResult(
                 modality: self::MODALITY_REVENTA,
                 confidence: self::CONFIDENCE_CONFIRMED,
@@ -197,17 +238,17 @@ class MeliSaleModalityClassifier
         }
 
         // 2. Señales combinadas reales de Mercado Libre México (evidencia pedido 2000020071514656):
-        //    - Contexto B2B (tags/context.flows contiene 'b2b')
+        //    - Contexto B2B (tags/static_tags/context.flows contiene 'b2b')
         //    - buying_mode === 'buy_equals_pay'
         //    - Sin comisión positiva al vendedor (sale_fee=null|0 y marketplace_fee=null|0, sin CV positivo en Billing)
         //    - Precio histórico del envío (shipping_raw.order_cost) estrictamente mayor que total_amount
         //    - Corroboración opcional local de publicación (resale_enabled en BD local, sin HTTP)
         $hasBillingCommission = $reconciliation !== null && $reconciliation->commission_net_cents !== null && $reconciliation->commission_net_cents > 0;
-        $hasPositiveSaleFee = $this->hasPositiveSaleFee($raw);
         $hasNullOrZeroFees = ! $hasBillingCommission && ! $hasPositiveSaleFee && $this->hasOrderFeeStructureWithoutPositiveFee($raw);
         $hasExplicitZeroSaleFee = $this->hasExplicitZeroSaleFee($raw);
 
-        $hasB2bTag = $this->hasAnyToken($orderTags, self::B2B_TOKENS);
+        $hasB2bTag = $this->hasAnyToken($orderTags, self::B2B_TOKENS)
+            || $this->hasAnyToken($orderStaticTags, self::B2B_TOKENS);
         $hasB2bFlow = $this->hasAnyToken($contextFlows, self::B2B_TOKENS);
         $hasB2bSignal = $hasB2bTag || $hasB2bFlow;
 
@@ -296,6 +337,7 @@ class MeliSaleModalityClassifier
         if (! $hasBillingCommission && ! $hasPositiveSaleFee) {
             $ambiguousSignals = [];
             $hasAdjacentToken = $this->hasAnyToken($orderTags, self::AMBIGUOUS_RESALE_ADJACENT_TOKENS)
+                || $this->hasAnyToken($orderStaticTags, self::AMBIGUOUS_RESALE_ADJACENT_TOKENS)
                 || $this->hasAnyToken($contextFlows, self::AMBIGUOUS_RESALE_ADJACENT_TOKENS);
 
             if ($hasAdjacentToken) {
