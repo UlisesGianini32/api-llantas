@@ -10,6 +10,9 @@ use App\Services\MeliOrderRemoteFreshnessGuard;
 use App\Services\Profitability\ProfitabilityCacheService;
 use App\Services\Profitability\ProfitabilityService;
 use Carbon\Carbon;
+use Illuminate\Contracts\Cache\Lock;
+use Illuminate\Contracts\Cache\LockProvider;
+use Illuminate\Contracts\Cache\Repository as CacheRepository;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
@@ -20,22 +23,25 @@ use JsonException;
 use Throwable;
 
 /**
- * PASO 5.9.2-B — Reconciliación logística histórica acotada de estados de envío Mercado Libre.
+ * PASO 5.9.2-B / 5.9.2-B.1 — Reconciliación logística histórica acotada de estados de envío ML.
  *
  * Garantías:
- * - Consulta únicamente GET /shipments/{shipping_id}, deduplicado por (meli_account_id, shipping_id).
- * - Modo --dry-run con 0 escrituras BD, 0 invalidación de caché y 0 renovaciones OAuth.
- * - Ejecución real actualiza exclusivamente columnas logísticas (shipping_status, shipping_substatus,
- *   shipping_mode, shipping_logistic_type, shipping_raw, updated_at) vía Query Builder bajo lockForUpdate(),
- *   evitando observadores Eloquent y efectos secundarios de inventario/SYSCOM/conciliación financiera.
- * - Reutiliza MeliOrderRemoteFreshnessGuard para impedir sobrescribir con evidencia más antigua o ambigua.
- * - Preserva metadatos históricos de shipping_raw (incluyendo seller_shipping_cost legado y status_history).
- * - Invalida de forma acotada la caché de Rentabilidad por cuenta afectada únicamente tras commit exitoso.
- * - Detiene inmediatamente ante HTTP 429, 401, 403 o respuestas inconsistentes.
+ * - Usa exclusivamente el token vigente vía MeliAccountApiClient::getReadOnly() tanto en dry-run
+ *   como en ejecución real (0 renovaciones OAuth, 0 mutación de credenciales).
+ * - Exclusión mutua en store seguro fuera de BD (file/array) incluso con CACHE_STORE=database.
+ * - Filtros acumulativos: --account, --channel, --from, --to y --order-ids se aplican conjuntamente.
+ * - Selección realmente acotada por --max de envíos únicos (chunkById con corte temprano, sin N+1).
+ * - Restricción opcional --only-target-status (ej. delivered) verificada antes y bajo lockForUpdate().
+ * - Preservación recursiva de shipping_raw histórico; ante JsonException aborta sin sobrescribir NULL.
+ * - Actualización quirúrgica vía Query Builder (0 observadores Eloquent / 0 efectos secundarios).
+ * - Invalidación acotada de caché de Rentabilidad en finally para toda cuenta ya confirmada en BD.
+ * - Nunca declara completed si faltaron órdenes solicitadas, se agotó presupuesto o hubo interrupción.
  */
 class MeliHistoricalShipmentReconciliationService
 {
     public const STATUS_COMPLETED = 'completed';
+
+    public const STATUS_PARTIAL = 'partial';
 
     public const STATUS_RATE_LIMITED = 'rate_limited';
 
@@ -63,6 +69,24 @@ class MeliHistoricalShipmentReconciliationService
     ) {}
 
     /**
+     * Resuelve un store de caché seguro para locks que nunca escriba en tablas BD (compatible con Plesk).
+     */
+    public function resolveLockStoreName(): string
+    {
+        $default = (string) config('cache.default', 'file');
+        if ($default === 'database') {
+            return 'file';
+        }
+
+        return $default;
+    }
+
+    public function lockStore(): CacheRepository
+    {
+        return Cache::store($this->resolveLockStoreName());
+    }
+
+    /**
      * @param  array{
      *     account_id?: int|string|null,
      *     channel?: string|null,
@@ -72,6 +96,7 @@ class MeliHistoricalShipmentReconciliationService
      *     max?: int|null,
      *     max_http?: int|null,
      *     delay_ms?: int|null,
+     *     only_target_status?: string|null,
      *     dry_run?: bool,
      * }  $options
      * @param  null|callable(array<string, mixed>): void  $onProgress
@@ -101,9 +126,9 @@ class MeliHistoricalShipmentReconciliationService
         $maxShipments = $validated['max'];
         $maxHttp = $validated['max_http'];
         $delayMs = $validated['delay_ms'];
+        $onlyTargetStatus = $validated['only_target_status'];
         $dryRun = $validated['dry_run'];
 
-        // Validar existencia de cuenta cuando se especifica --account
         if ($accountId !== null && ! MeliAccount::query()->whereKey($accountId)->exists()) {
             return $this->buildEmptyResult(
                 runId: $runId,
@@ -114,7 +139,7 @@ class MeliHistoricalShipmentReconciliationService
             );
         }
 
-        // Exclusión mutua: impide superposición entre corrida global y corrida por cuenta
+        // P0-02: Exclusión mutua en store fuera de BD (file/array), compatible con Plesk incluso con CACHE_STORE=database
         $lockTtl = max(120, min(900, (int) ceil(($maxHttp * ($delayMs / 1000)) + ($maxHttp * 5) + 90)));
         $acquiredLocks = $this->acquireRunLocks($accountId, $lockTtl);
         if ($acquiredLocks === null) {
@@ -130,7 +155,9 @@ class MeliHistoricalShipmentReconciliationService
         $stats = [
             'run_id' => $runId,
             'status' => self::STATUS_COMPLETED,
+            'partial' => false,
             'dry_run' => $dryRun,
+            'lock_store' => $this->resolveLockStoreName(),
             'filters' => [
                 'account_id' => $accountId,
                 'channel' => $channel,
@@ -140,10 +167,12 @@ class MeliHistoricalShipmentReconciliationService
                 'max' => $maxShipments,
                 'max_http' => $maxHttp,
                 'delay_ms' => $delayMs,
+                'only_target_status' => $onlyTargetStatus,
             ],
             'orders_selected' => 0,
             'orders_missing_or_out_of_scope' => [],
             'orders_without_shipping_id' => 0,
+            'has_more_candidates' => false,
             'shipments_deduplicated' => 0,
             'shipments_consulted' => 0,
             'http_requests' => 0,
@@ -151,6 +180,8 @@ class MeliHistoricalShipmentReconciliationService
             'orders_updated' => 0,
             'orders_unchanged' => 0,
             'orders_skipped_stale_or_ambiguous' => 0,
+            'orders_skipped_target_status_mismatch' => 0,
+            'orders_skipped_serialization_error' => 0,
             'transitions' => [],
             'affected_account_ids' => [],
             'cache_invalidated_account_ids' => [],
@@ -162,58 +193,75 @@ class MeliHistoricalShipmentReconciliationService
         ];
 
         $affectedAccountMap = [];
+        $cachesFinalized = false;
+
+        $finalizeCachesAndMetrics = function () use (&$stats, &$affectedAccountMap, &$cachesFinalized, $dryRun, $startedAt, $runId): void {
+            if ($cachesFinalized) {
+                return;
+            }
+            $cachesFinalized = true;
+
+            $stats['affected_account_ids'] = array_map('intval', array_keys($affectedAccountMap));
+            if (! $dryRun && $stats['affected_account_ids'] !== []) {
+                foreach ($stats['affected_account_ids'] as $affectedAccountId) {
+                    $this->profitabilityCache->invalidate($affectedAccountId);
+                    $stats['cache_invalidated_account_ids'][] = $affectedAccountId;
+                }
+            }
+
+            $stats['duration_ms'] = (int) round((microtime(true) - $startedAt) * 1000);
+
+            Log::channel('meli_orders')->info('meli:reconcile-historical-shipments resumen', [
+                'run_id' => $runId,
+                'status' => $stats['status'],
+                'partial' => $stats['partial'],
+                'halt_reason' => $stats['halt_reason'],
+                'dry_run' => $dryRun,
+                'orders_selected' => $stats['orders_selected'],
+                'shipments_consulted' => $stats['shipments_consulted'],
+                'http_requests' => $stats['http_requests'],
+                'orders_updated' => $stats['orders_updated'],
+                'orders_would_update' => $stats['orders_would_update'],
+                'orders_unchanged' => $stats['orders_unchanged'],
+                'orders_skipped_stale_or_ambiguous' => $stats['orders_skipped_stale_or_ambiguous'],
+                'orders_skipped_target_status_mismatch' => $stats['orders_skipped_target_status_mismatch'],
+                'orders_skipped_serialization_error' => $stats['orders_skipped_serialization_error'],
+                'cache_invalidated_account_ids' => $stats['cache_invalidated_account_ids'],
+                'duration_ms' => $stats['duration_ms'],
+            ]);
+        };
 
         try {
-            $selection = $this->selectCandidateOrders(
+            // P1-01 + P1-02: Selección acumulativa y realmente acotada por --max de envíos únicos
+            $selection = $this->selectBoundedShipmentGroups(
                 accountId: $accountId,
                 channel: $channel,
                 from: $from,
                 to: $to,
                 orderIds: $orderIds,
+                maxShipments: $maxShipments,
             );
 
+            $shipmentGroups = $selection['groups'];
+            $stats['orders_selected'] = $selection['orders_selected'];
             $stats['orders_missing_or_out_of_scope'] = $selection['missing_order_ids'];
             $stats['orders_without_shipping_id'] = $selection['without_shipping_id'];
+            $stats['has_more_candidates'] = $selection['has_more_candidates'];
+            $stats['shipments_deduplicated'] = count($shipmentGroups);
 
-            /** @var Collection<int, MeliOrder> $orders */
-            $orders = $selection['orders'];
-            $stats['orders_selected'] = $orders->count();
-
-            if ($orders->isEmpty()) {
-                $stats['duration_ms'] = (int) round((microtime(true) - $startedAt) * 1000);
+            if ($shipmentGroups === []) {
+                if ($stats['orders_missing_or_out_of_scope'] !== []) {
+                    $stats['status'] = self::STATUS_PARTIAL;
+                    $stats['partial'] = true;
+                    $stats['halt_reason'] = 'missing_or_out_of_scope_orders';
+                }
+                $finalizeCachesAndMetrics();
 
                 return $stats;
             }
 
-            // Agrupar y deduplicar estrictamente por (meli_account_id, shipping_id)
-            $shipmentGroups = [];
-            foreach ($orders as $order) {
-                $accId = (int) $order->meli_account_id;
-                $shipId = trim((string) $order->shipping_id);
-                if ($accId <= 0 || $shipId === '') {
-                    continue;
-                }
-                $groupKey = $accId.':'.$shipId;
-                if (! isset($shipmentGroups[$groupKey])) {
-                    $shipmentGroups[$groupKey] = [
-                        'account_id' => $accId,
-                        'shipping_id' => $shipId,
-                        'orders' => [],
-                    ];
-                }
-                $shipmentGroups[$groupKey]['orders'][] = $order;
-            }
-
-            // Aplicar tope --max de envíos únicos
-            if (count($shipmentGroups) > $maxShipments) {
-                $shipmentGroups = array_slice($shipmentGroups, 0, $maxShipments, true);
-            }
-
-            $stats['shipments_deduplicated'] = count($shipmentGroups);
-
             $accountIdsNeeded = array_values(array_unique(array_column($shipmentGroups, 'account_id')));
             $accounts = MeliAccount::query()
-                ->with('user')
                 ->whereIn('id', $accountIdsNeeded)
                 ->get()
                 ->keyBy('id');
@@ -230,6 +278,7 @@ class MeliHistoricalShipmentReconciliationService
 
                 if ($stats['http_requests'] >= $maxHttp) {
                     $stats['halted'] = true;
+                    $stats['partial'] = true;
                     $stats['halt_reason'] = 'max_http_budget_reached';
                     $stats['status'] = self::STATUS_BUDGET_REACHED;
                     break;
@@ -239,51 +288,37 @@ class MeliHistoricalShipmentReconciliationService
                 $account = $accounts->get($accId);
                 if (! $account) {
                     $stats['halted'] = true;
+                    $stats['partial'] = $stats['orders_updated'] > 0;
                     $stats['halt_reason'] = 'account_not_found';
                     $stats['status'] = self::STATUS_INCONSISTENT_RESPONSE;
                     $stats['error'] = "Cuenta ML #{$accId} no encontrada para shipping_id={$shippingId}.";
                     break;
                 }
 
+                // P0-01: JAMÁS renovar OAuth (ni en dry-run ni en ejecución real). Detener ante token ausente o expirado.
                 if (! filled($account->access_token)) {
-                    if ($dryRun || ! filled($account->refresh_token)) {
-                        $stats['halted'] = true;
-                        $stats['halt_reason'] = 'missing_access_token';
-                        $stats['status'] = self::STATUS_AUTH_ERROR;
-                        $stats['error'] = "Cuenta ML #{$accId} sin access_token disponible"
-                            .($dryRun ? ' (dry-run no renueva tokens OAuth).' : '.');
-                        break;
-                    }
+                    $stats['halted'] = true;
+                    $stats['partial'] = $stats['orders_updated'] > 0;
+                    $stats['halt_reason'] = 'missing_access_token';
+                    $stats['status'] = self::STATUS_AUTH_ERROR;
+                    $stats['error'] = "Cuenta ML #{$accId} sin access_token disponible (este comando no renueva credenciales OAuth).";
+                    break;
+                }
 
-                    try {
-                        $this->apiClient->ensureFreshAccessToken($account);
-                    } catch (Throwable $e) {
-                        $stats['halted'] = true;
-                        $stats['halt_reason'] = 'oauth_refresh_failed';
-                        $stats['status'] = self::STATUS_AUTH_ERROR;
-                        $stats['error'] = $this->apiClient->sanitizeMessage($e->getMessage());
-                        break;
-                    }
-                } elseif (! $dryRun
-                    && $account->expires_at !== null
-                    && $account->expires_at->lessThanOrEqualTo(now()->addMinutes(5))
-                    && filled($account->refresh_token)) {
-                    try {
-                        $this->apiClient->ensureFreshAccessToken($account);
-                    } catch (Throwable $e) {
-                        $stats['halted'] = true;
-                        $stats['halt_reason'] = 'oauth_refresh_failed';
-                        $stats['status'] = self::STATUS_AUTH_ERROR;
-                        $stats['error'] = $this->apiClient->sanitizeMessage($e->getMessage());
-                        break;
-                    }
+                if ($account->expires_at !== null && $account->expires_at->lessThanOrEqualTo(now())) {
+                    $stats['halted'] = true;
+                    $stats['partial'] = $stats['orders_updated'] > 0;
+                    $stats['halt_reason'] = 'expired_access_token';
+                    $stats['status'] = self::STATUS_AUTH_ERROR;
+                    $stats['error'] = "Cuenta ML #{$accId} tiene access_token expirado ({$account->expires_at->toIso8601String()}); se detiene sin renovar OAuth.";
+                    break;
                 }
 
                 if ($stats['http_requests'] > 0 && $delayMs > 0) {
                     usleep($delayMs * 1000);
                 }
 
-                // Consulta única acotada a GET /shipments/{shipping_id} sin reintentos ocultos ni auto-refresh
+                // P0-01: Consulta exclusiva vía getReadOnly() con maxAttempts=1 (1 solicitud HTTP real, 0 refresh OAuth)
                 $stats['http_requests']++;
                 try {
                     $response = $this->apiClient->getReadOnly(
@@ -295,6 +330,7 @@ class MeliHistoricalShipmentReconciliationService
                 } catch (MeliApiRequestException $apiException) {
                     $httpStatus = $apiException->httpStatus();
                     $stats['halted'] = true;
+                    $stats['partial'] = $stats['orders_updated'] > 0;
                     $stats['error'] = $this->apiClient->sanitizeMessage($apiException->getMessage());
 
                     if ($httpStatus === 429) {
@@ -314,15 +350,22 @@ class MeliHistoricalShipmentReconciliationService
                         'shipping_id' => $shippingId,
                         'http_status' => $httpStatus,
                         'status' => $stats['status'],
+                        'orders_updated_before_halt' => $stats['orders_updated'],
                         'error' => $stats['error'],
                     ]);
+                    break;
+                } catch (Throwable $unexpectedHttpException) {
+                    $stats['halted'] = true;
+                    $stats['partial'] = $stats['orders_updated'] > 0;
+                    $stats['halt_reason'] = 'unexpected_http_exception';
+                    $stats['status'] = self::STATUS_HTTP_ERROR;
+                    $stats['error'] = $this->apiClient->sanitizeMessage($unexpectedHttpException->getMessage());
                     break;
                 }
 
                 $stats['shipments_consulted']++;
                 $shipment = $response->json();
 
-                // Validar consistencia estricta de la respuesta remota antes de cualquier acción
                 $consistencyError = $this->validateShipmentPayloadConsistency(
                     shipment: $shipment,
                     expectedShippingId: $shippingId,
@@ -332,6 +375,7 @@ class MeliHistoricalShipmentReconciliationService
 
                 if ($consistencyError !== null) {
                     $stats['halted'] = true;
+                    $stats['partial'] = $stats['orders_updated'] > 0;
                     $stats['halt_reason'] = 'inconsistent_shipment_payload';
                     $stats['status'] = self::STATUS_INCONSISTENT_RESPONSE;
                     $stats['error'] = $consistencyError;
@@ -340,19 +384,30 @@ class MeliHistoricalShipmentReconciliationService
                         'run_id' => $runId,
                         'meli_account_id' => $accId,
                         'shipping_id' => $shippingId,
+                        'orders_updated_before_halt' => $stats['orders_updated'],
                         'error' => $consistencyError,
                     ]);
                     break;
                 }
 
                 /** @var array<string, mixed> $shipment */
-                $groupResult = $this->processShipmentGroup(
-                    accountId: $accId,
-                    shippingId: $shippingId,
-                    shipment: $shipment,
-                    selectedOrderIds: array_map(static fn (MeliOrder $o): int => (int) $o->id, $groupOrders),
-                    dryRun: $dryRun,
-                );
+                try {
+                    $groupResult = $this->processShipmentGroup(
+                        accountId: $accId,
+                        shippingId: $shippingId,
+                        shipment: $shipment,
+                        selectedOrderIds: array_map(static fn (MeliOrder $o): int => (int) $o->id, $groupOrders),
+                        onlyTargetStatus: $onlyTargetStatus,
+                        dryRun: $dryRun,
+                    );
+                } catch (Throwable $processingException) {
+                    $stats['halted'] = true;
+                    $stats['partial'] = $stats['orders_updated'] > 0;
+                    $stats['halt_reason'] = 'processing_exception';
+                    $stats['status'] = self::STATUS_PARTIAL;
+                    $stats['error'] = $this->apiClient->sanitizeMessage($processingException->getMessage());
+                    break;
+                }
 
                 foreach ($groupResult['items'] as $item) {
                     $item['progress_index'] = $groupIndex;
@@ -366,6 +421,8 @@ class MeliHistoricalShipmentReconciliationService
                         'would_update' => $this->recordTransition($stats, 'orders_would_update', $transitionKey),
                         'unchanged' => $stats['orders_unchanged']++,
                         'skipped_stale_or_ambiguous' => $stats['orders_skipped_stale_or_ambiguous']++,
+                        'skipped_target_status_mismatch' => $stats['orders_skipped_target_status_mismatch']++,
+                        'skipped_serialization_error' => $stats['orders_skipped_serialization_error']++,
                         default => null,
                     };
 
@@ -379,42 +436,36 @@ class MeliHistoricalShipmentReconciliationService
                 }
             }
 
-            $stats['affected_account_ids'] = array_map('intval', array_keys($affectedAccountMap));
-
-            // Invalidación acotada de caché de Rentabilidad únicamente tras commits reales
-            if (! $dryRun && $stats['affected_account_ids'] !== []) {
-                foreach ($stats['affected_account_ids'] as $affectedAccountId) {
-                    $this->profitabilityCache->invalidate($affectedAccountId);
-                    $stats['cache_invalidated_account_ids'][] = $affectedAccountId;
+            // P1-03: Nunca declarar completed si faltaron órdenes solicitadas, se truncó por --max o hubo errores de serialización
+            if ($stats['status'] === self::STATUS_COMPLETED) {
+                if ($stats['orders_missing_or_out_of_scope'] !== []) {
+                    $stats['status'] = self::STATUS_PARTIAL;
+                    $stats['partial'] = true;
+                    $stats['halt_reason'] = 'missing_or_out_of_scope_orders';
+                } elseif ($stats['has_more_candidates']) {
+                    $stats['status'] = self::STATUS_PARTIAL;
+                    $stats['partial'] = true;
+                    $stats['halt_reason'] = 'max_shipments_limit_reached';
+                } elseif ($stats['orders_skipped_serialization_error'] > 0) {
+                    $stats['status'] = self::STATUS_PARTIAL;
+                    $stats['partial'] = true;
+                    $stats['halt_reason'] = 'serialization_error_skipped';
                 }
             }
 
-            $stats['duration_ms'] = (int) round((microtime(true) - $startedAt) * 1000);
-
-            Log::channel('meli_orders')->info('meli:reconcile-historical-shipments resumen', [
-                'run_id' => $runId,
-                'status' => $stats['status'],
-                'dry_run' => $dryRun,
-                'orders_selected' => $stats['orders_selected'],
-                'shipments_consulted' => $stats['shipments_consulted'],
-                'http_requests' => $stats['http_requests'],
-                'orders_updated' => $stats['orders_updated'],
-                'orders_would_update' => $stats['orders_would_update'],
-                'orders_unchanged' => $stats['orders_unchanged'],
-                'orders_skipped_stale_or_ambiguous' => $stats['orders_skipped_stale_or_ambiguous'],
-                'cache_invalidated_account_ids' => $stats['cache_invalidated_account_ids'],
-                'duration_ms' => $stats['duration_ms'],
-            ]);
+            $finalizeCachesAndMetrics();
 
             return $stats;
         } finally {
+            // P1-03: Garantizar invalidación de cuentas ya confirmadas incluso ante excepciones no capturadas
+            $finalizeCachesAndMetrics();
             $this->releaseRunLocks($acquiredLocks);
         }
     }
 
     /**
-     * Evalúa y (si !$dryRun) persiste exclusivamente los campos logísticos de todas las órdenes
-     * del mismo (meli_account_id, shipping_id) bajo lockForUpdate() sin disparar eventos Eloquent.
+     * Evalúa y (si !$dryRun) persiste exclusivamente los campos logísticos de las órdenes seleccionadas
+     * bajo lockForUpdate() sin disparar observadores Eloquent.
      *
      * @param  array<string, mixed>  $shipment
      * @param  list<int>  $selectedOrderIds
@@ -425,6 +476,7 @@ class MeliHistoricalShipmentReconciliationService
         string $shippingId,
         array $shipment,
         array $selectedOrderIds,
+        ?string $onlyTargetStatus,
         bool $dryRun,
     ): array {
         $incomingStatus = $this->stringOrNull(data_get($shipment, 'status'));
@@ -444,10 +496,34 @@ class MeliHistoricalShipmentReconciliationService
             $incomingMode,
             $incomingLogisticType,
             $remoteShipmentId,
+            $onlyTargetStatus,
             $dryRun,
         ): array {
             $localStatus = $this->stringOrNull($existing->shipping_status);
             $localSubstatus = $this->stringOrNull($existing->shipping_substatus);
+
+            // Re-verificar identidad bajo lockForUpdate
+            if ((int) $existing->meli_account_id !== $accountId || trim((string) $existing->shipping_id) !== $shippingId) {
+                return [
+                    'updated' => false,
+                    'item' => $this->buildItemReport(
+                        $existing, $accountId, $shippingId, $localStatus, $localSubstatus,
+                        $incomingStatus, $incomingSubstatus, 'skipped_stale_or_ambiguous', 'locked_identity_mismatch', null, null
+                    ),
+                ];
+            }
+
+            // P0-04: Si se especificó --only-target-status, validar coincidencia exacta del estado remoto antes de cualquier escritura
+            if ($onlyTargetStatus !== null && strtolower((string) $incomingStatus) !== $onlyTargetStatus) {
+                return [
+                    'updated' => false,
+                    'item' => $this->buildItemReport(
+                        $existing, $accountId, $shippingId, $localStatus, $localSubstatus,
+                        $incomingStatus, $incomingSubstatus, 'skipped_target_status_mismatch',
+                        "remote_status_not_matching_target:{$onlyTargetStatus}", null, null
+                    ),
+                ];
+            }
 
             $freshness = $this->freshnessGuard->evaluateShipmentUpdate(
                 existing: $existing,
@@ -460,21 +536,11 @@ class MeliHistoricalShipmentReconciliationService
             if (! $freshness['accept']) {
                 return [
                     'updated' => false,
-                    'item' => [
-                        'meli_order_id' => (int) $existing->id,
-                        'account_id' => $accountId,
-                        'order_id' => (string) $existing->order_id,
-                        'shipping_id' => $shippingId,
-                        'pack_id' => $this->stringOrNull($existing->pack_id),
-                        'local_status' => $localStatus,
-                        'local_substatus' => $localSubstatus,
-                        'remote_status' => $incomingStatus,
-                        'remote_substatus' => $incomingSubstatus,
-                        'action' => 'skipped_stale_or_ambiguous',
-                        'reason' => $freshness['reason'],
-                        'stored_timestamp_utc' => $freshness['stored_timestamp_utc'],
-                        'incoming_timestamp_utc' => $freshness['incoming_timestamp_utc'],
-                    ],
+                    'item' => $this->buildItemReport(
+                        $existing, $accountId, $shippingId, $localStatus, $localSubstatus,
+                        $incomingStatus, $incomingSubstatus, 'skipped_stale_or_ambiguous',
+                        $freshness['reason'], $freshness['stored_timestamp_utc'], $freshness['incoming_timestamp_utc']
+                    ),
                 ];
             }
 
@@ -495,52 +561,47 @@ class MeliHistoricalShipmentReconciliationService
             if (! $changed) {
                 return [
                     'updated' => false,
-                    'item' => [
-                        'meli_order_id' => (int) $existing->id,
-                        'account_id' => $accountId,
-                        'order_id' => (string) $existing->order_id,
-                        'shipping_id' => $shippingId,
-                        'pack_id' => $this->stringOrNull($existing->pack_id),
-                        'local_status' => $localStatus,
-                        'local_substatus' => $localSubstatus,
-                        'remote_status' => $incomingStatus,
-                        'remote_substatus' => $incomingSubstatus,
-                        'action' => 'unchanged',
-                        'reason' => 'already_up_to_date',
-                        'stored_timestamp_utc' => $freshness['stored_timestamp_utc'],
-                        'incoming_timestamp_utc' => $freshness['incoming_timestamp_utc'],
-                    ],
+                    'item' => $this->buildItemReport(
+                        $existing, $accountId, $shippingId, $localStatus, $localSubstatus,
+                        $incomingStatus, $incomingSubstatus, 'unchanged',
+                        'already_up_to_date', $freshness['stored_timestamp_utc'], $freshness['incoming_timestamp_utc']
+                    ),
+                ];
+            }
+
+            // P0-03: Serializar y validar ANTES de escribir; ante JsonException abortar actualización sin escribir NULL
+            try {
+                $encodedRaw = $this->encodeShippingRaw($mergedShippingRaw);
+            } catch (JsonException $jsonException) {
+                Log::channel('meli_orders')->error('meli:reconcile-historical-shipments abortó actualización por JsonException en shipping_raw', [
+                    'meli_order_id' => $existing->id,
+                    'order_id' => $existing->order_id,
+                    'meli_account_id' => $accountId,
+                    'shipping_id' => $shippingId,
+                    'error' => $jsonException->getMessage(),
+                ]);
+
+                return [
+                    'updated' => false,
+                    'item' => $this->buildItemReport(
+                        $existing, $accountId, $shippingId, $localStatus, $localSubstatus,
+                        $incomingStatus, $incomingSubstatus, 'skipped_serialization_error',
+                        'shipping_raw_json_encode_failed', $freshness['stored_timestamp_utc'], $freshness['incoming_timestamp_utc']
+                    ),
                 ];
             }
 
             if ($dryRun) {
                 return [
                     'updated' => false,
-                    'item' => [
-                        'meli_order_id' => (int) $existing->id,
-                        'account_id' => $accountId,
-                        'order_id' => (string) $existing->order_id,
-                        'shipping_id' => $shippingId,
-                        'pack_id' => $this->stringOrNull($existing->pack_id),
-                        'local_status' => $localStatus,
-                        'local_substatus' => $localSubstatus,
-                        'remote_status' => $incomingStatus,
-                        'remote_substatus' => $incomingSubstatus,
-                        'action' => 'would_update',
-                        'reason' => $freshness['reason'],
-                        'stored_timestamp_utc' => $freshness['stored_timestamp_utc'],
-                        'incoming_timestamp_utc' => $freshness['incoming_timestamp_utc'],
-                    ],
+                    'item' => $this->buildItemReport(
+                        $existing, $accountId, $shippingId, $localStatus, $localSubstatus,
+                        $incomingStatus, $incomingSubstatus, 'would_update',
+                        $freshness['reason'], $freshness['stored_timestamp_utc'], $freshness['incoming_timestamp_utc']
+                    ),
                 ];
             }
 
-            try {
-                $encodedRaw = json_encode($mergedShippingRaw, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
-            } catch (JsonException) {
-                $encodedRaw = null;
-            }
-
-            // Actualización quirúrgica exclusiva de campos logísticos vía Query Builder (0 observadores Eloquent)
             $updateRow = [
                 'shipping_status' => $incomingStatus,
                 'shipping_substatus' => $incomingSubstatus,
@@ -558,21 +619,11 @@ class MeliHistoricalShipmentReconciliationService
 
             return [
                 'updated' => $affected > 0,
-                'item' => [
-                    'meli_order_id' => (int) $existing->id,
-                    'account_id' => $accountId,
-                    'order_id' => (string) $existing->order_id,
-                    'shipping_id' => $shippingId,
-                    'pack_id' => $this->stringOrNull($existing->pack_id),
-                    'local_status' => $localStatus,
-                    'local_substatus' => $localSubstatus,
-                    'remote_status' => $incomingStatus,
-                    'remote_substatus' => $incomingSubstatus,
-                    'action' => $affected > 0 ? 'updated' : 'unchanged',
-                    'reason' => $freshness['reason'],
-                    'stored_timestamp_utc' => $freshness['stored_timestamp_utc'],
-                    'incoming_timestamp_utc' => $freshness['incoming_timestamp_utc'],
-                ],
+                'item' => $this->buildItemReport(
+                    $existing, $accountId, $shippingId, $localStatus, $localSubstatus,
+                    $incomingStatus, $incomingSubstatus, $affected > 0 ? 'updated' : 'unchanged',
+                    $freshness['reason'], $freshness['stored_timestamp_utc'], $freshness['incoming_timestamp_utc']
+                ),
             ];
         };
 
@@ -586,8 +637,7 @@ class MeliHistoricalShipmentReconciliationService
 
             $items = [];
             foreach ($orders as $order) {
-                $res = $evaluateOrder($order);
-                $items[] = $res['item'];
+                $items[] = $evaluateOrder($order)['item'];
             }
 
             return ['updated_rows' => 0, 'items' => $items];
@@ -618,12 +668,49 @@ class MeliHistoricalShipmentReconciliationService
     }
 
     /**
-     * Valida la integridad de la respuesta GET /shipments/{id}:
-     * - Debe ser arreglo JSON con `id` exacto al `shipping_id` solicitado.
-     * - Debe incluir `status` no vacío.
-     * - Si incluye `sender_id`, debe coincidir con `meli_accounts.meli_user_id`.
-     * - Si es un envío de orden única sin `pack_id` e incluye `order_id`, debe coincidir con la orden local.
+     * @param  array<string, mixed>  $payload
      *
+     * @throws JsonException
+     */
+    protected function encodeShippingRaw(array $payload): string
+    {
+        return json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function buildItemReport(
+        MeliOrder $existing,
+        int $accountId,
+        string $shippingId,
+        ?string $localStatus,
+        ?string $localSubstatus,
+        ?string $remoteStatus,
+        ?string $remoteSubstatus,
+        string $action,
+        string $reason,
+        ?string $storedTs,
+        ?string $incomingTs,
+    ): array {
+        return [
+            'meli_order_id' => (int) $existing->id,
+            'account_id' => $accountId,
+            'order_id' => (string) $existing->order_id,
+            'shipping_id' => $shippingId,
+            'pack_id' => $this->stringOrNull($existing->pack_id),
+            'local_status' => $localStatus,
+            'local_substatus' => $localSubstatus,
+            'remote_status' => $remoteStatus,
+            'remote_substatus' => $remoteSubstatus,
+            'action' => $action,
+            'reason' => $reason,
+            'stored_timestamp_utc' => $storedTs,
+            'incoming_timestamp_utc' => $incomingTs,
+        ];
+    }
+
+    /**
      * @param  list<MeliOrder>  $groupOrders
      */
     private function validateShipmentPayloadConsistency(
@@ -666,8 +753,9 @@ class MeliHistoricalShipmentReconciliationService
     }
 
     /**
-     * Conserva metadatos históricos de `shipping_raw` (como `seller_shipping_cost` legado,
-     * claves históricas no presentes en la respuesta y hitos previos de `status_history`).
+     * P0-03: Conserva metadatos históricos financieros y logísticos de `shipping_raw`, incluyendo
+     * objetos anidados (status_history, shipping_option, cost_components, etc.) cuando la respuesta
+     * entrante es parcial, y preserva `seller_shipping_cost` legado.
      *
      * @param  array<string, mixed>  $incoming
      * @return array<string, mixed>
@@ -675,29 +763,36 @@ class MeliHistoricalShipmentReconciliationService
     private function mergePreservingHistoricalShippingRaw(mixed $existingRaw, array $incoming): array
     {
         $existing = is_array($existingRaw) ? $existingRaw : [];
-        $merged = array_replace($existing, $incoming);
+        $merged = $this->mergeAssociativePreservingHistorical($existing, $incoming);
 
-        // Combinar status_history preservando fechas históricas que pudieran haberse omitido
-        if (isset($existing['status_history']) && is_array($existing['status_history'])) {
-            $incomingHistory = isset($incoming['status_history']) && is_array($incoming['status_history'])
-                ? $incoming['status_history']
-                : [];
-            $mergedHistory = $existing['status_history'];
-            foreach ($incomingHistory as $k => $v) {
-                if ($v !== null && $v !== '') {
-                    $mergedHistory[$k] = $v;
-                } elseif (! array_key_exists($k, $mergedHistory)) {
-                    $mergedHistory[$k] = $v;
-                }
-            }
-            $merged['status_history'] = $mergedHistory;
-        }
-
-        // Preservar seller_shipping_cost legado cuando la respuesta no trae uno numérico
         if (array_key_exists('seller_shipping_cost', $existing)
             && is_numeric($existing['seller_shipping_cost'])
             && (! array_key_exists('seller_shipping_cost', $incoming) || ! is_numeric($incoming['seller_shipping_cost']))) {
             $merged['seller_shipping_cost'] = round((float) $existing['seller_shipping_cost'], 2);
+        }
+
+        return $merged;
+    }
+
+    /**
+     * @param  array<mixed>  $existing
+     * @param  array<mixed>  $incoming
+     * @return array<mixed>
+     */
+    private function mergeAssociativePreservingHistorical(array $existing, array $incoming): array
+    {
+        $merged = $existing;
+
+        foreach ($incoming as $key => $value) {
+            if (is_array($value) && isset($merged[$key]) && is_array($merged[$key])
+                && ! array_is_list($value) && ! array_is_list($merged[$key])) {
+                $merged[$key] = $this->mergeAssociativePreservingHistorical($merged[$key], $value);
+            } elseif ($value === null && array_key_exists($key, $merged) && $key !== 'substatus') {
+                // Conservar valores históricos anidados no nulos si una respuesta parcial trae null (salvo substatus, que ML pone en null al entregar)
+                continue;
+            } else {
+                $merged[$key] = $value;
+            }
         }
 
         return $merged;
@@ -733,81 +828,153 @@ class MeliHistoricalShipmentReconciliationService
     }
 
     /**
-     * Selecciona órdenes candidatas respetando cuenta, canal canónico, rango de fechas en zona horaria
-     * contable (America/Hermosillo) y lista explícita --order-ids.
+     * P1-01 + P1-02: Selección acumulativa (account + channel + from + to + order_ids)
+     * y realmente acotada mediante chunkById con corte temprano al alcanzar $maxShipments envíos únicos.
+     * Sin cargar miles de modelos en memoria y sin consultas N+1.
      *
      * @param  list<string>  $orderIds
-     * @return array{orders: Collection<int, MeliOrder>, missing_order_ids: list<string>, without_shipping_id: int}
+     * @return array{
+     *     groups: array<string, array{account_id: int, shipping_id: string, orders: list<MeliOrder>}>,
+     *     orders_selected: int,
+     *     missing_order_ids: list<string>,
+     *     without_shipping_id: int,
+     *     has_more_candidates: bool
+     * }
      */
-    private function selectCandidateOrders(
+    private function selectBoundedShipmentGroups(
         ?int $accountId,
         string $channel,
         ?string $from,
         ?string $to,
         array $orderIds,
+        int $maxShipments,
     ): array {
-        $query = MeliOrder::query()
+        $baseQuery = MeliOrder::query()
             ->with(['items'])
             ->whereNotNull('meli_account_id')
             ->whereNotNull('order_id');
 
         if ($accountId !== null) {
-            $query->where('meli_account_id', $accountId);
+            $baseQuery->where('meli_account_id', $accountId);
+        }
+
+        // P1-01: Aplicar --from y --to SIEMPRE cuando estén presentes (acumulativos incluso con --order-ids)
+        $tz = (string) config('profitability.accounting_timezone', 'America/Hermosillo');
+        $appTz = (string) config('app.timezone', 'UTC');
+
+        if ($from !== null) {
+            $start = Carbon::createFromFormat('Y-m-d', $from, $tz)->startOfDay()->setTimezone($appTz);
+            $baseQuery->where('created_at', '>=', $start);
+        }
+        if ($to !== null) {
+            $end = Carbon::createFromFormat('Y-m-d', $to, $tz)->endOfDay()->setTimezone($appTz);
+            $baseQuery->where('created_at', '<=', $end);
         }
 
         if ($orderIds !== []) {
-            $query->whereIn('order_id', $orderIds);
+            $baseQuery->whereIn('order_id', $orderIds);
         } else {
-            // Sin --order-ids explícitos: enfocarse en órdenes pagadas con estado logístico aún no final
-            $query->whereIn('status', ['paid', 'PAID', 'Paid'])
+            $baseQuery->whereIn('status', ['paid', 'PAID', 'Paid'])
                 ->where(function (Builder $q): void {
                     $q->whereNull('shipping_status')
                         ->orWhere('shipping_status', '')
                         ->orWhereNotIn('shipping_status', ['delivered', 'DELIVERED', 'cancelled', 'CANCELLED']);
                 });
-
-            $tz = (string) config('profitability.accounting_timezone', 'America/Hermosillo');
-            $appTz = (string) config('app.timezone', 'UTC');
-
-            if ($from !== null) {
-                $start = Carbon::createFromFormat('Y-m-d', $from, $tz)->startOfDay()->setTimezone($appTz);
-                $query->where('created_at', '>=', $start);
-            }
-            if ($to !== null) {
-                $end = Carbon::createFromFormat('Y-m-d', $to, $tz)->endOfDay()->setTimezone($appTz);
-                $query->where('created_at', '<=', $end);
-            }
         }
 
-        $selected = collect();
+        $groups = [];
         $foundOrderIds = [];
+        $selectedOrderRowIds = [];
         $withoutShippingId = 0;
+        $hasMoreCandidates = false;
+        $chunkSize = max(25, min(100, $maxShipments * 2));
 
-        $query->orderBy('meli_account_id')->orderBy('id')->chunk(200, function (Collection $chunk) use (
+        $baseQuery->chunkById($chunkSize, function (Collection $chunk) use (
             $channel,
-            &$selected,
+            $maxShipments,
+            &$groups,
             &$foundOrderIds,
+            &$selectedOrderRowIds,
             &$withoutShippingId,
-        ): void {
+            &$hasMoreCandidates,
+        ): bool {
             foreach ($chunk as $order) {
                 if ($channel !== 'all' && $this->profitabilityService->resolveOrderChannel($order) !== $channel) {
                     continue;
                 }
 
-                $foundOrderIds[(string) $order->order_id] = true;
+                $accId = (int) $order->meli_account_id;
+                $shipId = trim((string) ($order->shipping_id ?? ''));
 
-                if (trim((string) ($order->shipping_id ?? '')) === '') {
+                if ($shipId === '') {
+                    $foundOrderIds[(string) $order->order_id] = true;
                     $withoutShippingId++;
 
                     continue;
                 }
 
-                $selected->push($order);
+                $groupKey = $accId.':'.$shipId;
+                if (! isset($groups[$groupKey])) {
+                    if (count($groups) >= $maxShipments) {
+                        $hasMoreCandidates = true;
+
+                        return false;
+                    }
+                    $groups[$groupKey] = [
+                        'account_id' => $accId,
+                        'shipping_id' => $shipId,
+                        'orders' => [],
+                    ];
+                }
+
+                $groups[$groupKey]['orders'][] = $order;
+                $foundOrderIds[(string) $order->order_id] = true;
+                $selectedOrderRowIds[(int) $order->id] = true;
             }
+
+            return true;
         });
 
-        // Si se pasaron --order-ids explícitos, también incluir hermanos de pack del mismo (account_id, shipping_id)
-        // únicamente cuando no se especificó un conjunto restrictivo de order_ids, para respetar exclusiones explícitas.
+        // Si hubo corte temprano por --max, completar en 1 sola consulta acotada cualquier hermano de pack
+        // perteneciente a los grupos YA aceptados y dentro del mismo alcance autorizado (sin N+1).
+        if ($hasMoreCandidates && $groups !== [] && $orderIds === []) {
+            $siblingsQuery = MeliOrder::query()
+                ->with(['items'])
+                ->whereNotNull('meli_account_id')
+                ->whereIn('status', ['paid', 'PAID', 'Paid'])
+                ->where(function (Builder $sub) use ($groups): void {
+                    foreach ($groups as $g) {
+                        $sub->orWhere(static function (Builder $pair) use ($g): void {
+                            $pair->where('meli_account_id', $g['account_id'])
+                                ->where('shipping_id', $g['shipping_id']);
+                        });
+                    }
+                });
+
+            if ($from !== null) {
+                $start = Carbon::createFromFormat('Y-m-d', $from, $tz)->startOfDay()->setTimezone($appTz);
+                $siblingsQuery->where('created_at', '>=', $start);
+            }
+            if ($to !== null) {
+                $end = Carbon::createFromFormat('Y-m-d', $to, $tz)->endOfDay()->setTimezone($appTz);
+                $siblingsQuery->where('created_at', '<=', $end);
+            }
+
+            foreach ($siblingsQuery->orderBy('id')->get() as $sibling) {
+                if (isset($selectedOrderRowIds[(int) $sibling->id])) {
+                    continue;
+                }
+                if ($channel !== 'all' && $this->profitabilityService->resolveOrderChannel($sibling) !== $channel) {
+                    continue;
+                }
+                $key = (int) $sibling->meli_account_id.':'.trim((string) $sibling->shipping_id);
+                if (isset($groups[$key])) {
+                    $groups[$key]['orders'][] = $sibling;
+                    $selectedOrderRowIds[(int) $sibling->id] = true;
+                }
+            }
+        }
+
         $missingOrderIds = [];
         if ($orderIds !== []) {
             foreach ($orderIds as $requestedOrderId) {
@@ -818,9 +985,11 @@ class MeliHistoricalShipmentReconciliationService
         }
 
         return [
-            'orders' => $selected,
+            'groups' => $groups,
+            'orders_selected' => count($selectedOrderRowIds),
             'missing_order_ids' => $missingOrderIds,
             'without_shipping_id' => $withoutShippingId,
+            'has_more_candidates' => $hasMoreCandidates,
         ];
     }
 
@@ -858,6 +1027,16 @@ class MeliHistoricalShipmentReconciliationService
         }
         if ($from !== null && $to !== null && $from > $to) {
             return ['ok' => false, 'error' => 'El parámetro --from no puede ser mayor que --to.'];
+        }
+
+        $onlyTargetStatus = null;
+        $rawTarget = $options['only_target_status'] ?? null;
+        if ($rawTarget !== null && trim((string) $rawTarget) !== '') {
+            $normalizedTarget = strtolower(trim((string) $rawTarget));
+            if (preg_match('/^[a-z0-9_]+$/', $normalizedTarget) !== 1) {
+                return ['ok' => false, 'error' => 'El parámetro --only-target-status debe ser un estado logístico válido (ej. delivered).'];
+            }
+            $onlyTargetStatus = $normalizedTarget;
         }
 
         $orderIds = [];
@@ -913,6 +1092,7 @@ class MeliHistoricalShipmentReconciliationService
             'max' => $max,
             'max_http' => $maxHttp,
             'delay_ms' => $delayMs,
+            'only_target_status' => $onlyTargetStatus,
             'dry_run' => (bool) ($options['dry_run'] ?? false),
         ];
     }
@@ -927,16 +1107,24 @@ class MeliHistoricalShipmentReconciliationService
     }
 
     /**
-     * Adquiere exclusión mutua coherente entre corridas globales y por cuenta.
+     * P0-02: Adquiere exclusión mutua en store fuera de BD (file/array) sin tocar cache_locks.
      *
-     * @return list<\Illuminate\Contracts\Cache\Lock>|null
+     * @return list<Lock>|null
      */
     private function acquireRunLocks(?int $accountId, int $ttlSeconds): ?array
     {
+        $rawStore = $this->lockStore()->getStore();
+        if (! ($rawStore instanceof LockProvider)) {
+            $rawStore = Cache::store('file')->getStore();
+        }
+        if (! ($rawStore instanceof LockProvider)) {
+            return [];
+        }
+
         $acquired = [];
 
         if ($accountId === null) {
-            $globalLock = Cache::lock(self::GLOBAL_LOCK_KEY, $ttlSeconds);
+            $globalLock = $rawStore->lock(self::GLOBAL_LOCK_KEY, $ttlSeconds);
             if (! $globalLock->get()) {
                 return null;
             }
@@ -944,7 +1132,7 @@ class MeliHistoricalShipmentReconciliationService
 
             $accountIds = MeliAccount::query()->orderBy('id')->pluck('id')->all();
             foreach ($accountIds as $id) {
-                $accLock = Cache::lock(self::ACCOUNT_LOCK_PREFIX.(int) $id, $ttlSeconds);
+                $accLock = $rawStore->lock(self::ACCOUNT_LOCK_PREFIX.(int) $id, $ttlSeconds);
                 if (! $accLock->get()) {
                     $this->releaseRunLocks($acquired);
 
@@ -956,14 +1144,13 @@ class MeliHistoricalShipmentReconciliationService
             return $acquired;
         }
 
-        // Si hay corrida global activa, rechazar corrida de cuenta individual
-        $globalCheck = Cache::lock(self::GLOBAL_LOCK_KEY, 1);
+        $globalCheck = $rawStore->lock(self::GLOBAL_LOCK_KEY, 1);
         if (! $globalCheck->get()) {
             return null;
         }
         $globalCheck->release();
 
-        $accountLock = Cache::lock(self::ACCOUNT_LOCK_PREFIX.$accountId, $ttlSeconds);
+        $accountLock = $rawStore->lock(self::ACCOUNT_LOCK_PREFIX.$accountId, $ttlSeconds);
         if (! $accountLock->get()) {
             return null;
         }
@@ -973,7 +1160,7 @@ class MeliHistoricalShipmentReconciliationService
     }
 
     /**
-     * @param  list<\Illuminate\Contracts\Cache\Lock>  $locks
+     * @param  list<Lock>  $locks
      */
     private function releaseRunLocks(array $locks): void
     {
@@ -1018,10 +1205,13 @@ class MeliHistoricalShipmentReconciliationService
         return [
             'run_id' => $runId,
             'status' => $status,
+            'partial' => false,
             'dry_run' => $dryRun,
+            'lock_store' => $this->resolveLockStoreName(),
             'orders_selected' => 0,
             'orders_missing_or_out_of_scope' => [],
             'orders_without_shipping_id' => 0,
+            'has_more_candidates' => false,
             'shipments_deduplicated' => 0,
             'shipments_consulted' => 0,
             'http_requests' => 0,
@@ -1029,6 +1219,8 @@ class MeliHistoricalShipmentReconciliationService
             'orders_updated' => 0,
             'orders_unchanged' => 0,
             'orders_skipped_stale_or_ambiguous' => 0,
+            'orders_skipped_target_status_mismatch' => 0,
+            'orders_skipped_serialization_error' => 0,
             'transitions' => [],
             'affected_account_ids' => [],
             'cache_invalidated_account_ids' => [],

@@ -250,9 +250,11 @@ class MeliHistoricalShipmentReconciliationTest extends TestCase
 
     public function test_dry_run_performs_zero_db_writes_zero_oauth_refresh_and_zero_cache_invalidation(): void
     {
+        // P0-02: Probar explícitamente con CACHE_STORE=database -> 0 escrituras en cache, cache_locks y negocio
+        config(['cache.default' => 'database']);
+
         $admin = User::factory()->create(['role' => 'admin']);
-        // Token ya expirado: en --dry-run JAMÁS debe intentar renovar OAuth
-        $acc = $this->createAccount($admin, 'CuentaDryRun', '222222222', Carbon::now()->subHour());
+        $acc = $this->createAccount($admin, 'CuentaDryRun', '222222222', Carbon::now()->addHours(2));
         $order = $this->createOrder($acc, '2000019861406822', 4500000010, 'shipped');
         $originalUpdatedAt = $order->updated_at->toIso8601String();
 
@@ -267,14 +269,11 @@ class MeliHistoricalShipmentReconciliationTest extends TestCase
             'https://api.mercadolibre.com/oauth/token' => Http::response(['error' => 'must_not_be_called'], 500),
         ]);
 
-        $queries = [];
-        DB::listen(static function ($query) use (&$queries): void {
+        $writeQueries = [];
+        DB::listen(static function ($query) use (&$writeQueries): void {
             $sql = ltrim(strtolower($query->sql));
             if (str_starts_with($sql, 'insert') || str_starts_with($sql, 'update') || str_starts_with($sql, 'delete')) {
-                // Ignorar únicamente locks en tabla cache si el driver fuera database
-                if (! str_contains($sql, 'cache')) {
-                    $queries[] = $query->sql;
-                }
+                $writeQueries[] = $query->sql;
             }
         });
 
@@ -289,10 +288,11 @@ class MeliHistoricalShipmentReconciliationTest extends TestCase
         $this->assertSame(0, $exitCode);
         $payload = json_decode(Artisan::output(), true);
         $this->assertTrue($payload['dry_run']);
+        $this->assertSame('file', $payload['lock_store']);
         $this->assertSame(1, $payload['orders_would_update']);
         $this->assertSame(0, $payload['orders_updated']);
         $this->assertSame([], $payload['cache_invalidated_account_ids']);
-        $this->assertSame([], $queries, 'dry-run no debe realizar ninguna escritura en BD');
+        $this->assertSame([], $writeQueries, 'dry-run con CACHE_STORE=database debe generar 0 escrituras en BD (incluyendo cache/cache_locks)');
 
         Http::assertNotSent(static fn ($req): bool => str_contains($req->url(), '/oauth/token'));
 
@@ -336,8 +336,11 @@ class MeliHistoricalShipmentReconciliationTest extends TestCase
             '--json' => true,
         ]);
 
-        $this->assertSame(0, $exitCode);
+        // P1-03: No declarar completed cuando una orden solicitada quedó fuera de alcance/cuenta
+        $this->assertSame(1, $exitCode);
         $payload = json_decode(Artisan::output(), true);
+        $this->assertSame(MeliHistoricalShipmentReconciliationService::STATUS_PARTIAL, $payload['status']);
+        $this->assertTrue($payload['partial']);
         $this->assertSame(1, $httpCalls, 'Pack compartido debe consultar GET /shipments exactamente 1 vez');
         $this->assertSame(1, $payload['shipments_deduplicated']);
         $this->assertSame(2, $payload['orders_updated']);
@@ -534,8 +537,9 @@ class MeliHistoricalShipmentReconciliationTest extends TestCase
         $this->assertNotSame('platform_reconciled', $afterRow['reconciliation_status'] ?? null);
         $this->assertFalse((bool) config('profitability.official_settlements_enabled', false));
 
-        // Exclusión mutua: si el lock de cuenta está tomado, rechaza sin hacer HTTP
-        $lock = Cache::lock(MeliHistoricalShipmentReconciliationService::ACCOUNT_LOCK_PREFIX.$acc1->id, 60);
+        // Exclusión mutua: si el lock de cuenta está tomado en el lockStore seguro, rechaza sin hacer HTTP
+        $lockStore = $service->lockStore()->getStore();
+        $lock = $lockStore->lock(MeliHistoricalShipmentReconciliationService::ACCOUNT_LOCK_PREFIX.$acc1->id, 60);
         $this->assertTrue($lock->get());
         try {
             $lockedRes = $service->reconcile([
@@ -548,6 +552,338 @@ class MeliHistoricalShipmentReconciliationTest extends TestCase
         } finally {
             $lock->release();
         }
+    }
+
+    public function test_p0_01_expired_token_in_real_mode_halts_with_zero_oauth_refresh_and_zero_credential_writes(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+        $acc = $this->createAccount($admin, 'CuentaTokenExpirado', '888888881', Carbon::now()->subMinutes(15));
+        $originalToken = $acc->access_token;
+        $order = $this->createOrder($acc, '2000019900000201', 4500000201, 'shipped');
+
+        Http::fake([
+            'https://api.mercadolibre.com/oauth/token' => Http::response(['access_token' => 'MUST_NOT_REFRESH'], 200),
+            'https://api.mercadolibre.com/shipments/*' => Http::response(['id' => 4500000201, 'status' => 'delivered'], 200),
+        ]);
+
+        $service = app(MeliHistoricalShipmentReconciliationService::class);
+        $res = $service->reconcile([
+            'account_id' => $acc->id,
+            'order_ids' => ['2000019900000201'],
+            'delay_ms' => 0,
+            'dry_run' => false,
+        ]);
+
+        $this->assertSame(MeliHistoricalShipmentReconciliationService::STATUS_AUTH_ERROR, $res['status']);
+        $this->assertSame('expired_access_token', $res['halt_reason']);
+        $this->assertSame(0, $res['http_requests']);
+        $this->assertSame(0, $res['orders_updated']);
+        Http::assertNothingSent();
+        $this->assertSame($originalToken, $acc->fresh()->access_token);
+        $this->assertSame('shipped', $order->fresh()->shipping_status);
+    }
+
+    public function test_p0_03_json_exception_preserves_shipping_raw_and_partial_response_preserves_nested_metadata(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+        $acc = $this->createAccount($admin, 'CuentaRawPreserve', '888888882');
+
+        // 1) Respuesta parcial con metadatos históricos anidados -> debe preservarlos intactos
+        $nestedOrder = $this->createOrder($acc, '2000019900000202', 4500000202, 'shipped', 'in_transit', [
+            'id' => 4500000202,
+            'status' => 'shipped',
+            'last_updated' => '2026-11-10T10:00:00.000-04:00',
+            'seller_shipping_cost' => 112.50,
+            'shipping_option' => [
+                'id' => 999111,
+                'name' => 'Estándar',
+                'list_cost' => 112.50,
+                'cost' => 0.0,
+            ],
+            'cost_components' => [
+                'special_discount' => 25.00,
+                'loyal_discount' => 10.00,
+            ],
+            'status_history' => [
+                'date_ready_to_ship' => '2026-11-09T09:00:00.000-04:00',
+                'date_shipped' => '2026-11-10T10:00:00.000-04:00',
+            ],
+        ]);
+
+        Http::fake([
+            'https://api.mercadolibre.com/shipments/4500000202' => Http::response([
+                'id' => 4500000202,
+                'order_id' => 2000019900000202,
+                'sender_id' => 888888882,
+                'status' => 'delivered',
+                'substatus' => null,
+                'last_updated' => '2026-11-15T12:00:00.000-04:00',
+                'shipping_option' => [
+                    'name' => 'Estándar',
+                ],
+                'cost_components' => [
+                    'special_discount' => null,
+                ],
+                'status_history' => [
+                    'date_delivered' => '2026-11-15T12:00:00.000-04:00',
+                ],
+            ], 200),
+            'https://api.mercadolibre.com/shipments/4500000203' => Http::response([
+                'id' => 4500000203,
+                'order_id' => 2000019900000203,
+                'sender_id' => 888888882,
+                'status' => 'delivered',
+                'last_updated' => '2026-11-15T12:00:00.000-04:00',
+            ], 200),
+        ]);
+
+        $service = app(MeliHistoricalShipmentReconciliationService::class);
+        $resNested = $service->reconcile([
+            'account_id' => $acc->id,
+            'order_ids' => ['2000019900000202'],
+            'delay_ms' => 0,
+        ]);
+
+        $this->assertSame(MeliHistoricalShipmentReconciliationService::STATUS_COMPLETED, $resNested['status']);
+        $nestedOrder->refresh();
+        $this->assertSame('delivered', $nestedOrder->shipping_status);
+        $this->assertSame(112.50, (float) data_get($nestedOrder->shipping_raw, 'seller_shipping_cost'));
+        $this->assertSame(999111, data_get($nestedOrder->shipping_raw, 'shipping_option.id'));
+        $this->assertSame(112.50, (float) data_get($nestedOrder->shipping_raw, 'shipping_option.list_cost'));
+        $this->assertSame(25.00, (float) data_get($nestedOrder->shipping_raw, 'cost_components.special_discount'));
+        $this->assertSame(10.00, (float) data_get($nestedOrder->shipping_raw, 'cost_components.loyal_discount'));
+        $this->assertSame('2026-11-09T09:00:00.000-04:00', data_get($nestedOrder->shipping_raw, 'status_history.date_ready_to_ship'));
+        $this->assertSame('2026-11-15T12:00:00.000-04:00', data_get($nestedOrder->shipping_raw, 'status_history.date_delivered'));
+
+        // 2) JsonException al serializar shipping_raw -> aborta actualización y conserva shipping_raw original intacto
+        $jsonFailOrder = $this->createOrder($acc, '2000019900000203', 4500000203, 'shipped');
+        $originalRaw = $jsonFailOrder->shipping_raw;
+
+        $failingEncoderService = new class(
+            app(\App\Services\MercadoLibre\MeliAccountApiClient::class),
+            app(\App\Services\MeliOrderRemoteFreshnessGuard::class),
+            app(ProfitabilityService::class),
+            app(ProfitabilityCacheService::class),
+        ) extends MeliHistoricalShipmentReconciliationService {
+            protected function encodeShippingRaw(array $payload): string
+            {
+                throw new \JsonException('Simulated UTF-8 serialization failure');
+            }
+        };
+
+        $resJson = $failingEncoderService->reconcile([
+            'account_id' => $acc->id,
+            'order_ids' => ['2000019900000203'],
+            'delay_ms' => 0,
+        ]);
+
+        $this->assertSame(MeliHistoricalShipmentReconciliationService::STATUS_PARTIAL, $resJson['status']);
+        $this->assertSame(0, $resJson['orders_updated']);
+        $this->assertSame(1, $resJson['orders_skipped_serialization_error']);
+        $jsonFailOrder->refresh();
+        $this->assertSame('shipped', $jsonFailOrder->shipping_status);
+        $this->assertSame($originalRaw, $jsonFailOrder->shipping_raw, 'shipping_raw jamás debe reemplazarse por NULL ante JsonException');
+    }
+
+    public function test_p0_04_only_target_status_delivered_skips_non_delivered_remote_statuses(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+        $acc = $this->createAccount($admin, 'CuentaTarget', '888888883');
+
+        $oDelivered = $this->createOrder($acc, '2000019900000301', 4500000301, 'shipped');
+        $oCancelled = $this->createOrder($acc, '2000019900000302', 4500000302, 'shipped');
+        $oNotDelivered = $this->createOrder($acc, '2000019900000303', 4500000303, 'ready_to_ship');
+
+        Http::fake([
+            'https://api.mercadolibre.com/shipments/4500000301' => Http::response([
+                'id' => 4500000301, 'order_id' => 2000019900000301, 'sender_id' => 888888883,
+                'status' => 'delivered', 'last_updated' => '2026-11-18T12:00:00.000-04:00',
+            ], 200),
+            'https://api.mercadolibre.com/shipments/4500000302' => Http::response([
+                'id' => 4500000302, 'order_id' => 2000019900000302, 'sender_id' => 888888883,
+                'status' => 'cancelled', 'last_updated' => '2026-11-18T12:00:00.000-04:00',
+            ], 200),
+            'https://api.mercadolibre.com/shipments/4500000303' => Http::response([
+                'id' => 4500000303, 'order_id' => 2000019900000303, 'sender_id' => 888888883,
+                'status' => 'not_delivered', 'last_updated' => '2026-11-18T12:00:00.000-04:00',
+            ], 200),
+        ]);
+
+        $exitCode = Artisan::call('meli:reconcile-historical-shipments', [
+            '--account' => (string) $acc->id,
+            '--order-ids' => '2000019900000301,2000019900000302,2000019900000303',
+            '--only-target-status' => 'delivered',
+            '--delay-ms' => '0',
+            '--json' => true,
+        ]);
+
+        $this->assertSame(0, $exitCode);
+        $payload = json_decode(Artisan::output(), true);
+        $this->assertSame(1, $payload['orders_updated']);
+        $this->assertSame(2, $payload['orders_skipped_target_status_mismatch']);
+
+        $this->assertSame('delivered', $oDelivered->fresh()->shipping_status);
+        $this->assertSame('shipped', $oCancelled->fresh()->shipping_status);
+        $this->assertSame('ready_to_ship', $oNotDelivered->fresh()->shipping_status);
+    }
+
+    public function test_p1_01_cumulative_order_ids_and_date_range_filters(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+        $acc = $this->createAccount($admin, 'CuentaCumulativa', '888888884');
+
+        // Orden dentro de noviembre 2026
+        $inRange = $this->createOrder($acc, '2000019900000401', 4500000401, 'shipped', null, null, [
+            'created_at' => Carbon::parse('2026-11-15 18:00:00', 'UTC'),
+        ]);
+        // Orden de octubre 2026 (fuera de --from=2026-11-01 --to=2026-11-30 aunque se pase en --order-ids)
+        $outOfRange = $this->createOrder($acc, '2000019900000402', 4500000402, 'shipped', null, null, [
+            'created_at' => Carbon::parse('2026-10-25 18:00:00', 'UTC'),
+        ]);
+
+        Http::fake([
+            'https://api.mercadolibre.com/shipments/4500000401' => Http::response([
+                'id' => 4500000401, 'order_id' => 2000019900000401, 'sender_id' => 888888884,
+                'status' => 'delivered', 'last_updated' => '2026-11-20T12:00:00.000-04:00',
+            ], 200),
+            'https://api.mercadolibre.com/shipments/4500000402' => Http::response([
+                'id' => 4500000402, 'order_id' => 2000019900000402, 'sender_id' => 888888884,
+                'status' => 'delivered', 'last_updated' => '2026-11-20T12:00:00.000-04:00',
+            ], 200),
+        ]);
+
+        $service = app(MeliHistoricalShipmentReconciliationService::class);
+        $res = $service->reconcile([
+            'account_id' => $acc->id,
+            'channel' => 'syscom',
+            'from' => '2026-11-01',
+            'to' => '2026-11-30',
+            'order_ids' => ['2000019900000401', '2000019900000402'],
+            'delay_ms' => 0,
+        ]);
+
+        $this->assertSame(MeliHistoricalShipmentReconciliationService::STATUS_PARTIAL, $res['status']);
+        $this->assertSame(1, $res['http_requests']);
+        $this->assertSame(1, $res['orders_updated']);
+        $this->assertSame(['2000019900000402'], $res['orders_missing_or_out_of_scope']);
+        $this->assertSame('delivered', $inRange->fresh()->shipping_status);
+        $this->assertSame('shipped', $outOfRange->fresh()->shipping_status);
+    }
+
+    public function test_p1_02_bounded_selection_with_two_thousand_orders_stops_early_without_n_plus_one(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+        $acc = $this->createAccount($admin, 'CuentaVolumen', '888888885');
+
+        // Insertar 2,000 órdenes sintéticas directamente en bloques para simular volumen real
+        $nowUtc = Carbon::parse('2026-11-15 18:00:00', 'UTC')->toDateTimeString();
+        $rows = [];
+        for ($i = 1; $i <= 2000; $i++) {
+            $orderId = (string) (2000095000000000 + $i);
+            $shipId = 4595000000 + $i;
+            $rows[] = [
+                'meli_account_id' => $acc->id,
+                'order_id' => $orderId,
+                'status' => 'paid',
+                'shipping_id' => $shipId,
+                'shipping_status' => 'shipped',
+                'shipping_mode' => 'me2',
+                'shipping_logistic_type' => 'xd_drop_off',
+                'shipping_raw' => json_encode(['id' => $shipId, 'status' => 'shipped', 'last_updated' => '2026-11-15T10:00:00.000-04:00']),
+                'syscom_order_folio' => 'SYS-BULK-'.$i,
+                'raw' => json_encode(['id' => $orderId, 'status' => 'paid', 'total_amount' => 1000]),
+                'created_at' => $nowUtc,
+                'updated_at' => $nowUtc,
+            ];
+            if (count($rows) === 250) {
+                DB::table('meli_orders')->insert($rows);
+                $rows = [];
+            }
+        }
+
+        Http::fake(static function ($request) {
+            preg_match('#/shipments/(\d+)$#', $request->url(), $m);
+            $sid = (int) ($m[1] ?? 0);
+
+            return Http::response([
+                'id' => $sid,
+                'sender_id' => 888888885,
+                'status' => 'delivered',
+                'last_updated' => '2026-11-20T12:00:00.000-04:00',
+            ], 200);
+        });
+
+        $selectQueries = 0;
+        DB::listen(static function ($query) use (&$selectQueries): void {
+            if (str_starts_with(ltrim(strtolower($query->sql)), 'select')) {
+                $selectQueries++;
+            }
+        });
+
+        $service = app(MeliHistoricalShipmentReconciliationService::class);
+        $res = $service->reconcile([
+            'account_id' => $acc->id,
+            'channel' => 'syscom',
+            'from' => '2026-11-01',
+            'to' => '2026-11-30',
+            'max' => 5,
+            'max_http' => 5,
+            'delay_ms' => 0,
+            'dry_run' => true,
+        ]);
+
+        // Corte temprano: solo 5 envíos consultados, marcado como partial por has_more_candidates y sin N+1
+        $this->assertSame(MeliHistoricalShipmentReconciliationService::STATUS_PARTIAL, $res['status']);
+        $this->assertTrue($res['has_more_candidates']);
+        $this->assertSame(5, $res['shipments_deduplicated']);
+        $this->assertSame(5, $res['http_requests']);
+        $this->assertSame(5, $res['orders_would_update']);
+        $this->assertLessThan(20, $selectQueries, 'La selección acotada sobre 2,000 órdenes no debe hacer N+1 ni escanear toda la tabla');
+    }
+
+    public function test_p1_03_partial_execution_invalidates_cache_after_exception_on_subsequent_shipment(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+        $acc = $this->createAccount($admin, 'CuentaPartialCache', '888888886');
+
+        $o1 = $this->createOrder($acc, '2000019900000501', 4500000501, 'shipped');
+        $o2 = $this->createOrder($acc, '2000019900000502', 4500000502, 'shipped');
+
+        /** @var ProfitabilityCacheService $cacheSvc */
+        $cacheSvc = app(ProfitabilityCacheService::class);
+        $versionBefore = (int) $cacheSvc->store()->get('profitability:v4:account_version:'.$acc->id, 0);
+
+        // Primer envío 200 OK (se confirma en BD); segundo envío lanza excepción de red/HTTP
+        Http::fake([
+            'https://api.mercadolibre.com/shipments/4500000501' => Http::response([
+                'id' => 4500000501,
+                'order_id' => 2000019900000501,
+                'sender_id' => 888888886,
+                'status' => 'delivered',
+                'last_updated' => '2026-11-20T12:00:00.000-04:00',
+            ], 200),
+            'https://api.mercadolibre.com/shipments/4500000502' => static function () {
+                throw new \RuntimeException('Simulated transient network crash');
+            },
+        ]);
+
+        $service = app(MeliHistoricalShipmentReconciliationService::class);
+        $res = $service->reconcile([
+            'account_id' => $acc->id,
+            'order_ids' => ['2000019900000501', '2000019900000502'],
+            'delay_ms' => 0,
+        ]);
+
+        $this->assertTrue($res['halted']);
+        $this->assertTrue($res['partial']);
+        $this->assertSame('unexpected_http_exception', $res['halt_reason']);
+        $this->assertSame(1, $res['orders_updated']);
+        $this->assertSame([$acc->id], $res['cache_invalidated_account_ids']);
+
+        $versionAfter = (int) $cacheSvc->store()->get('profitability:v4:account_version:'.$acc->id, 0);
+        $this->assertGreaterThan($versionBefore, $versionAfter, 'La caché de la cuenta ya actualizada debe invalidarse incluso tras excepción posterior');
+        $this->assertSame('delivered', $o1->fresh()->shipping_status);
+        $this->assertSame('shipped', $o2->fresh()->shipping_status);
     }
 
     public function test_channel_date_range_max_and_max_http_filters(): void
