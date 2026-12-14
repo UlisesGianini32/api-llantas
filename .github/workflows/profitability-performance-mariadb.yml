@@ -8,6 +8,7 @@ on:
       - feature/profitability-billing-batch
       - fix/profitability-summary-commission-integrity
       - fix/profitability-reventa-static-tags
+      - fix/meli-historical-shipment-status-reconciliation
   pull_request:
     branches:
       - deploy/autopartes-hmo-r6
@@ -104,7 +105,8 @@ jobs:
             tests/Feature/ProfitabilityPerformanceP0Test.php \
             tests/Feature/ProfitabilityBillingBatchSyncTest.php \
             tests/Feature/ProfitabilitySummaryCommissionIntegrityTest.php \
-            tests/Feature/ProfitabilityReventaStaticTagsTest.php
+            tests/Feature/ProfitabilityReventaStaticTagsTest.php \
+            tests/Feature/MeliHistoricalShipmentReconciliationTest.php
 
       - name: Run EXPLAIN (before vs after indexes) & 100/1000/5000 Cold/Hot Benchmark on MariaDB 10.5.29
         run: |
