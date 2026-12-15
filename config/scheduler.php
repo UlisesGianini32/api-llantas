@@ -67,6 +67,19 @@ return [
             env('SCHEDULER_RUN_PHOTO_INDEX_RECONCILE', ! $recoveryMode),
             FILTER_VALIDATE_BOOL
         ),
+        // R4.5: Sincronizador exclusivo e independiente de llantas (deshabilitados por defecto hasta autorización).
+        'llantas_meli_discover' => filter_var(
+            env('SCHEDULER_RUN_LLANTAS_MELI_DISCOVER', false),
+            FILTER_VALIDATE_BOOL
+        ),
+        'llantas_meli_sync' => filter_var(
+            env('SCHEDULER_RUN_LLANTAS_MELI_SYNC', false),
+            FILTER_VALIDATE_BOOL
+        ),
+        'llantas_meli_reconcile' => filter_var(
+            env('SCHEDULER_RUN_LLANTAS_MELI_RECONCILE', false),
+            FILTER_VALIDATE_BOOL
+        ),
     ],
 
     // En modo recuperación evitamos runInBackground() para no lanzar múltiples procesos PHP concurrentes en 1.6 GiB RAM.
@@ -99,4 +112,19 @@ return [
     'pending_shipments_max' => max(1, min(150, (int) env('SCHEDULER_PENDING_SHIPMENTS_MAX', 30))),
     'pending_shipments_max_http_requests' => max(1, min(300, (int) env('SCHEDULER_PENDING_SHIPMENTS_MAX_HTTP_REQUESTS', 60))),
     'pending_shipments_max_seconds' => max(15, min(150, (int) env('SCHEDULER_PENDING_SHIPMENTS_MAX_SECONDS', 90))),
+
+    // Presupuestos y límites de memoria para el sincronizador independiente de llantas (R4.5).
+    'llantas_meli_discover_max' => max(1, min(500, (int) env('SCHEDULER_LLANTAS_MELI_DISCOVER_MAX', 100))),
+    'llantas_meli_discover_max_requests' => max(10, min(500, (int) env('SCHEDULER_LLANTAS_MELI_DISCOVER_MAX_REQUESTS', 80))),
+    'llantas_meli_discover_max_seconds' => max(15, min(240, (int) env('SCHEDULER_LLANTAS_MELI_DISCOVER_MAX_SECONDS', 90))),
+
+    'llantas_meli_sync_max' => max(1, min(500, (int) env('SCHEDULER_LLANTAS_MELI_SYNC_MAX', 50))),
+    'llantas_meli_sync_max_requests' => max(10, min(500, (int) env('SCHEDULER_LLANTAS_MELI_SYNC_MAX_REQUESTS', 80))),
+    'llantas_meli_sync_max_seconds' => max(15, min(240, (int) env('SCHEDULER_LLANTAS_MELI_SYNC_MAX_SECONDS', 90))),
+
+    'llantas_meli_reconcile_max' => max(1, min(500, (int) env('SCHEDULER_LLANTAS_MELI_RECONCILE_MAX', 100))),
+    'llantas_meli_reconcile_max_requests' => max(10, min(500, (int) env('SCHEDULER_LLANTAS_MELI_RECONCILE_MAX_REQUESTS', 100))),
+    'llantas_meli_reconcile_max_seconds' => max(15, min(240, (int) env('SCHEDULER_LLANTAS_MELI_RECONCILE_MAX_SECONDS', 120))),
+
+    'llantas_meli_memory_limit_mb' => max(64, min(1024, (int) env('SCHEDULER_LLANTAS_MELI_MEMORY_LIMIT_MB', 256))),
 ];
