@@ -285,6 +285,14 @@ class ProfitabilityController extends Controller
             fputcsv($handle, ['Base Economica Neta Verificada (positivas - perdidas activas - perdidas definitivas devoluciones):', $fmtSummaryMoney($econBase['net_verified_economic_base'] ?? null).' | Positivas: $'.number_format((float) ($econBase['verified_positive_profit'] ?? 0), 2).' | Perd. activas: -$'.number_format((float) ($econBase['verified_active_losses'] ?? 0), 2).' | Perd. def. dev.: -$'.number_format((float) ($econBase['returns_definitive_losses'] ?? 0), 2).' | Recup. mercancia: $'.number_format((float) ($econBase['confirmed_merchandise_recoveries'] ?? 0), 2)]);
             fputcsv($handle, ['Clasificacion Disjunta Devoluciones (pend. fisica / pend. financiera / canc. sin perdida / res. con perdida / res. sin perdida):', ($retClass['pending_physical_recovery']['orders_count'] ?? 0).' / '.($retClass['pending_financial_resolution']['orders_count'] ?? 0).' / '.($retClass['cancellations_without_proven_loss']['orders_count'] ?? 0).' / '.($retClass['resolved_with_definitive_loss']['orders_count'] ?? 0).' / '.($retClass['resolved_without_loss']['orders_count'] ?? 0)]);
             fputcsv($handle, ['Divisiones Paquete y Cancelaciones sin Adquisicion Comprobada (admin. vinculada / pend. vinculacion / sin compra comprobada):', ($retClass['administrative_split_pack_linked']['orders_count'] ?? 0).' / '.($retClass['administrative_split_pack_pending_link']['orders_count'] ?? 0).' / '.($retClass['cancellations_without_confirmed_purchase']['orders_count'] ?? 0).' (costo catalogo ref: $'.number_format((float) ($retClass['cancellations_without_confirmed_purchase']['estimated_catalog_cost'] ?? 0), 2).', costo incurrido: DESCONOCIDO)']);
+            $spSummary = is_array($pb['split_pack_summary'] ?? null) ? $pb['split_pack_summary'] : [];
+            if (($spSummary['rejected_relations_count'] ?? 0) > 0) {
+                $rejDesc = array_map(
+                    static fn (array $r): string => ($r['original_order_id'] ?: 'sin_id').':'.($r['reason'] ?? 'rejected'),
+                    is_array($spSummary['rejected_relations'] ?? null) ? $spSummary['rejected_relations'] : []
+                );
+                fputcsv($handle, ['Relaciones Division Paquete Rechazadas ('.$spSummary['rejected_relations_count'].'):', $safeText(implode(' | ', $rejDesc))]);
+            }
             fputcsv($handle, ['Utilidad Operativa del Subconjunto con Informacion Fiscal:', $fmtSummaryMoney($cfCov['operating_profit_subset'] ?? null, '$', (bool) ($cfCov['is_partial'] ?? false))]);
             fputcsv($handle, ['Retenciones del Subconjunto Fiscal:', $fmtSummaryMoney($cfCov['taxes_subset'] ?? null, '-$', (bool) ($cfCov['is_partial'] ?? false))]);
             fputcsv($handle, ['FLUJO NETO ESTIMADO DEL SUBCONJUNTO FISCAL:', $fmtSummaryMoney($metrics['total_net_profit'] ?? null, '$', (bool) ($cfCov['is_partial'] ?? false))]);

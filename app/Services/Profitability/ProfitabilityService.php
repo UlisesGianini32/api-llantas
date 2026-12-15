@@ -330,6 +330,7 @@ class ProfitabilityService
                 'estimated_catalog_cost' => $row['estimated_catalog_cost'] ?? null,
                 'incurred_acquisition_cost' => $row['incurred_acquisition_cost'] ?? null,
                 'split_pack_possible_duplicate_purchase' => (bool) ($row['split_pack_possible_duplicate_purchase'] ?? false),
+                'split_pack_additional_purchase_status' => $row['split_pack_additional_purchase_status'] ?? null,
                 'split_pack_cost_difference_cents' => $row['split_pack_cost_difference_cents'] ?? null,
                 'consolidated' => $cons ? [
                     'order_id' => $cons['order_id'],
@@ -1057,37 +1058,53 @@ class ProfitabilityService
             $isPackSplitted && $linkedOriginalInfo !== null => 'original_linked',
             $isPackSplitted => 'original_pending_link',
             ! $isCancelledOrReturned && $linkedSuccessorInfo !== null => 'successor_linked',
+            $isCancelledOrReturned && $linkedSuccessorInfo !== null => 'successor_linked_with_return',
             default => 'none',
         };
 
         $splitPackPossibleDuplicatePurchase = false;
+        $splitPackAdditionalPurchaseStatus = null;
+        $splitPackAdditionalPurchaseReference = null;
         $splitPackCostDifferenceCents = null;
         $splitPackLocalRegisteredCost = null;
         $splitPackInvoiceVerified = null;
         $splitPackBlocksCommission = false;
         $splitPackExclusionReasons = [];
 
-        if ($splitPackRole === 'successor_linked' && is_array($linkedSuccessorInfo)) {
-            // Reconciliar costo histórico desde la orden original aprobada en centavos exactos (sin doble conteo)
+        if (in_array($splitPackRole, ['successor_linked', 'successor_linked_with_return'], true) && is_array($linkedSuccessorInfo)) {
             $allocatedCents = (int) $linkedSuccessorInfo['allocated_cost_cents'];
             $localRegCents = $linkedSuccessorInfo['local_registered_cost_cents'];
             $splitPackLocalRegisteredCost = $localRegCents !== null ? round($localRegCents / 100, 2) : null;
             $splitPackCostDifferenceCents = $linkedSuccessorInfo['cost_difference_cents'];
             $splitPackPossibleDuplicatePurchase = (bool) ($linkedSuccessorInfo['possible_duplicate_purchase'] ?? false);
+            $splitPackAdditionalPurchaseStatus = $linkedSuccessorInfo['additional_purchase_status'] ?? SplitPackReconciliationService::ADDITIONAL_PURCHASE_PENDING;
+            $splitPackAdditionalPurchaseReference = $linkedSuccessorInfo['additional_purchase_reference'] ?? null;
             $splitPackInvoiceVerified = (bool) ($linkedSuccessorInfo['invoice_verified'] ?? false);
+            $isAdditionalPurchaseConfirmed = (bool) ($linkedSuccessorInfo['additional_purchase_confirmed'] ?? false);
 
-            $productCost = round($allocatedCents / 100, 2);
-            $costStatus = $splitPackInvoiceVerified ? 'confirmed' : 'estimated';
-            $costSource = $splitPackInvoiceVerified
-                ? 'split_pack_allocated_verified'
-                : 'split_pack_allocated_pending_invoice';
-            $costHasHistoricalEvidence = $splitPackInvoiceVerified;
+            if ($isAdditionalPurchaseConfirmed && $localRegCents !== null) {
+                // P1-02: Hubo compra adicional real -> conservar su costo propio y mantener tratamiento económico pendiente
+                $productCost = round($localRegCents / 100, 2);
+                $costStatus = 'estimated';
+                $costSource = 'split_pack_additional_purchase_confirmed_pending';
+                $costHasHistoricalEvidence = false;
+                $splitPackBlocksCommission = true;
+                $splitPackExclusionReasons[] = 'split_pack_additional_purchase_pending_resolution';
+            } else {
+                // Reconciliar exclusivamente el costo histórico original distribuido en centavos exactos
+                $productCost = round($allocatedCents / 100, 2);
+                $costStatus = $splitPackInvoiceVerified ? 'confirmed' : 'estimated';
+                $costSource = $splitPackInvoiceVerified
+                    ? 'split_pack_allocated_verified'
+                    : 'split_pack_allocated_pending_invoice';
+                $costHasHistoricalEvidence = $splitPackInvoiceVerified;
+            }
 
             if (! $splitPackInvoiceVerified) {
                 $splitPackBlocksCommission = true;
                 $splitPackExclusionReasons[] = 'split_pack_invoice_pending_verification';
             }
-            if ($splitPackPossibleDuplicatePurchase) {
+            if ($splitPackAdditionalPurchaseStatus === SplitPackReconciliationService::ADDITIONAL_PURCHASE_PENDING) {
                 $splitPackBlocksCommission = true;
                 $splitPackExclusionReasons[] = 'split_pack_duplicate_purchase_pending_verification';
             }
@@ -1379,6 +1396,8 @@ class ProfitabilityService
             'split_pack_role' => $splitPackRole,
             'split_pack_info' => $linkedOriginalInfo ?? $linkedSuccessorInfo,
             'split_pack_possible_duplicate_purchase' => $splitPackPossibleDuplicatePurchase,
+            'split_pack_additional_purchase_status' => $splitPackAdditionalPurchaseStatus,
+            'split_pack_additional_purchase_reference' => $splitPackAdditionalPurchaseReference,
             'split_pack_local_registered_cost' => $splitPackLocalRegisteredCost,
             'split_pack_cost_difference_cents' => $splitPackCostDifferenceCents,
             'split_pack_cost_difference' => $splitPackCostDifferenceCents !== null ? round($splitPackCostDifferenceCents / 100, 2) : null,
@@ -3909,8 +3928,10 @@ class ProfitabilityService
             'total_pending_determination_gross' => round($pendingReturnsGrossCents / 100, 2),
         ];
 
-        $linkedSuccessorsInSet = $orders->filter(fn (array $o): bool => ($o['split_pack_role'] ?? 'none') === 'successor_linked');
+        $linkedSuccessorsInSet = $orders->filter(fn (array $o): bool => in_array($o['split_pack_role'] ?? 'none', ['successor_linked', 'successor_linked_with_return'], true));
+        $linkedSuccessorsWithReturnCount = $orders->filter(fn (array $o): bool => ($o['split_pack_role'] ?? 'none') === 'successor_linked_with_return')->count();
         $possibleDuplicatePurchasesCount = $linkedSuccessorsInSet->filter(fn (array $o): bool => (bool) ($o['split_pack_possible_duplicate_purchase'] ?? false))->count();
+        $additionalPurchaseConfirmedCount = $linkedSuccessorsInSet->filter(fn (array $o): bool => ($o['split_pack_additional_purchase_status'] ?? null) === SplitPackReconciliationService::ADDITIONAL_PURCHASE_CONFIRMED)->count();
         $totalSplitCostDiffCents = 0;
         $hasAnySplitCostDiff = false;
         foreach ($linkedSuccessorsInSet as $ls) {
@@ -3919,13 +3940,18 @@ class ProfitabilityService
                 $totalSplitCostDiffCents += (int) $ls['split_pack_cost_difference_cents'];
             }
         }
+        $rejectedSplitRelations = $this->resolveApprovedSplitPackLinkMap()['rejected_relations'] ?? [];
         $splitPackSummary = [
             'total_split_pack_orders_count' => $returnsClassification['administrative_split_pack_linked']['orders_count']
                 + $returnsClassification['administrative_split_pack_pending_link']['orders_count'],
             'linked_original_orders_count' => $returnsClassification['administrative_split_pack_linked']['orders_count'],
             'pending_link_orders_count' => $returnsClassification['administrative_split_pack_pending_link']['orders_count'],
             'linked_successor_orders_count' => $linkedSuccessorsInSet->count(),
+            'linked_successors_with_return_count' => $linkedSuccessorsWithReturnCount,
             'possible_duplicate_purchases_count' => $possibleDuplicatePurchasesCount,
+            'additional_purchase_confirmed_count' => $additionalPurchaseConfirmedCount,
+            'rejected_relations_count' => count($rejectedSplitRelations),
+            'rejected_relations' => $rejectedSplitRelations,
             'total_cost_difference_cents' => $hasAnySplitCostDiff ? $totalSplitCostDiffCents : null,
             'total_cost_difference' => $hasAnySplitCostDiff ? round($totalSplitCostDiffCents / 100, 2) : null,
             'cancellations_without_confirmed_purchase_count' => $returnsClassification['cancellations_without_confirmed_purchase']['orders_count'],

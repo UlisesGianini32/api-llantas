@@ -887,6 +887,11 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                             <div>
                                 Devoluciones y cancelaciones disjuntas ({retClass.total_cancelled_or_returned_count ?? 0}): {retClass.administrative_split_pack_linked?.orders_count ?? 0} división admin. vinculada · {retClass.administrative_split_pack_pending_link?.orders_count ?? 0} división pend. vinculación · {retClass.cancellations_without_confirmed_purchase?.orders_count ?? 0} canc. sin compra comprobada · {retClass.pending_physical_recovery?.orders_count ?? 0} devolución física pend. · {retClass.pending_financial_resolution?.orders_count ?? 0} pend. financiera · {retClass.cancellations_without_proven_loss?.orders_count ?? 0} canc. sin pérdida · {retClass.resolved_with_definitive_loss?.orders_count ?? 0} pérdida confirmada · {retClass.resolved_without_loss?.orders_count ?? 0} res. sin pérdida.
                             </div>
+                            {(profitBreakdown.split_pack_summary?.rejected_relations_count ?? 0) > 0 && (
+                                <div className="text-amber-700 dark:text-amber-400">
+                                    Relaciones de división rechazadas ({profitBreakdown.split_pack_summary.rejected_relations_count}): {(profitBreakdown.split_pack_summary.rejected_relations || []).map((r) => `${r.original_order_id || 'sin_id'} (${r.reason})`).join(' · ')}
+                                </div>
+                            )}
                         </div>
                     </div>
                 </div>

@@ -427,4 +427,389 @@ class ProfitabilitySplitPackReconciliationTest extends TestCase
         $this->assertNotNull($noPurchaseRow['estimated_catalog_cost']);
         $this->assertGreaterThan(0.0, (float) $noPurchaseRow['estimated_catalog_cost']);
     }
+
+    public function test_paso_5_10_4a_p0_01_validates_real_quantities_sku_conservation_missing_items_and_multi_sku(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+        $acc = $this->createAccount($admin, 'CuentaP001', '100100401');
+        $splitSvc = new SplitPackReconciliationService();
+
+        // 1) Cantidad declarada (2) != cantidad real en items (1) -> rechazada
+        $orig1 = $this->createSyscomOrder($acc, '2000019910000001', 4510000101, 'SYSCOM-A', 2, 2000.00, 1400.00, 'F-1', 'cancelled', 'cancelled', ['cancel_detail' => ['code' => 'pack_splitted']]);
+        $succ1 = $this->createSyscomOrder($acc, '2000019910000002', 4510000102, 'SYSCOM-A', 1, 1000.00, 700.00, 'F-1');
+
+        $mapDeclared = $splitSvc->buildApprovedLinkMap(
+            collect([$orig1, $succ1]),
+            static fn (MeliOrder $o): int => 140000,
+            [[
+                'meli_account_id' => $acc->id,
+                'original_order_id' => '2000019910000001',
+                'approved' => true,
+                'invoice_verified' => false,
+                'successors' => [['order_id' => '2000019910000002', 'units' => 2]],
+            ]],
+        );
+        $this->assertSame([], $mapDeclared['linked_originals']);
+        $this->assertSame('successor_declared_units_mismatch', $mapDeclared['rejected_relations'][0]['reason']);
+
+        // 2) SKU incorrecto con cantidades coincidentes (SYSCOM-A vs SYSCOM-B) -> rechazada
+        $succWrongSku = $this->createSyscomOrder($acc, '2000019910000003', 4510000103, 'SYSCOM-B', 2, 2000.00, 1400.00, 'F-1');
+        $mapSku = $splitSvc->buildApprovedLinkMap(
+            collect([$orig1, $succWrongSku]),
+            static fn (MeliOrder $o): int => 140000,
+            [[
+                'meli_account_id' => $acc->id,
+                'original_order_id' => '2000019910000001',
+                'approved' => true,
+                'invoice_verified' => false,
+                'successors' => [['order_id' => '2000019910000003', 'units' => 2]],
+            ]],
+        );
+        $this->assertSame([], $mapSku['linked_originals']);
+        $this->assertSame('ambiguous_sku_or_qty_mismatch', $mapSku['rejected_relations'][0]['reason']);
+
+        // 3) Original sin artículos materializados -> rechazada
+        $origNoItems = MeliOrder::query()->create([
+            'meli_account_id' => $acc->id,
+            'order_id' => '2000019910000004',
+            'status' => 'cancelled',
+            'shipping_id' => 4510000104,
+            'shipping_status' => 'cancelled',
+            'raw' => ['id' => '2000019910000004', 'status' => 'cancelled', 'cancel_detail' => ['code' => 'pack_splitted']],
+        ]);
+        $mapNoItems = $splitSvc->buildApprovedLinkMap(
+            collect([$origNoItems, $succ1]),
+            static fn (MeliOrder $o): int => 140000,
+            [[
+                'meli_account_id' => $acc->id,
+                'original_order_id' => '2000019910000004',
+                'approved' => true,
+                'invoice_verified' => false,
+                'successors' => [['order_id' => '2000019910000002', 'units' => 1]],
+            ]],
+        );
+        $this->assertSame([], $mapNoItems['linked_originals']);
+        $this->assertSame('original_missing_materialized_items', $mapNoItems['rejected_relations'][0]['reason']);
+
+        // 4) Multi-SKU: sin desglose histórico -> rechazada; con desglose histórico exacto -> asigna por costo de SKU
+        $origMulti = $this->createSyscomOrder($acc, '2000019910000005', 4510000105, 'SYSCOM-X', 1, 3000.00, 2500.00, 'F-M', 'cancelled', 'cancelled', ['cancel_detail' => ['code' => 'pack_splitted']]);
+        MeliOrderItem::query()->create([
+            'meli_order_id' => $origMulti->id,
+            'item_id' => 'MLM-Y',
+            'sku' => 'SYSCOM-Y',
+            'title' => 'Item Y',
+            'quantity' => 1,
+            'unit_price' => 2000.00,
+        ]);
+        $origMulti->load('items');
+
+        $succX = $this->createSyscomOrder($acc, '2000019910000006', 4510000106, 'SYSCOM-X', 1, 1000.00, 500.00, 'F-M');
+        $succY = $this->createSyscomOrder($acc, '2000019910000007', 4510000107, 'SYSCOM-Y', 1, 2000.00, 2000.00, 'F-M');
+
+        $multiRel = [[
+            'meli_account_id' => $acc->id,
+            'original_order_id' => '2000019910000005',
+            'approved' => true,
+            'invoice_verified' => true,
+            'invoice_reference' => 'FA-MULTI-1',
+            'successors' => [
+                ['order_id' => '2000019910000006', 'units' => 1],
+                ['order_id' => '2000019910000007', 'units' => 1],
+            ],
+        ]];
+
+        // Sin productos en syscom_order_raw -> rechazada
+        $mapMultiReject = $splitSvc->buildApprovedLinkMap(collect([$origMulti, $succX, $succY]), static fn (): int => 250000, $multiRel);
+        $this->assertSame('ambiguous_multi_sku_missing_unit_costs', $mapMultiReject['rejected_relations'][0]['reason']);
+
+        // Con desglose histórico por SKU (500 + 2000 = 2500) -> asigna 50000 y 200000 centavos exactos
+        $origMulti->forceFill([
+            'syscom_order_raw' => [
+                'totales' => ['total' => 2500.00],
+                'productos' => [
+                    ['modelo' => 'SYSCOM-X', 'cantidad' => 1, 'importe' => 500.00],
+                    ['modelo' => 'SYSCOM-Y', 'cantidad' => 1, 'importe' => 2000.00],
+                ],
+            ],
+        ])->save();
+        $mapMultiOk = $splitSvc->buildApprovedLinkMap(collect([$origMulti->fresh(['items']), $succX, $succY]), static fn (): int => 250000, $multiRel);
+        $this->assertSame(50000, $mapMultiOk['linked_successors'][$acc->id.':2000019910000006']['allocated_cost_cents']);
+        $this->assertSame(200000, $mapMultiOk['linked_successors'][$acc->id.':2000019910000007']['allocated_cost_cents']);
+    }
+
+    public function test_paso_5_10_4a_p0_02_rejects_all_conflicting_relations_duplicates_and_cycles(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+        $acc = $this->createAccount($admin, 'CuentaP002', '100100402');
+        $splitSvc = new SplitPackReconciliationService();
+
+        $origA = $this->createSyscomOrder($acc, '2000019920000001', 4510000201, 'SYSCOM-D', 1, 1000.00, 700.00, 'F-A', 'cancelled', 'cancelled', ['cancel_detail' => ['code' => 'pack_splitted']]);
+        $origB = $this->createSyscomOrder($acc, '2000019920000002', 4510000202, 'SYSCOM-D', 1, 1000.00, 700.00, 'F-B', 'cancelled', 'cancelled', ['cancel_detail' => ['code' => 'pack_splitted']]);
+        $sharedSucc = $this->createSyscomOrder($acc, '2000019920000003', 4510000203, 'SYSCOM-D', 1, 1000.00, 700.00, 'F-A');
+
+        // Dos relaciones reclaman el mismo sucesor -> AMBAS deben ser rechazadas (nunca gana la primera)
+        $mapDup = $splitSvc->buildApprovedLinkMap(
+            collect([$origA, $origB, $sharedSucc]),
+            static fn (): int => 70000,
+            [
+                [
+                    'meli_account_id' => $acc->id,
+                    'original_order_id' => '2000019920000001',
+                    'approved' => true,
+                    'invoice_verified' => false,
+                    'successors' => [['order_id' => '2000019920000003', 'units' => 1]],
+                ],
+                [
+                    'meli_account_id' => $acc->id,
+                    'original_order_id' => '2000019920000002',
+                    'approved' => true,
+                    'invoice_verified' => false,
+                    'successors' => [['order_id' => '2000019920000003', 'units' => 1]],
+                ],
+            ],
+        );
+
+        $this->assertSame([], $mapDup['linked_originals']);
+        $this->assertSame([], $mapDup['linked_successors']);
+        $this->assertCount(2, $mapDup['rejected_relations']);
+        $this->assertSame('ambiguous_duplicate_successor_conflict', $mapDup['rejected_relations'][0]['reason']);
+        $this->assertSame('ambiguous_duplicate_successor_conflict', $mapDup['rejected_relations'][1]['reason']);
+
+        // Cadena / ciclo: origA -> origB y origB -> sharedSucc -> AMBAS rechazadas
+        $mapChain = $splitSvc->buildApprovedLinkMap(
+            collect([$origA, $origB, $sharedSucc]),
+            static fn (): int => 70000,
+            [
+                [
+                    'meli_account_id' => $acc->id,
+                    'original_order_id' => '2000019920000001',
+                    'approved' => true,
+                    'invoice_verified' => false,
+                    'successors' => [['order_id' => '2000019920000002', 'units' => 1]],
+                ],
+                [
+                    'meli_account_id' => $acc->id,
+                    'original_order_id' => '2000019920000002',
+                    'approved' => true,
+                    'invoice_verified' => false,
+                    'successors' => [['order_id' => '2000019920000003', 'units' => 1]],
+                ],
+            ],
+        );
+        $this->assertSame([], $mapChain['linked_originals']);
+        $this->assertCount(2, $mapChain['rejected_relations']);
+        $this->assertSame('ambiguous_circular_or_chained_split', $mapChain['rejected_relations'][0]['reason']);
+        $this->assertSame('ambiguous_circular_or_chained_split', $mapChain['rejected_relations'][1]['reason']);
+    }
+
+    public function test_paso_5_10_4a_p0_03_commercial_status_unpaid_successor_rejected_and_returned_successor_preserves_obligations(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+        $acc = $this->createAccount($admin, 'CuentaP003', '100100403');
+
+        // 1) Sucesor no pagado (status=pending) -> relación rechazada
+        $origUnpaid = $this->createSyscomOrder($acc, '2000019930000001', 4510000301, 'SYSCOM-P', 1, 1000.00, 700.00, 'F-P', 'cancelled', 'cancelled', ['cancel_detail' => ['code' => 'pack_splitted']]);
+        $succPending = $this->createSyscomOrder($acc, '2000019930000002', 4510000302, 'SYSCOM-P', 1, 1000.00, 700.00, 'F-P', 'pending', 'pending');
+
+        $splitSvc = new SplitPackReconciliationService();
+        $mapUnpaid = $splitSvc->buildApprovedLinkMap(
+            collect([$origUnpaid, $succPending]),
+            static fn (): int => 70000,
+            [[
+                'meli_account_id' => $acc->id,
+                'original_order_id' => '2000019930000001',
+                'approved' => true,
+                'invoice_verified' => false,
+                'successors' => [['order_id' => '2000019930000002', 'units' => 1]],
+            ]],
+        );
+        $this->assertSame([], $mapUnpaid['linked_originals']);
+        $this->assertSame('successor_not_paid', $mapUnpaid['rejected_relations'][0]['reason']);
+
+        // 2) Sucesor pagado que posteriormente tuvo devolución física -> conserva obligaciones económicas
+        $accRet = $this->createAccount($admin, 'CuentaP003Ret', '100100493');
+        $origRet = $this->createSyscomOrder($accRet, '2000019930000010', 4510000310, 'SYSCOM-R', 2, 2000.00, 1400.00, 'F-R', 'cancelled', 'cancelled', ['cancel_detail' => ['code' => 'pack_splitted']]);
+        $succOk = $this->createSyscomOrder($accRet, '2000019930000011', 4510000311, 'SYSCOM-R', 1, 1000.00, 700.00, 'F-R', 'paid', 'delivered');
+        $succReturned = $this->createSyscomOrder($accRet, '2000019930000012', 4510000312, 'SYSCOM-R', 1, 1000.00, 700.00, 'F-R', 'paid', 'returned');
+
+        config(['profitability.approved_split_pack_relations' => [[
+            'meli_account_id' => $accRet->id,
+            'original_order_id' => '2000019930000010',
+            'approved' => true,
+            'invoice_verified' => true,
+            'invoice_reference' => 'FA-RET-1',
+            'successors' => [
+                ['order_id' => '2000019930000011', 'units' => 1],
+                ['order_id' => '2000019930000012', 'units' => 1],
+            ],
+        ]]]);
+
+        /** @var ProfitabilityService $prof */
+        $prof = app(ProfitabilityService::class);
+        $summary = $prof->getSummary(['period' => 'este_mes', 'account_id' => (string) $accRet->id, 'channel' => 'syscom'], $admin);
+        $ret = $summary['metrics']['profit_breakdown']['returns_classification'];
+        $sp = $summary['metrics']['profit_breakdown']['split_pack_summary'];
+
+        $this->assertSame(1, $ret['administrative_split_pack_linked']['orders_count']);
+        $this->assertSame(1, $ret['pending_physical_recovery']['orders_count'], 'El sucesor devuelto debe conservar su obligación de devolución física');
+        $this->assertSame(1, $sp['linked_successors_with_return_count']);
+        $this->assertSame(1000.00, (float) $summary['metrics']['total_sales_net'], 'Solo el sucesor no devuelto suma a venta neta activa');
+    }
+
+    public function test_paso_5_10_4a_p1_01_strict_boolean_approvals_and_invoice_reference_required(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+        $acc = $this->createAccount($admin, 'CuentaP101', '100100404');
+        $splitSvc = new SplitPackReconciliationService();
+
+        $orig = $this->createSyscomOrder($acc, '2000019940000001', 4510000401, 'SYSCOM-B', 1, 1000.00, 700.00, 'F-B', 'cancelled', 'cancelled', ['cancel_detail' => ['code' => 'pack_splitted']]);
+        $succ = $this->createSyscomOrder($acc, '2000019940000002', 4510000402, 'SYSCOM-B', 1, 1000.00, 700.00, 'F-B');
+
+        // String "false" JAMÁS debe convertirse en booleano true
+        $resStrFalse = $splitSvc->buildApprovedLinkMap(collect([$orig, $succ]), static fn (): int => 70000, [[
+            'meli_account_id' => $acc->id,
+            'original_order_id' => '2000019940000001',
+            'approved' => 'false',
+            'invoice_verified' => false,
+            'successors' => [['order_id' => '2000019940000002', 'units' => 1]],
+        ]]);
+        $this->assertSame([], $resStrFalse['linked_originals']);
+        $this->assertSame('relation_not_strictly_approved', $resStrFalse['rejected_relations'][0]['reason']);
+
+        // invoice_verified como string "false" -> rechazada
+        $resInvType = $splitSvc->buildApprovedLinkMap(collect([$orig, $succ]), static fn (): int => 70000, [[
+            'meli_account_id' => $acc->id,
+            'original_order_id' => '2000019940000001',
+            'approved' => true,
+            'invoice_verified' => 'false',
+            'successors' => [['order_id' => '2000019940000002', 'units' => 1]],
+        ]]);
+        $this->assertSame('invalid_invoice_verified_type', $resInvType['rejected_relations'][0]['reason']);
+
+        // invoice_verified === true sin invoice_reference -> rechazada
+        $resMissingRef = $splitSvc->buildApprovedLinkMap(collect([$orig, $succ]), static fn (): int => 70000, [[
+            'meli_account_id' => $acc->id,
+            'original_order_id' => '2000019940000001',
+            'approved' => true,
+            'invoice_verified' => true,
+            'invoice_reference' => '',
+            'successors' => [['order_id' => '2000019940000002', 'units' => 1]],
+        ]]);
+        $this->assertSame('invoice_verified_missing_reference', $resMissingRef['rejected_relations'][0]['reason']);
+    }
+
+    public function test_paso_5_10_4a_p1_02_additional_purchase_evidence_resolution_and_preservation(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+        $acc = $this->createAccount($admin, 'CuentaP102', '100100405');
+
+        $this->createSyscomOrder($acc, '2000019950000001', 4510000501, 'SYSCOM-AP', 2, 8971.48, 6898.22, '576-ORIG', 'cancelled', 'cancelled', ['cancel_detail' => ['code' => 'pack_splitted']]);
+        // Sucesor 1: se confirma documentalmente que NO hubo compra adicional -> usa costo histórico original (3449.11)
+        $this->createSyscomOrder($acc, '2000019950000002', 4510000502, 'SYSCOM-AP', 1, 4580.74, 3441.71, '576-SUC-1');
+        // Sucesor 2: se confirma documentalmente que SÍ hubo compra adicional real -> conserva su costo propio (3441.71) y queda pendiente
+        $this->createSyscomOrder($acc, '2000019950000003', 4510000503, 'SYSCOM-AP', 1, 4390.74, 3441.71, '576-SUC-2');
+
+        config(['profitability.approved_split_pack_relations' => [[
+            'meli_account_id' => $acc->id,
+            'original_order_id' => '2000019950000001',
+            'approved' => true,
+            'invoice_verified' => true,
+            'invoice_reference' => 'FA26/2139987',
+            'successors' => [
+                [
+                    'order_id' => '2000019950000002',
+                    'units' => 1,
+                    'additional_purchase_evidence' => [
+                        'status' => SplitPackReconciliationService::ADDITIONAL_PURCHASE_NONE_CONFIRMED,
+                        'approved' => true,
+                        'reference' => 'PORTAL-SYSCOM-NO-DUP-001',
+                    ],
+                ],
+                [
+                    'order_id' => '2000019950000003',
+                    'units' => 1,
+                    'additional_purchase_evidence' => [
+                        'status' => SplitPackReconciliationService::ADDITIONAL_PURCHASE_CONFIRMED,
+                        'approved' => true,
+                        'reference' => 'FACTURA-ADICIONAL-999',
+                    ],
+                ],
+            ],
+        ]]]);
+
+        /** @var ProfitabilityService $prof */
+        $prof = app(ProfitabilityService::class);
+        $summary = $prof->getSummary(['period' => 'este_mes', 'account_id' => (string) $acc->id, 'channel' => 'syscom'], $admin);
+        $rows = collect($summary['orders']->items())->keyBy('order_id');
+        $sp = $summary['metrics']['profit_breakdown']['split_pack_summary'];
+
+        $rowNoAdd = $rows['2000019950000002'];
+        $this->assertFalse($rowNoAdd['split_pack_possible_duplicate_purchase']);
+        $this->assertSame(SplitPackReconciliationService::ADDITIONAL_PURCHASE_NONE_CONFIRMED, $rowNoAdd['split_pack_additional_purchase_status']);
+        $this->assertSame(3449.11, (float) $rowNoAdd['product_cost']);
+
+        $rowAdd = $rows['2000019950000003'];
+        $this->assertTrue($rowAdd['split_pack_possible_duplicate_purchase']);
+        $this->assertSame(SplitPackReconciliationService::ADDITIONAL_PURCHASE_CONFIRMED, $rowAdd['split_pack_additional_purchase_status']);
+        $this->assertSame(3441.71, (float) $rowAdd['product_cost']);
+        $this->assertFalse((bool) $rowAdd['is_commission_eligible']);
+        $this->assertContains('split_pack_additional_purchase_pending_resolution', $rowAdd['commission_exclusion_reasons']);
+        $this->assertSame(1, $sp['additional_purchase_confirmed_count']);
+        $this->assertFalse((bool) config('profitability.official_settlements_enabled'));
+    }
+
+    public function test_paso_5_10_4a_p1_03_partial_date_filters_and_rejected_relations_visible_in_dashboard_and_csv(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+        $acc = $this->createAccount($admin, 'CuentaP103', '100100406');
+
+        // Original en día 10; sucesor 1 en día 10; sucesor 2 en día 20 (fuera del filtro parcial 10..12)
+        $this->createSyscomOrder($acc, '2000019960000001', 4510000601, 'SYSCOM-PF', 2, 2000.00, 1400.00, 'F-PF', 'cancelled', 'cancelled', ['cancel_detail' => ['code' => 'pack_splitted']], ['created_at' => Carbon::parse('2026-11-10 18:00:00', 'UTC')]);
+        $this->createSyscomOrder($acc, '2000019960000002', 4510000602, 'SYSCOM-PF', 1, 1000.00, 700.00, 'F-PF', 'paid', 'delivered', [], ['created_at' => Carbon::parse('2026-11-10 20:00:00', 'UTC')]);
+        $this->createSyscomOrder($acc, '2000019960000003', 4510000603, 'SYSCOM-PF', 1, 1000.00, 700.00, 'F-PF', 'paid', 'delivered', [], ['created_at' => Carbon::parse('2026-11-20 18:00:00', 'UTC')]);
+
+        config(['profitability.approved_split_pack_relations' => [
+            [
+                'meli_account_id' => $acc->id,
+                'original_order_id' => '2000019960000001',
+                'approved' => true,
+                'invoice_verified' => true,
+                'invoice_reference' => 'FA-PF-1',
+                'successors' => [
+                    ['order_id' => '2000019960000002', 'units' => 1],
+                    ['order_id' => '2000019960000003', 'units' => 1],
+                ],
+            ],
+            [
+                'meli_account_id' => $acc->id,
+                'original_order_id' => '2000019969999999',
+                'approved' => 'false',
+                'invoice_verified' => false,
+                'successors' => [['order_id' => '2000019960000002', 'units' => 1]],
+            ],
+        ]]);
+
+        /** @var ProfitabilityService $prof */
+        $prof = app(ProfitabilityService::class);
+        $partial = $prof->getSummary([
+            'period' => 'custom',
+            'from' => '2026-11-10',
+            'to' => '2026-11-12',
+            'account_id' => (string) $acc->id,
+            'channel' => 'syscom',
+        ], $admin);
+
+        // En el filtro parcial (solo original + sucesor 1): venta neta 1000.00, costo asignado 700.00, utilidad 300.00
+        $this->assertSame(1000.00, (float) $partial['metrics']['total_sales_net']);
+        $this->assertSame(700.00, (float) $partial['metrics']['total_product_cost']);
+        $this->assertSame(300.00, (float) $partial['metrics']['total_operating_profit_estimated']);
+        $this->assertSame(1, $partial['metrics']['profit_breakdown']['split_pack_summary']['rejected_relations_count']);
+
+        // Verificar que CSV reporta la relación rechazada y su motivo
+        $resp = $this->actingAs($admin)->get('/rentabilidad-comisiones/export?period=custom&from=2026-11-10&to=2026-11-12&account_id='.$acc->id.'&channel=syscom');
+        $resp->assertOk();
+        $csv = $resp->streamedContent();
+        $this->assertStringContainsString('Relaciones Division Paquete Rechazadas (1):', $csv);
+        $this->assertStringContainsString('2000019969999999:relation_not_strictly_approved', $csv);
+    }
 }
