@@ -883,8 +883,10 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                 </span>
                             </div>
                         </div>
-                        <div className="mt-2 text-[11px] text-slate-500 dark:text-neutral-400">
-                            Devoluciones disjuntas ({retClass.total_cancelled_or_returned_count ?? 0}): {retClass.pending_physical_recovery?.orders_count ?? 0} pend. física · {retClass.pending_financial_resolution?.orders_count ?? 0} pend. financiera · {retClass.cancellations_without_proven_loss?.orders_count ?? 0} canc. sin pérdida · {retClass.resolved_with_definitive_loss?.orders_count ?? 0} res. con pérdida · {retClass.resolved_without_loss?.orders_count ?? 0} res. sin pérdida.
+                        <div className="mt-2 space-y-1 text-[11px] text-slate-500 dark:text-neutral-400">
+                            <div>
+                                Devoluciones y cancelaciones disjuntas ({retClass.total_cancelled_or_returned_count ?? 0}): {retClass.administrative_split_pack_linked?.orders_count ?? 0} división admin. vinculada · {retClass.administrative_split_pack_pending_link?.orders_count ?? 0} división pend. vinculación · {retClass.cancellations_without_confirmed_purchase?.orders_count ?? 0} canc. sin compra comprobada · {retClass.pending_physical_recovery?.orders_count ?? 0} devolución física pend. · {retClass.pending_financial_resolution?.orders_count ?? 0} pend. financiera · {retClass.cancellations_without_proven_loss?.orders_count ?? 0} canc. sin pérdida · {retClass.resolved_with_definitive_loss?.orders_count ?? 0} pérdida confirmada · {retClass.resolved_without_loss?.orders_count ?? 0} res. sin pérdida.
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -1123,7 +1125,17 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                             <td className="py-3 px-3 space-y-1">
                                                 {isCancelled ? (
                                                     <div className="space-y-1">
-                                                        <StatusPill label="Cancelada / Devuelta" tone="rose" />
+                                                        {order.economic_cancellation_type === 'administrative_split_pack_linked' ? (
+                                                            <StatusPill label="División admin. (vinculada)" tone="slate" />
+                                                        ) : order.economic_cancellation_type === 'administrative_split_pack_pending_link' ? (
+                                                            <StatusPill label="División pend. vinculación" tone="amber" />
+                                                        ) : order.economic_cancellation_type === 'cancellation_without_confirmed_purchase' ? (
+                                                            <StatusPill label="Canc. sin compra comprobada" tone="amber" />
+                                                        ) : order.economic_cancellation_type === 'physical_return_pending' ? (
+                                                            <StatusPill label="Devolución física pendiente" tone="rose" />
+                                                        ) : (
+                                                            <StatusPill label="Cancelada / Devuelta" tone="rose" />
+                                                        )}
                                                         {renderReturnStatusBadge(order)}
                                                         <div>{renderReconciliationBadge(order)}</div>
                                                         {order.has_cross_month_adjustments && (
@@ -1138,6 +1150,12 @@ export default function ProfitabilityIndex({ metrics = {}, timeline = [], orders
                                                 ) : (
                                                     <div className="space-y-1">
                                                         <StatusPill label={order.shipping_status !== '—' ? order.shipping_status : 'Activa'} tone="emerald" />
+                                                        {order.split_pack_role === 'successor_linked' && (
+                                                            <div><StatusPill label="Sucesora división" tone="blue" /></div>
+                                                        )}
+                                                        {order.split_pack_possible_duplicate_purchase && (
+                                                            <div><StatusPill label="Posible compra duplicada" tone="amber" /></div>
+                                                        )}
                                                         {renderReturnStatusBadge(order)}
                                                         <div>{renderReconciliationBadge(order)}</div>
                                                         {order.has_cross_month_adjustments && (

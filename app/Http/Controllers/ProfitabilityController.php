@@ -284,6 +284,7 @@ class ProfitabilityController extends Controller
             fputcsv($handle, ['Utilidad Operativa Verificada vs Estimada (conjuntos disjuntos):', $fmtSummaryMoney($pb['operating_profit_verified']['amount'] ?? null).' ('.($pb['operating_profit_verified']['orders_count'] ?? 0).' ord.) / '.$fmtSummaryMoney($pb['operating_profit_estimated_only']['amount'] ?? null).' ('.($pb['operating_profit_estimated_only']['orders_count'] ?? 0).' ord.)']);
             fputcsv($handle, ['Base Economica Neta Verificada (positivas - perdidas activas - perdidas definitivas devoluciones):', $fmtSummaryMoney($econBase['net_verified_economic_base'] ?? null).' | Positivas: $'.number_format((float) ($econBase['verified_positive_profit'] ?? 0), 2).' | Perd. activas: -$'.number_format((float) ($econBase['verified_active_losses'] ?? 0), 2).' | Perd. def. dev.: -$'.number_format((float) ($econBase['returns_definitive_losses'] ?? 0), 2).' | Recup. mercancia: $'.number_format((float) ($econBase['confirmed_merchandise_recoveries'] ?? 0), 2)]);
             fputcsv($handle, ['Clasificacion Disjunta Devoluciones (pend. fisica / pend. financiera / canc. sin perdida / res. con perdida / res. sin perdida):', ($retClass['pending_physical_recovery']['orders_count'] ?? 0).' / '.($retClass['pending_financial_resolution']['orders_count'] ?? 0).' / '.($retClass['cancellations_without_proven_loss']['orders_count'] ?? 0).' / '.($retClass['resolved_with_definitive_loss']['orders_count'] ?? 0).' / '.($retClass['resolved_without_loss']['orders_count'] ?? 0)]);
+            fputcsv($handle, ['Divisiones Paquete y Cancelaciones sin Adquisicion Comprobada (admin. vinculada / pend. vinculacion / sin compra comprobada):', ($retClass['administrative_split_pack_linked']['orders_count'] ?? 0).' / '.($retClass['administrative_split_pack_pending_link']['orders_count'] ?? 0).' / '.($retClass['cancellations_without_confirmed_purchase']['orders_count'] ?? 0).' (costo catalogo ref: $'.number_format((float) ($retClass['cancellations_without_confirmed_purchase']['estimated_catalog_cost'] ?? 0), 2).', costo incurrido: DESCONOCIDO)']);
             fputcsv($handle, ['Utilidad Operativa del Subconjunto con Informacion Fiscal:', $fmtSummaryMoney($cfCov['operating_profit_subset'] ?? null, '$', (bool) ($cfCov['is_partial'] ?? false))]);
             fputcsv($handle, ['Retenciones del Subconjunto Fiscal:', $fmtSummaryMoney($cfCov['taxes_subset'] ?? null, '-$', (bool) ($cfCov['is_partial'] ?? false))]);
             fputcsv($handle, ['FLUJO NETO ESTIMADO DEL SUBCONJUNTO FISCAL:', $fmtSummaryMoney($metrics['total_net_profit'] ?? null, '$', (bool) ($cfCov['is_partial'] ?? false))]);
@@ -375,6 +376,11 @@ class ProfitabilityController extends Controller
                 'Perdida Definitiva Consolidada (MXN)',
                 'Valor Recuperable Activo (MXN)',
                 'Flujo Efectivo Conciliado (MXN)',
+                'Tipo Cancelacion Economica',
+                'Estado Division Paquete',
+                'Costo Estimado Catalogo Ref (MXN)',
+                'Costo Incurrido Confirmado (MXN)',
+                'Diferencia Costo Division (MXN)',
             ]);
 
             $bridgeAuditRows = [];
@@ -445,6 +451,11 @@ class ProfitabilityController extends Controller
                     $fmtNullable($cons['definitive_loss'] ?? null, 'PENDIENTE'),
                     $fmtNullable($cons['recoverable_merchandise_asset'] ?? null, 'PENDIENTE'),
                         $fmtNullable($cons['reconciled_cashflow'] ?? null, 'PENDIENTE_EFECTIVO'),
+                        $safeText($order['economic_cancellation_label'] ?? '—'),
+                        $safeText($order['split_pack_role'] ?? 'none'),
+                        $fmtNullable($order['estimated_catalog_cost'] ?? null, 'NO_APLICA'),
+                        $fmtNullable($order['incurred_acquisition_cost'] ?? null, 'DESCONOCIDO'),
+                        $fmtNullable($order['split_pack_cost_difference'] ?? null, 'NO_APLICA'),
                     ]);
 
                     if (! $isReturned && ($order['operating_profit_estimated'] ?? null) === null) {

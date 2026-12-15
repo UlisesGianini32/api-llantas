@@ -36,4 +36,13 @@ return [
     'summary_cache_ttl_seconds' => max(0, (int) env('PROFITABILITY_SUMMARY_CACHE_TTL', 300)),
     'summary_cache_lock_seconds' => max(5, (int) env('PROFITABILITY_SUMMARY_CACHE_LOCK_SECONDS', 45)),
     'summary_cache_lock_wait_seconds' => max(1, (int) env('PROFITABILITY_SUMMARY_CACHE_LOCK_WAIT_SECONDS', 10)),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Relaciones explícitas y aprobadas de paquetes divididos (PASO 5.10.4)
+    |--------------------------------------------------------------------------
+    | Vacío por defecto: jamás se vinculan órdenes originales pack_splitted con
+    | sucesoras automáticamente por SKU, cantidad, fecha o importe.
+    */
+    'approved_split_pack_relations' => [],
 ];

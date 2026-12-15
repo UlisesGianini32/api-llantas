@@ -22,12 +22,12 @@ use Illuminate\Support\Facades\Schema;
  */
 class ProfitabilityCacheService
 {
-    // v4: esquema de resumen actualizado (PASO 5.9.1-D: reconocimiento explícito de raw.static_tags.meli_resale)
+    // v5: esquema de resumen actualizado (PASO 5.10.4: tratamiento económico de pack_splitted y cancelaciones sin compra)
     private const GLOBAL_VERSION_KEY = 'profitability:v4:global_version';
 
     private const ACCOUNT_VERSION_PREFIX = 'profitability:v4:account_version:';
 
-    private const SUMMARY_KEY_PREFIX = 'profitability:v4:summary:';
+    private const SUMMARY_KEY_PREFIX = 'profitability:v5:summary:';
 
     private const STALE_KEY_SUFFIX = ':stale';
 
@@ -221,6 +221,7 @@ class ProfitabilityCacheService
             'search' => (string) ($normalizedParams['search'] ?? ''),
             'fallback_fee_pct' => number_format((float) ($normalizedParams['fallback_fee_pct'] ?? 15.0), 4, '.', ''),
             'tz' => (string) config('profitability.accounting_timezone', 'America/Hermosillo'),
+            'split_pack_hash' => hash('sha256', json_encode(config('profitability.approved_split_pack_relations', []), JSON_UNESCAPED_UNICODE) ?: '[]'),
         ];
 
         $hash = hash('sha256', json_encode($payload, JSON_UNESCAPED_UNICODE) ?: serialize($payload));

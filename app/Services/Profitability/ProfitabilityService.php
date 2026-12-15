@@ -50,12 +50,16 @@ class ProfitabilityService
     /** @var array<string, mixed> */
     protected array $schemaCache = [];
 
+    /** @var array{linked_originals: array<string, array<string, mixed>>, linked_successors: array<string, array<string, mixed>>, rejected_relations: list<array<string, mixed>>}|null */
+    protected ?array $splitPackLinkMap = null;
+
     public function __construct(
         protected SyscomProductPricingService $syscomPricing,
         protected ?OrderConsolidatedEconomicsService $consolidatedEconomics = null,
         protected ?AccountingPeriodSummaryService $accountingPeriodSummary = null,
         protected ?MeliSaleModalityClassifier $modalityClassifier = null,
         protected ?ProfitabilityCacheService $profitabilityCache = null,
+        protected ?SplitPackReconciliationService $splitPackService = null,
     ) {}
 
     /**
@@ -318,6 +322,15 @@ class ProfitabilityService
                 'is_commission_eligible' => (bool) ($row['is_commission_eligible'] ?? false),
                 'commission_exclusion_reasons' => $row['commission_exclusion_reasons'] ?? [],
                 'has_syscom_folio' => filled($row['syscom_order_folio'] ?? null),
+                'cancel_detail_code' => $row['cancel_detail_code'] ?? null,
+                'is_pack_splitted' => (bool) ($row['is_pack_splitted'] ?? false),
+                'split_pack_role' => $row['split_pack_role'] ?? 'none',
+                'economic_cancellation_type' => $row['economic_cancellation_type'] ?? null,
+                'acquisition_evidence_status' => $row['acquisition_evidence_status'] ?? null,
+                'estimated_catalog_cost' => $row['estimated_catalog_cost'] ?? null,
+                'incurred_acquisition_cost' => $row['incurred_acquisition_cost'] ?? null,
+                'split_pack_possible_duplicate_purchase' => (bool) ($row['split_pack_possible_duplicate_purchase'] ?? false),
+                'split_pack_cost_difference_cents' => $row['split_pack_cost_difference_cents'] ?? null,
                 'consolidated' => $cons ? [
                     'order_id' => $cons['order_id'],
                     'quality_state' => $cons['quality_state'],
@@ -1031,6 +1044,74 @@ class ProfitabilityService
         $costHasHistoricalEvidence = $costResolution['has_historical_evidence'];
         $physicalUnits = $costResolution['physical_units'];
 
+        // 5.1 PASO 5.10.4 — Paquetes divididos (pack_splitted) y cancelaciones sin compra confirmada
+        $splitSvc = $this->splitPackService ??= new SplitPackReconciliationService();
+        $cancelDetailCode = $splitSvc->extractCancelDetailCode($order);
+        $isPackSplitted = $cancelDetailCode === SplitPackReconciliationService::CANCEL_CODE_PACK_SPLITTED;
+        $splitPackMap = $this->resolveApprovedSplitPackLinkMap();
+        $orderAccountKey = ((int) ($order->meli_account_id ?? 0)).':'.trim((string) $order->order_id);
+        $linkedOriginalInfo = $splitPackMap['linked_originals'][$orderAccountKey] ?? null;
+        $linkedSuccessorInfo = $splitPackMap['linked_successors'][$orderAccountKey] ?? null;
+
+        $splitPackRole = match (true) {
+            $isPackSplitted && $linkedOriginalInfo !== null => 'original_linked',
+            $isPackSplitted => 'original_pending_link',
+            ! $isCancelledOrReturned && $linkedSuccessorInfo !== null => 'successor_linked',
+            default => 'none',
+        };
+
+        $splitPackPossibleDuplicatePurchase = false;
+        $splitPackCostDifferenceCents = null;
+        $splitPackLocalRegisteredCost = null;
+        $splitPackInvoiceVerified = null;
+        $splitPackBlocksCommission = false;
+        $splitPackExclusionReasons = [];
+
+        if ($splitPackRole === 'successor_linked' && is_array($linkedSuccessorInfo)) {
+            // Reconciliar costo histórico desde la orden original aprobada en centavos exactos (sin doble conteo)
+            $allocatedCents = (int) $linkedSuccessorInfo['allocated_cost_cents'];
+            $localRegCents = $linkedSuccessorInfo['local_registered_cost_cents'];
+            $splitPackLocalRegisteredCost = $localRegCents !== null ? round($localRegCents / 100, 2) : null;
+            $splitPackCostDifferenceCents = $linkedSuccessorInfo['cost_difference_cents'];
+            $splitPackPossibleDuplicatePurchase = (bool) ($linkedSuccessorInfo['possible_duplicate_purchase'] ?? false);
+            $splitPackInvoiceVerified = (bool) ($linkedSuccessorInfo['invoice_verified'] ?? false);
+
+            $productCost = round($allocatedCents / 100, 2);
+            $costStatus = $splitPackInvoiceVerified ? 'confirmed' : 'estimated';
+            $costSource = $splitPackInvoiceVerified
+                ? 'split_pack_allocated_verified'
+                : 'split_pack_allocated_pending_invoice';
+            $costHasHistoricalEvidence = $splitPackInvoiceVerified;
+
+            if (! $splitPackInvoiceVerified) {
+                $splitPackBlocksCommission = true;
+                $splitPackExclusionReasons[] = 'split_pack_invoice_pending_verification';
+            }
+            if ($splitPackPossibleDuplicatePurchase) {
+                $splitPackBlocksCommission = true;
+                $splitPackExclusionReasons[] = 'split_pack_duplicate_purchase_pending_verification';
+            }
+        }
+
+        // Separar costo estimado de catálogo vs costo efectivamente incurrido en cancelaciones sin compra automática
+        $hasNoAutomaticPurchaseEvidence = $isCancelledOrReturned
+            && ! $isPackSplitted
+            && $splitSvc->hasNoAutomaticPurchaseEvidence($order, $channel);
+        $estimatedCatalogCost = $costStatus === 'estimated' ? $productCost : null;
+        $incurredAcquisitionCost = ($costStatus === 'confirmed' && $costHasHistoricalEvidence) ? $productCost : null;
+        $acquisitionEvidenceStatus = match (true) {
+            $splitPackRole === 'original_linked' => 'transferred_to_split_pack_successors',
+            $splitPackRole === 'original_pending_link' => 'split_pack_pending_link',
+            $hasNoAutomaticPurchaseEvidence => 'no_automatic_purchase_evidence',
+            $costStatus === 'confirmed' && $costHasHistoricalEvidence => 'confirmed_historical_purchase',
+            $costStatus === 'estimated' => 'catalog_estimate_only',
+            default => 'unknown',
+        };
+        if ($hasNoAutomaticPurchaseEvidence) {
+            // No asumir costo incurrido $0 ni pérdida confirmada; separar referencia de catálogo de costo real desconocido
+            $incurredAcquisitionCost = null;
+        }
+
         // 5.5 Conciliación financiera del ledger local (estrictamente solo lectura)
         $centsToMxn = static fn (?int $cents): ?float => $cents !== null ? round($cents / 100, 2) : null;
 
@@ -1215,9 +1296,13 @@ class ProfitabilityService
         if (! $hasConfirmedShipping) {
             $commissionExclusionReasons[] = 'unconfirmed_shipping_cost';
         }
+        foreach ($splitPackExclusionReasons as $spReason) {
+            $commissionExclusionReasons[] = $spReason;
+        }
         $commissionExclusionReasons = array_values(array_unique($commissionExclusionReasons));
 
         $isVerifiedOperating = ! $blocksDefinitiveProfit
+            && ! $splitPackBlocksCommission
             && $operatingProfitEstimated !== null
             && $hasConfirmedHistoricalCost
             && $hasRealCommission
@@ -1227,6 +1312,24 @@ class ProfitabilityService
             && ! $hasIncompleteSourceData;
 
         $isCommissionEligible = $isVerifiedOperating && $commissionExclusionReasons === [];
+
+        // Clasificación económica explícita para cancelaciones/devoluciones (PASO 5.10.4)
+        $economicCancellationType = null;
+        if ($isCancelledOrReturned) {
+            $hasPhysicalReturnSignal = in_array($returnStatus, ['label_generated', 'in_transit', 'refunded_pending_physical', 'delivered_pending_inspection', 'return_pending'], true)
+                || in_array(mb_strtolower(trim((string) ($order->shipping_status ?? ''))), ['returned', 'returning_to_sender'], true)
+                || $reconciliationStatus === 'return_pending_physical';
+            if ($splitPackRole === 'original_linked') {
+                $economicCancellationType = SplitPackReconciliationService::TYPE_ADMIN_SPLIT_LINKED;
+            } elseif ($splitPackRole === 'original_pending_link') {
+                $economicCancellationType = SplitPackReconciliationService::TYPE_ADMIN_SPLIT_PENDING;
+            } elseif ($hasPhysicalReturnSignal) {
+                $economicCancellationType = SplitPackReconciliationService::TYPE_PHYSICAL_RETURN_PENDING;
+            } elseif ($hasNoAutomaticPurchaseEvidence) {
+                $economicCancellationType = SplitPackReconciliationService::TYPE_CANCELLATION_NO_PURCHASE;
+            }
+        }
+        $economicCancellationLabel = $splitSvc->labelForEconomicCancellationType($economicCancellationType);
 
         $firstItem = $order->items->first();
         $title = $firstItem?->title ?? 'Pedido #'.$order->order_id;
@@ -1271,6 +1374,20 @@ class ProfitabilityService
             'status' => $order->status,
             'shipping_status' => $order->shipping_status ?? '—',
             'is_cancelled_or_returned' => $isCancelledOrReturned,
+            'cancel_detail_code' => $cancelDetailCode,
+            'is_pack_splitted' => $isPackSplitted,
+            'split_pack_role' => $splitPackRole,
+            'split_pack_info' => $linkedOriginalInfo ?? $linkedSuccessorInfo,
+            'split_pack_possible_duplicate_purchase' => $splitPackPossibleDuplicatePurchase,
+            'split_pack_local_registered_cost' => $splitPackLocalRegisteredCost,
+            'split_pack_cost_difference_cents' => $splitPackCostDifferenceCents,
+            'split_pack_cost_difference' => $splitPackCostDifferenceCents !== null ? round($splitPackCostDifferenceCents / 100, 2) : null,
+            'split_pack_invoice_verified' => $splitPackInvoiceVerified,
+            'economic_cancellation_type' => $economicCancellationType,
+            'economic_cancellation_label' => $economicCancellationLabel,
+            'acquisition_evidence_status' => $acquisitionEvidenceStatus,
+            'estimated_catalog_cost' => $estimatedCatalogCost,
+            'incurred_acquisition_cost' => $incurredAcquisitionCost,
             'return_financial_status' => $returnFinancialStatus,
             'cancellation_reason' => $this->resolveCancellationReason($order),
             'syscom_order_folio' => $order->syscom_order_folio,
@@ -2253,12 +2370,22 @@ class ProfitabilityService
 
     protected function resolveCancellationReason(MeliOrder $order): ?string
     {
+        $splitSvc = $this->splitPackService ??= new SplitPackReconciliationService();
+        $cancelCode = $splitSvc->extractCancelDetailCode($order);
+        if ($cancelCode === SplitPackReconciliationService::CANCEL_CODE_PACK_SPLITTED) {
+            return 'Cancelación administrativa por división de paquete (pack_splitted)';
+        }
+
         if ($order->syscom_order_cancelled_at !== null) {
             return 'Cancelado en SYSCOM ('.$order->syscom_order_cancelled_at->format('d/m/Y').')';
         }
 
         $status = mb_strtolower(trim((string) $order->status));
         if (in_array($status, ['cancelled', 'canceled'], true)) {
+            if ($cancelCode !== null) {
+                return "Cancelado en Mercado Libre ({$cancelCode})";
+            }
+
             return 'Cancelado en Mercado Libre';
         }
 
@@ -3361,10 +3488,18 @@ class ProfitabilityService
         $deliveredOrders = $orders->filter(fn (array $o) => ! (bool) ($o['is_cancelled_or_returned'] ?? false));
         $deliveredCount = $deliveredOrders->count();
 
+        // PASO 5.10.4: Las divisiones administrativas vinculadas (pack_splitted) no duplican venta bruta ni exposición de devoluciones
+        $nonAdminSplitCancelledOrders = $cancelledOrders->filter(
+            fn (array $o): bool => ($o['economic_cancellation_type'] ?? null) !== SplitPackReconciliationService::TYPE_ADMIN_SPLIT_LINKED
+        );
+        $nonAdminSplitOrders = $orders->filter(
+            fn (array $o): bool => ($o['economic_cancellation_type'] ?? null) !== SplitPackReconciliationService::TYPE_ADMIN_SPLIT_LINKED
+        );
+
         $centsToFloat = static fn (?int $cents): ?float => $cents !== null ? round($cents / 100, 2) : null;
 
-        $grossSalesCents = $this->sumMetricCents($orders, 'gross_sale');
-        $returnsAmountCents = $this->sumMetricCents($cancelledOrders, 'gross_sale');
+        $grossSalesCents = $this->sumMetricCents($nonAdminSplitOrders, 'gross_sale');
+        $returnsAmountCents = $this->sumMetricCents($nonAdminSplitCancelledOrders, 'gross_sale');
         $netSalesCents = $this->sumMetricCents($deliveredOrders, 'gross_sale');
 
         $productCostCents = $this->sumNullableMetricCents($deliveredOrders, 'product_cost');
@@ -3622,8 +3757,11 @@ class ProfitabilityService
             }
         }
 
-        // P1-01: Clasificación real de cancelaciones/devoluciones en 5 conjuntos estrictamente DISJUNTOS (0 doble conteo)
+        // P1-01 + PASO 5.10.4: Clasificación real de cancelaciones/devoluciones en 8 conjuntos estrictamente DISJUNTOS (0 doble conteo)
         $returnsClassification = [
+            'administrative_split_pack_linked' => ['orders_count' => 0, 'gross_amount_cents' => 0],
+            'administrative_split_pack_pending_link' => ['orders_count' => 0, 'gross_amount_cents' => 0],
+            'cancellations_without_confirmed_purchase' => ['orders_count' => 0, 'gross_amount_cents' => 0, 'estimated_catalog_cost_cents' => 0],
             'cancellations_without_proven_loss' => ['orders_count' => 0, 'gross_amount_cents' => 0],
             'pending_physical_recovery' => ['orders_count' => 0, 'gross_amount_cents' => 0, 'also_pending_financial_count' => 0],
             'pending_financial_resolution' => ['orders_count' => 0, 'gross_amount_cents' => 0],
@@ -3653,6 +3791,22 @@ class ProfitabilityService
 
         foreach ($cancelledOrders as $cOrd) {
             $grossC = (int) round(((float) ($cOrd['gross_sale'] ?? 0.0)) * 100);
+            $econCancelType = $cOrd['economic_cancellation_type'] ?? null;
+
+            // 1) Divisiones administrativas por paquete dividido (pack_splitted) -> nunca son devolución física automática
+            if ($econCancelType === SplitPackReconciliationService::TYPE_ADMIN_SPLIT_LINKED) {
+                $returnsClassification['administrative_split_pack_linked']['orders_count']++;
+                $returnsClassification['administrative_split_pack_linked']['gross_amount_cents'] += $grossC;
+
+                continue;
+            }
+            if ($econCancelType === SplitPackReconciliationService::TYPE_ADMIN_SPLIT_PENDING) {
+                $returnsClassification['administrative_split_pack_pending_link']['orders_count']++;
+                $returnsClassification['administrative_split_pack_pending_link']['gross_amount_cents'] += $grossC;
+
+                continue;
+            }
+
             $cons = is_array($cOrd['consolidated'] ?? null) ? $cOrd['consolidated'] : null;
             $pendingReasons = is_array($cons['pending_reasons'] ?? null) ? $cons['pending_reasons'] : [];
             $hasEconomicBlockers = array_intersect($pendingReasons, $economicBlockerStates) !== [];
@@ -3674,12 +3828,19 @@ class ProfitabilityService
                 continue;
             }
 
-            $isPhysicalPending = array_intersect($pendingReasons, $physicalPendingStates) !== []
+            $isPhysicalPending = $econCancelType === SplitPackReconciliationService::TYPE_PHYSICAL_RETURN_PENDING
+                || array_intersect($pendingReasons, $physicalPendingStates) !== []
                 || in_array($retStatus, ['label_generated', 'in_transit', 'refunded_pending_physical', 'delivered_pending_inspection', 'return_pending'], true);
             $isFinancialPending = array_intersect($pendingReasons, $financialPendingStates) !== []
                 || $recStatus === 'disputed';
 
-            if ($isPhysicalPending) {
+            if ($econCancelType === SplitPackReconciliationService::TYPE_CANCELLATION_NO_PURCHASE) {
+                $returnsClassification['cancellations_without_confirmed_purchase']['orders_count']++;
+                $returnsClassification['cancellations_without_confirmed_purchase']['gross_amount_cents'] += $grossC;
+                if (($cOrd['estimated_catalog_cost'] ?? null) !== null) {
+                    $returnsClassification['cancellations_without_confirmed_purchase']['estimated_catalog_cost_cents'] += (int) round(((float) $cOrd['estimated_catalog_cost']) * 100);
+                }
+            } elseif ($isPhysicalPending) {
                 $returnsClassification['pending_physical_recovery']['orders_count']++;
                 $returnsClassification['pending_physical_recovery']['gross_amount_cents'] += $grossC;
                 if ($isFinancialPending) {
@@ -3694,14 +3855,33 @@ class ProfitabilityService
             }
         }
 
-        $pendingReturnsCount = $returnsClassification['cancellations_without_proven_loss']['orders_count']
+        // Las divisiones administrativas ya vinculadas NO cuentan como devolución/cancelación pendiente
+        $pendingReturnsCount = $returnsClassification['administrative_split_pack_pending_link']['orders_count']
+            + $returnsClassification['cancellations_without_confirmed_purchase']['orders_count']
+            + $returnsClassification['cancellations_without_proven_loss']['orders_count']
             + $returnsClassification['pending_physical_recovery']['orders_count']
             + $returnsClassification['pending_financial_resolution']['orders_count'];
-        $pendingReturnsGrossCents = $returnsClassification['cancellations_without_proven_loss']['gross_amount_cents']
+        $pendingReturnsGrossCents = $returnsClassification['administrative_split_pack_pending_link']['gross_amount_cents']
+            + $returnsClassification['cancellations_without_confirmed_purchase']['gross_amount_cents']
+            + $returnsClassification['cancellations_without_proven_loss']['gross_amount_cents']
             + $returnsClassification['pending_physical_recovery']['gross_amount_cents']
             + $returnsClassification['pending_financial_resolution']['gross_amount_cents'];
 
         $returnsClassificationFormatted = [
+            'administrative_split_pack_linked' => [
+                'orders_count' => $returnsClassification['administrative_split_pack_linked']['orders_count'],
+                'gross_amount' => round($returnsClassification['administrative_split_pack_linked']['gross_amount_cents'] / 100, 2),
+            ],
+            'administrative_split_pack_pending_link' => [
+                'orders_count' => $returnsClassification['administrative_split_pack_pending_link']['orders_count'],
+                'gross_amount' => round($returnsClassification['administrative_split_pack_pending_link']['gross_amount_cents'] / 100, 2),
+            ],
+            'cancellations_without_confirmed_purchase' => [
+                'orders_count' => $returnsClassification['cancellations_without_confirmed_purchase']['orders_count'],
+                'gross_amount' => round($returnsClassification['cancellations_without_confirmed_purchase']['gross_amount_cents'] / 100, 2),
+                'estimated_catalog_cost' => round($returnsClassification['cancellations_without_confirmed_purchase']['estimated_catalog_cost_cents'] / 100, 2),
+                'incurred_cost' => null,
+            ],
             'cancellations_without_proven_loss' => [
                 'orders_count' => $returnsClassification['cancellations_without_proven_loss']['orders_count'],
                 'gross_amount' => round($returnsClassification['cancellations_without_proven_loss']['gross_amount_cents'] / 100, 2),
@@ -3727,6 +3907,29 @@ class ProfitabilityService
             'total_cancelled_or_returned_count' => $cancelledOrders->count(),
             'total_pending_determination_count' => $pendingReturnsCount,
             'total_pending_determination_gross' => round($pendingReturnsGrossCents / 100, 2),
+        ];
+
+        $linkedSuccessorsInSet = $orders->filter(fn (array $o): bool => ($o['split_pack_role'] ?? 'none') === 'successor_linked');
+        $possibleDuplicatePurchasesCount = $linkedSuccessorsInSet->filter(fn (array $o): bool => (bool) ($o['split_pack_possible_duplicate_purchase'] ?? false))->count();
+        $totalSplitCostDiffCents = 0;
+        $hasAnySplitCostDiff = false;
+        foreach ($linkedSuccessorsInSet as $ls) {
+            if (($ls['split_pack_cost_difference_cents'] ?? null) !== null) {
+                $hasAnySplitCostDiff = true;
+                $totalSplitCostDiffCents += (int) $ls['split_pack_cost_difference_cents'];
+            }
+        }
+        $splitPackSummary = [
+            'total_split_pack_orders_count' => $returnsClassification['administrative_split_pack_linked']['orders_count']
+                + $returnsClassification['administrative_split_pack_pending_link']['orders_count'],
+            'linked_original_orders_count' => $returnsClassification['administrative_split_pack_linked']['orders_count'],
+            'pending_link_orders_count' => $returnsClassification['administrative_split_pack_pending_link']['orders_count'],
+            'linked_successor_orders_count' => $linkedSuccessorsInSet->count(),
+            'possible_duplicate_purchases_count' => $possibleDuplicatePurchasesCount,
+            'total_cost_difference_cents' => $hasAnySplitCostDiff ? $totalSplitCostDiffCents : null,
+            'total_cost_difference' => $hasAnySplitCostDiff ? round($totalSplitCostDiffCents / 100, 2) : null,
+            'cancellations_without_confirmed_purchase_count' => $returnsClassification['cancellations_without_confirmed_purchase']['orders_count'],
+            'cancellations_without_confirmed_purchase_estimated_cost' => round($returnsClassification['cancellations_without_confirmed_purchase']['estimated_catalog_cost_cents'] / 100, 2),
         ];
 
         $eligibleOrders = $orders->filter(fn (array $o): bool => (bool) ($o['is_commission_eligible'] ?? false));
@@ -3810,6 +4013,7 @@ class ProfitabilityService
                 'gross_amount' => round($pendingReturnsGrossCents / 100, 2),
             ],
             'returns_classification' => $returnsClassificationFormatted,
+            'split_pack_summary' => $splitPackSummary,
             'commission_eligible' => [
                 'base_amount' => $centsToFloat($netVerifiedEconomicBaseCents),
                 'orders_count' => $eligibleOrders->count(),
@@ -4091,6 +4295,86 @@ class ProfitabilityService
         $this->orderChannelCache = [];
         $this->preloadedData = [];
         $this->cachedExchangeRate = null;
+        $this->splitPackLinkMap = null;
+    }
+
+    /**
+     * Resuelve el mapa de relaciones explícitas y aprobadas de paquetes divididos (PASO 5.10.4).
+     * Cuando `config('profitability.approved_split_pack_relations')` está vacío, ejecuta 0 consultas SQL.
+     *
+     * @return array{
+     *     linked_originals: array<string, array<string, mixed>>,
+     *     linked_successors: array<string, array<string, mixed>>,
+     *     rejected_relations: list<array<string, mixed>>
+     * }
+     */
+    protected function resolveApprovedSplitPackLinkMap(): array
+    {
+        if ($this->splitPackLinkMap !== null) {
+            return $this->splitPackLinkMap;
+        }
+
+        $relations = config('profitability.approved_split_pack_relations', []);
+        if (! is_array($relations) || $relations === []) {
+            $this->splitPackLinkMap = [
+                'linked_originals' => [],
+                'linked_successors' => [],
+                'rejected_relations' => [],
+            ];
+
+            return $this->splitPackLinkMap;
+        }
+
+        $orderIdsToLoad = [];
+        foreach ($relations as $rel) {
+            if (! is_array($rel)) {
+                continue;
+            }
+            $orig = trim((string) ($rel['original_order_id'] ?? ''));
+            if ($orig !== '') {
+                $orderIdsToLoad[$orig] = $orig;
+            }
+            if (is_array($rel['successors'] ?? null)) {
+                foreach ($rel['successors'] as $s) {
+                    $sid = trim((string) ($s['order_id'] ?? ''));
+                    if ($sid !== '') {
+                        $orderIdsToLoad[$sid] = $sid;
+                    }
+                }
+            }
+        }
+
+        if ($orderIdsToLoad === []) {
+            $this->splitPackLinkMap = [
+                'linked_originals' => [],
+                'linked_successors' => [],
+                'rejected_relations' => [],
+            ];
+
+            return $this->splitPackLinkMap;
+        }
+
+        $orders = MeliOrder::query()
+            ->with(['items:id,meli_order_id,item_id,sku,title,quantity,unit_price'])
+            ->whereIn('order_id', array_values($orderIdsToLoad))
+            ->get();
+
+        $splitSvc = $this->splitPackService ??= new SplitPackReconciliationService();
+        $this->splitPackLinkMap = $splitSvc->buildApprovedLinkMap(
+            orders: $orders,
+            resolveHistoricalCostCents: function (MeliOrder $ord): ?int {
+                $ch = $this->resolveOrderChannel($ord);
+                $res = $this->resolveOrderCostDetail($ord, $ch);
+                if (! ($res['has_historical_evidence'] ?? false) || ($res['amount'] ?? null) === null) {
+                    return null;
+                }
+
+                return (int) round(((float) $res['amount']) * 100);
+            },
+            approvedRelationsOverride: $relations,
+        );
+
+        return $this->splitPackLinkMap;
     }
 
     /**
