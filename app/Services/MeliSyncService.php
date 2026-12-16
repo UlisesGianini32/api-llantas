@@ -482,7 +482,7 @@ class MeliSyncService
                         ->all();
 
                     $pubsByMlm = MeliPublication::query()
-                        ->select(['id', 'user_id', 'mlm', 'sku', 'status', 'raw'])
+                        ->select(['id', 'user_id', 'mlm', 'sku', 'status', 'sub_status', 'raw'])
                         ->where('user_id', $mlUser->id)
                         ->whereIn('mlm', $mlms)
                         ->get()
@@ -547,6 +547,13 @@ class MeliSyncService
 
                             $pub = $pubsByMlm->get($mlm);
                             $mlStatus = mb_strtolower((string) ($pub->status ?? ''));
+
+                            // Proteger publicaciones moderadas o restringidas: nunca enviar PUT ni reactivar.
+                            if ($pub !== null && MeliPublication::esEstadoRestringido($pub->status, $pub->sub_status)) {
+                                Log::info("MELI SYNC: [SYSCOM] publicación protegida por estado restringido ({$mlStatus}) -> se omite PUT ({$mlm})");
+
+                                continue;
+                            }
 
                             if ($pauseAtOrBelow >= 0 && $stock <= $pauseAtOrBelow) {
                                 $row['status'] = 'paused';
@@ -718,19 +725,25 @@ class MeliSyncService
 
     protected function upsertPublicationFromItemPayload(string $sku, string $mlm, array $item): void
     {
+        $attributes = [
+            'sku' => $sku,
+            'status' => $item['status'] ?? null,
+            'sub_status' => $this->normalizeSubStatusForPublication($item),
+            'permalink' => $item['permalink'] ?? null,
+            'last_sync_at' => now(),
+            'raw' => $item,
+        ];
+
+        if (\App\Services\Syscom\SyscomPublicationSyncService::hasPendingColumn()) {
+            $attributes['syscom_sync_pending_at'] = null;
+        }
+
         MeliPublication::updateOrCreate(
             [
                 'user_id' => $this->user->id,
                 'mlm' => $mlm,
             ],
-            [
-                'sku' => $sku,
-                'status' => $item['status'] ?? null,
-                'sub_status' => $this->normalizeSubStatusForPublication($item),
-                'permalink' => $item['permalink'] ?? null,
-                'last_sync_at' => now(),
-                'raw' => $item,
-            ]
+            $attributes
         );
     }
 

@@ -5,10 +5,12 @@ namespace App\Console\Commands;
 use App\Models\SyscomMeliQueue;
 use App\Models\SyscomProduct;
 use App\Services\MeliSyncService;
+use App\Services\Syscom\SyscomPublicationSyncService;
 use App\Services\SyscomApiService;
 use App\Services\SyscomPortalScraper;
 use App\Support\SyscomPrecioExtractor;
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 class SyscomRefreshHermosilloStockCommand extends Command
@@ -124,7 +126,13 @@ class SyscomRefreshHermosilloStockCommand extends Command
                     }
                 }
             }
-            $h = (int) ($h ?? 0);
+            if ($h === null) {
+                Log::warning('syscom refresh stock: existencia desconocida (sin respuesta confirmada); se conserva stock anterior', [
+                    'id' => $p->syscom_producto_id,
+                ]);
+                continue;
+            }
+            $h = max(0, (int) $h);
 
             // Detalle solo para refrescar precios y total nacional (no para stock de sucursal).
             try {
@@ -158,9 +166,41 @@ class SyscomRefreshHermosilloStockCommand extends Command
             }
             $p->last_synced_at = now();
 
+            $stockChanged = $p->isDirty(['stock_hermosillo', 'total_existencia']);
+            $priceChanged = $p->isDirty(['precio_lista', 'precio_especial', 'precio_descuento']);
             $changed = $p->isDirty();
             if ($changed) {
-                $p->save();
+                $nowTs = now();
+                DB::transaction(static function () use ($p, $stockChanged, $priceChanged, $nowTs): void {
+                    $p->save();
+
+                    if ($stockChanged || $priceChanged) {
+                        $queuePayload = ['updated_at' => $nowTs];
+                        if ($stockChanged) {
+                            $queuePayload['last_stock_synced_at'] = null;
+                        }
+                        if ($priceChanged) {
+                            $queuePayload['last_price_synced_at'] = null;
+                        }
+                        DB::table('syscom_meli_queues')
+                            ->where('syscom_product_id', $p->id)
+                            ->whereNotNull('mlm')
+                            ->where('mlm', '!=', '')
+                            ->update($queuePayload);
+
+                        if (SyscomPublicationSyncService::hasPendingColumn()) {
+                            $sku = strtoupper((string) config('syscom.sku_prefix', 'SYSCOM')).'-'.((int) $p->syscom_producto_id);
+                            DB::table('meli_publications')
+                                ->where('sku', $sku)
+                                ->whereNotNull('mlm')
+                                ->where('mlm', '!=', '')
+                                ->update([
+                                    'syscom_sync_pending_at' => $nowTs,
+                                    'updated_at' => $nowTs,
+                                ]);
+                        }
+                    }
+                });
                 $n++;
             }
 

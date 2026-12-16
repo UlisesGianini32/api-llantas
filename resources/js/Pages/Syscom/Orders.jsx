@@ -23,7 +23,7 @@ function StatCard({ title, value, subtitle, colorClass, badge }) {
     )
 }
 
-export default function SyscomOrders({ orders, filters, stats }) {
+export default function SyscomOrders({ orders, alertOrders = [], filters, stats }) {
     const [ordersList, setOrdersList] = useState(orders?.data || [])
     const [copiedFolio, setCopiedFolio] = useState(null)
     const [notification, setNotification] = useState(null)
@@ -237,6 +237,57 @@ export default function SyscomOrders({ orders, filters, stats }) {
                         </Link>
                     </div>
                 </div>
+
+                {/* Alerta visible en SBS: Pedidos pagados que NO pudieron comprarse en SYSCOM */}
+                {Number(stats?.paidUnpurchasedAlerts || 0) > 0 && (
+                    <div className="rounded-2xl border-2 border-rose-300 bg-rose-50/90 p-5 shadow-sm dark:border-rose-800 dark:bg-rose-950/40">
+                        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                            <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <span className="inline-flex items-center rounded-md bg-rose-600 px-2.5 py-0.5 text-xs font-black uppercase tracking-wider text-white">
+                                        Alerta operativa
+                                    </span>
+                                    <h2 className="text-base font-black text-rose-950 dark:text-rose-100">
+                                        {Number(stats.paidUnpurchasedAlerts).toLocaleString()} pedido(s) pagado(s) en Mercado Libre sin compra confirmada en SYSCOM
+                                    </h2>
+                                </div>
+                                <p className="text-xs text-rose-800 dark:text-rose-200">
+                                    Sin stock Hermosillo: <strong>{Number(stats.paidOutOfStockAlerts || 0)}</strong> · Verificación manual requerida (ambiguos): <strong>{Number(stats.paidAmbiguousAlerts || 0)}</strong>. Revisa el portal SYSCOM antes de reintentar pedidos ambiguos para evitar compras duplicadas.
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => applyFilter({ status: 'error' })}
+                                className="shrink-0 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-bold text-white shadow-2xs transition hover:bg-rose-700"
+                            >
+                                Filtrar errores
+                            </button>
+                        </div>
+
+                        {Array.isArray(alertOrders) && alertOrders.length > 0 && (
+                            <div className="mt-3 flex flex-wrap gap-2">
+                                {alertOrders.slice(0, 8).map((ao) => (
+                                    <button
+                                        key={ao.id}
+                                        type="button"
+                                        onClick={() => applyFilter({ search: ao.order_id, status: 'all' })}
+                                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                                            ao.is_ambiguous
+                                                ? 'border-amber-400 bg-amber-100 text-amber-950 hover:bg-amber-200 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200'
+                                                : 'border-rose-300 bg-white text-rose-900 hover:bg-rose-100 dark:border-rose-800 dark:bg-neutral-900 dark:text-rose-200'
+                                        }`}
+                                        title={ao.error}
+                                    >
+                                        <span className="font-mono">ML-{ao.order_id}</span>
+                                        <span className="text-[10px] font-bold uppercase opacity-80">
+                                            {ao.is_ambiguous ? 'Verificar portal' : ao.is_out_of_stock ? 'Sin stock' : 'Error'}
+                                        </span>
+                                    </button>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                )}
 
                 {/* Métricas del Día */}
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -526,15 +577,24 @@ export default function SyscomOrders({ orders, filters, stats }) {
                                                                 >
                                                                     ✎ Asignar
                                                                 </button>
-                                                                <button
-                                                                    type="button"
-                                                                    disabled={isProcessing}
-                                                                    onClick={() => handleRetrySync(row)}
-                                                                    className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50 dark:border-neutral-700 dark:bg-neutral-800 dark:text-slate-300"
-                                                                    title="Reintentar llamada para generar pedido en SYSCOM"
-                                                                >
-                                                                    🔄
-                                                                </button>
+                                                                {row.is_ambiguous ? (
+                                                                    <span
+                                                                        className="inline-flex items-center rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-900 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-200"
+                                                                        title="Reintento bloqueado: verifica existencia remota en el portal SYSCOM y asigna el folio manualmente si ya existe."
+                                                                    >
+                                                                        🛡️ Verificar portal
+                                                                    </span>
+                                                                ) : (
+                                                                    <button
+                                                                        type="button"
+                                                                        disabled={isProcessing || !row.can_safe_retry}
+                                                                        onClick={() => handleRetrySync(row)}
+                                                                        className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-40 dark:border-neutral-700 dark:bg-neutral-800 dark:text-slate-300"
+                                                                        title={row.can_safe_retry ? 'Reintento individual seguro (verifica existencia Hermosillo y ausencia de compra previa)' : 'No elegible para reintento automático'}
+                                                                    >
+                                                                        🔄
+                                                                    </button>
+                                                                )}
                                                             </>
                                                         )}
 

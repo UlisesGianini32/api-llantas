@@ -504,6 +504,19 @@ return [
          */
         'use_sync_lock' => filter_var(env('SYSCOM_ORDER_USE_SYNC_LOCK', true), FILTER_VALIDATE_BOOL),
         /**
+         * Protección contra ciclos infinitos de reintento automático (R4.5.3).
+         * Tras superar max_auto_attempts se detienen reintentos automáticos hasta revisión/reintento manual.
+         */
+        'max_auto_attempts' => max(1, (int) env('SYSCOM_ORDER_MAX_AUTO_ATTEMPTS', 3)),
+        'retry_backoff_minutes' => array_values(array_filter(array_map(
+            static fn (string $v): int => max(1, (int) trim($v)),
+            explode(',', (string) env('SYSCOM_ORDER_RETRY_BACKOFF_MINUTES', '10,30,120'))
+        ))),
+        /**
+         * Verificar stock Hermosillo en SYSCOM antes de ejecutar un reintento manual individual.
+         */
+        'verify_stock_before_retry' => filter_var(env('SYSCOM_ORDER_VERIFY_STOCK_BEFORE_RETRY', true), FILTER_VALIDATE_BOOL),
+        /**
          * Protección temporal para evitar recrear pedidos históricos ya atendidos manualmente (R4.3).
          * - sync_after: fecha/hora ISO-8601 mínima (ej. 2026-11-28T00:00:00-07:00). Vacío = sin corte fijo.
          * - max_order_age_hours: antigüedad máxima en horas para creación automática (default 72; 0 = sin límite rodante).
@@ -553,4 +566,17 @@ return [
     /** Con --until-empty: máximo de lotes (500 × 25 = hasta 12500 detalles por sync). */
     'backfill_prices_until_empty_max_batches' => max(1, (int) env('SYSCOM_BACKFILL_UNTIL_EMPTY_MAX_BATCHES', 25)),
     'backfill_sleep_ms' => max(0, (int) env('SYSCOM_BACKFILL_SLEEP_MS', 300)),
+
+    /**
+     * Reconciliación y exposición de inventario en publicaciones Mercado Libre (R4.5.3).
+     * - shared_sku_stock_policy:
+     *   - 'split': distribuye stock_hermosillo entre las publicaciones activas/elegibles del mismo SKU
+     *              para que la suma expuesta nunca supere el inventario real de Hermosillo.
+     *   - 'full': expone el stock completo en cada publicación (comportamiento histórico).
+     * - stale_sync_days: días sin sincronizar para considerar una publicación desactualizada.
+     */
+    'publications' => [
+        'shared_sku_stock_policy' => env('SYSCOM_SHARED_SKU_STOCK_POLICY', 'split'),
+        'stale_sync_days' => max(1, (int) env('SYSCOM_PUBLICATIONS_STALE_DAYS', 7)),
+    ],
 ];
