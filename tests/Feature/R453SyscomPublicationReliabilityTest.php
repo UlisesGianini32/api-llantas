@@ -30,7 +30,9 @@ class R453SyscomPublicationReliabilityTest extends TestCase
         config()->set('syscom.sucursal_nombre', 'hermosillo');
         config()->set('syscom.sku_prefix', 'SYSCOM');
         config()->set('syscom.publications.shared_sku_stock_policy', 'split');
+        config()->set('syscom.publications.reconcile_apply_meli_enabled', true);
         config()->set('syscom.publications.stale_sync_days', 7);
+        config()->set('syscom.publications.max_stock_age_hours', 24);
         config()->set('services.meli.pause_syscom_when_stock_at_or_below', 0);
     }
 
@@ -78,6 +80,7 @@ class R453SyscomPublicationReliabilityTest extends TestCase
             'modelo' => 'DS-K1A8503EF-B',
             'stock_hermosillo' => 0,
             'total_existencia' => 0,
+            'last_synced_at' => now(),
         ]);
 
         $pub1 = MeliPublication::create([
@@ -186,6 +189,7 @@ class R453SyscomPublicationReliabilityTest extends TestCase
             'modelo' => 'CAM-SHARED',
             'stock_hermosillo' => 3,
             'total_existencia' => 10,
+            'last_synced_at' => now(),
         ]);
 
         $p1 = MeliPublication::create([
@@ -270,6 +274,7 @@ class R453SyscomPublicationReliabilityTest extends TestCase
             'modelo' => 'MISMATCH-1',
             'stock_hermosillo' => 0,
             'total_existencia' => 0,
+            'last_synced_at' => now(),
         ]);
 
         $pub = MeliPublication::create([
@@ -322,6 +327,7 @@ class R453SyscomPublicationReliabilityTest extends TestCase
             'modelo' => 'MOD-258',
             'stock_hermosillo' => 0,
             'total_existencia' => 0,
+            'last_synced_at' => now(),
         ]);
 
         $pub = MeliPublication::create([
@@ -464,12 +470,14 @@ class R453SyscomPublicationReliabilityTest extends TestCase
             'modelo' => 'REC-A',
             'stock_hermosillo' => 0,
             'total_existencia' => 0,
+            'last_synced_at' => now(),
         ]);
         SyscomProduct::create([
             'syscom_producto_id' => 600102,
             'modelo' => 'REC-B',
             'stock_hermosillo' => 0,
             'total_existencia' => 0,
+            'last_synced_at' => now(),
         ]);
 
         $pubA = MeliPublication::create([

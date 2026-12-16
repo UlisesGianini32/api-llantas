@@ -6,14 +6,17 @@ use App\Models\MeliAccount;
 use App\Models\MeliOrder;
 use App\Models\MeliPublication;
 use App\Models\User;
+use App\Services\MercadoLibre\MeliAccountApiClient;
 use App\Support\SyscomCarritoPagoHelper;
 use App\Support\SyscomHermosilloStock;
 use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 
 class SyscomOrderFromMeliService
 {
@@ -1027,7 +1030,8 @@ class SyscomOrderFromMeliService
                 return;
             }
 
-            $productos = $this->aggregateProductosForSyscom($user, $order);
+            $ownerUser = $this->resolveOwnerUserForOrder($order, $user);
+            $productos = $this->aggregateProductosForSyscom($ownerUser, $order);
 
             if ($productos === []) {
                 $order->syscom_order_error = self::SKIP_NO_ITEMS_PREFIX.' Sin items SYSCOM válidos (SKU SYSCOM-<id>) para generar pedido.';
@@ -1040,7 +1044,114 @@ class SyscomOrderFromMeliService
                 return;
             }
 
-            $this->executeSyscomOrderPost($user, $order, $productos, $bypassTemporalWindow ? 'targeted_sync' : 'auto_sync');
+            $this->executeSyscomOrderPost(
+                user: $ownerUser,
+                order: $order,
+                productos: $productos,
+                trigger: $bypassTemporalWindow ? 'targeted_sync' : 'auto_sync',
+                actingUserId: (int) $user->id,
+            );
+        } finally {
+            $lock?->release();
+        }
+    }
+
+    /**
+     * Asigna un folio SYSCOM manual bajo lock concurrente y verificación DB lockForUpdate,
+     * bloqueando la operación si existe una compra en curso para la orden.
+     *
+     * @return array{ok: bool, http_status: int, message: string, folio?: string}
+     */
+    public function assignManualFolioSafely(User $actingUser, MeliOrder $order, string $candidateFolio): array
+    {
+        $newFolio = trim($candidateFolio);
+        $forbidden = array_values(array_filter([
+            (string) ($order->order_id ?? ''),
+            (string) ($order->shipping_id ?? ''),
+            (string) ($order->pack_id ?? ''),
+        ], static fn (string $v): bool => trim($v) !== ''));
+
+        if (! self::isValidSyscomFolioCandidate($newFolio, 'ML-'.$order->order_id, null, $forbidden)) {
+            return [
+                'ok' => false,
+                'http_status' => 422,
+                'message' => 'El valor ingresado no corresponde a un folio SYSCOM válido (no puede ser ML-*, MLM*, SYSCOM-* ni un identificador ajeno).',
+            ];
+        }
+
+        $orderIdKey = trim((string) ($order->order_id ?? ''));
+        $useLock = (bool) config('syscom.orders_from_meli.use_sync_lock', true);
+        $lock = null;
+
+        if ($useLock && $orderIdKey !== '') {
+            $lock = Cache::lock('syscom:ml-order:'.$orderIdKey, 90);
+            if (! $lock->get()) {
+                return [
+                    'ok' => false,
+                    'http_status' => 409,
+                    'message' => 'Hay una solicitud de compra en curso para esta orden; espera a que finalice antes de asignar el folio manualmente.',
+                ];
+            }
+        }
+
+        try {
+            return DB::transaction(function () use ($order, $newFolio, $actingUser): array {
+                /** @var MeliOrder|null $fresh */
+                $fresh = MeliOrder::query()->whereKey($order->id)->lockForUpdate()->first();
+                if (! $fresh) {
+                    return [
+                        'ok' => false,
+                        'http_status' => 404,
+                        'message' => 'Orden no encontrada.',
+                    ];
+                }
+
+                $fresh->syscom_order_folio = $newFolio;
+                $fresh->syscom_order_synced_at = $fresh->syscom_order_synced_at ?? now();
+
+                if (
+                    $fresh->syscom_order_error
+                    && (
+                        str_contains($fresh->syscom_order_error, 'no devolvió folio')
+                        || $this->hasAmbiguousError($fresh)
+                        || $this->hasOutOfStockError($fresh)
+                    )
+                ) {
+                    $fresh->syscom_order_error = null;
+                }
+
+                if ($this->hasReliabilityColumns($fresh)) {
+                    $fresh->syscom_order_error_code = null;
+                    $fresh->syscom_order_next_retry_at = null;
+
+                    $history = is_array($fresh->syscom_order_attempts) ? $fresh->syscom_order_attempts : [];
+                    $history[] = [
+                        'attempt' => max(1, (int) ($fresh->syscom_order_attempt_count ?? 0)),
+                        'at' => now()->toIso8601String(),
+                        'trigger' => 'manual_folio_assign',
+                        'outcome' => 'manual_assigned',
+                        'error_code' => null,
+                        'http_status' => null,
+                        'folio' => $newFolio,
+                        'acting_user_id' => (int) $actingUser->id,
+                        'message' => 'Folio asignado manualmente tras verificación.',
+                        'raw' => null,
+                    ];
+                    if (count($history) > self::MAX_ATTEMPT_HISTORY) {
+                        $history = array_slice($history, -self::MAX_ATTEMPT_HISTORY);
+                    }
+                    $fresh->syscom_order_attempts = $history;
+                }
+
+                $fresh->save();
+
+                return [
+                    'ok' => true,
+                    'http_status' => 200,
+                    'message' => "Folio SYSCOM guardado exitosamente: {$newFolio}",
+                    'folio' => $newFolio,
+                ];
+            });
         } finally {
             $lock?->release();
         }
@@ -1168,6 +1279,20 @@ class SyscomOrderFromMeliService
                 ];
             }
 
+            // Verificar vigencia remota de la orden en Mercado Libre (evita comprar órdenes ya canceladas remotamente).
+            $verifyRemoteMeli = (bool) config('syscom.orders_from_meli.verify_remote_meli_order_before_retry', true);
+            if ($verifyRemoteMeli && $fresh->meliAccount && filled($fresh->meliAccount->access_token)) {
+                $remoteOrderCheck = $this->verifyRemoteMeliOrderPaid($fresh);
+                if (! $remoteOrderCheck['ok']) {
+                    return [
+                        'ok' => false,
+                        'http_status' => $remoteOrderCheck['http_status'],
+                        'code' => $remoteOrderCheck['code'],
+                        'message' => $remoteOrderCheck['message'],
+                    ];
+                }
+            }
+
             $productos = $this->aggregateProductosForSyscom($resolvedUser, $fresh);
             if ($productos === []) {
                 return [
@@ -1195,6 +1320,9 @@ class SyscomOrderFromMeliService
                         rawResponse: $stockCheck['raw'] ?? null,
                         markSynced: false,
                         scheduleNextRetry: false,
+                        actingUserId: (int) $actingUser->id,
+                        accountOwnerUserId: (int) $resolvedUser->id,
+                        incrementAttemptCount: true,
                     );
 
                     return [
@@ -1207,7 +1335,13 @@ class SyscomOrderFromMeliService
                 }
             }
 
-            $result = $this->executeSyscomOrderPost($resolvedUser, $fresh, $productos, 'manual_retry');
+            $result = $this->executeSyscomOrderPost(
+                user: $resolvedUser,
+                order: $fresh,
+                productos: $productos,
+                trigger: 'manual_retry',
+                actingUserId: (int) $actingUser->id,
+            );
             $fresh->refresh();
 
             if ($result['outcome'] === 'created' && ! empty($fresh->syscom_order_folio)) {
@@ -1223,7 +1357,7 @@ class SyscomOrderFromMeliService
 
             return [
                 'ok' => false,
-                'http_status' => $result['outcome'] === 'ambiguous' ? 502 : 422,
+                'http_status' => $result['outcome'] === 'ambiguous' ? 502 : ($result['code'] === 'ALREADY_CLAIMED' ? 409 : 422),
                 'code' => $result['code'],
                 'message' => (string) ($fresh->syscom_order_error ?: $result['message']),
                 'folio' => null,
@@ -1232,6 +1366,84 @@ class SyscomOrderFromMeliService
         } finally {
             $lock?->release();
         }
+    }
+
+    private function resolveOwnerUserForOrder(MeliOrder $order, User $fallbackUser): User
+    {
+        if ($order->meli_account_id) {
+            $account = $order->relationLoaded('meliAccount')
+                ? $order->meliAccount
+                : MeliAccount::query()->with('user')->find($order->meli_account_id);
+
+            if ($account?->user) {
+                return $account->user;
+            }
+        }
+
+        return $fallbackUser;
+    }
+
+    /**
+     * Consulta de solo lectura a Mercado Libre para confirmar que la orden sigue `paid`
+     * y no fue cancelada remotamente antes de ejecutar un reintento manual en SYSCOM.
+     *
+     * @return array{ok: bool, http_status: int, code: ?string, message: string}
+     */
+    private function verifyRemoteMeliOrderPaid(MeliOrder $order): array
+    {
+        $account = $order->meliAccount;
+        if (! $account) {
+            return [
+                'ok' => false,
+                'http_status' => 422,
+                'code' => 'ACCOUNT_NOT_ELIGIBLE',
+                'message' => 'La orden no tiene cuenta Mercado Libre asociada para verificar vigencia remota.',
+            ];
+        }
+
+        try {
+            $resp = app(MeliAccountApiClient::class)->getReadOnly(
+                account: $account,
+                path: '/orders/'.trim((string) $order->order_id),
+                maxAttempts: 2,
+            );
+            $remoteStatus = mb_strtolower(trim((string) $resp->json('status', '')));
+        } catch (\Throwable $e) {
+            return [
+                'ok' => false,
+                'http_status' => 503,
+                'code' => 'REMOTE_ORDER_CHECK_UNAVAILABLE',
+                'message' => 'No se pudo verificar el estado remoto de la orden en Mercado Libre; reintento bloqueado por seguridad.',
+            ];
+        }
+
+        if ($this->isMeliOrderCancelled($remoteStatus)) {
+            $order->status = $remoteStatus;
+            $order->save();
+
+            return [
+                'ok' => false,
+                'http_status' => 409,
+                'code' => 'ORDER_CANCELLED_REMOTELY',
+                'message' => "La orden ML-{$order->order_id} figura cancelada remotamente en Mercado Libre (status={$remoteStatus}); se canceló el reintento de compra.",
+            ];
+        }
+
+        if ($remoteStatus !== 'paid') {
+            return [
+                'ok' => false,
+                'http_status' => 422,
+                'code' => 'ORDER_NOT_PAID_REMOTELY',
+                'message' => "La orden ML-{$order->order_id} no está en estado paid remotamente en Mercado Libre (status={$remoteStatus}).",
+            ];
+        }
+
+        return [
+            'ok' => true,
+            'http_status' => 200,
+            'code' => null,
+            'message' => '',
+        ];
     }
 
     private function resolveOwnerUserForRetry(MeliOrder $order, User $actingUser): ?User
@@ -1268,51 +1480,109 @@ class SyscomOrderFromMeliService
             ];
         }
 
-        try {
-            $api = app(SyscomApiService::class);
-            $token = $api->getAccessToken();
-            $branchName = trim((string) config('syscom.sucursal_nombre', 'hermosillo'));
-            $branchCode = $this->resolveOrderBranchCode($token, $branchName);
-            $items = $api->getProductsByIds($token, $ids, true, 'usd');
-        } catch (\Throwable $e) {
-            return [
-                'ok' => false,
-                'code' => 'STOCK_CHECK_UNAVAILABLE',
-                'message' => 'No se pudo verificar existencia en SYSCOM antes del reintento: '.mb_substr($e->getMessage(), 0, 400),
-            ];
-        }
-
-        $byId = [];
-        foreach ($items as $item) {
-            if (! is_array($item)) {
-                continue;
-            }
-            $pid = (int) ($item['producto_id'] ?? $item['id'] ?? 0);
-            if ($pid > 0) {
-                $byId[$pid] = $item;
-            }
-        }
+        $scraper = app(SyscomPortalScraper::class);
+        $scraperEnabled = $scraper->isEnabled();
+        $branchName = trim((string) config('syscom.sucursal_nombre', 'hermosillo'));
 
         $shortages = [];
+        $unknowns = [];
+        $needApiFallback = [];
+
         foreach ($productos as $p) {
             $pid = (int) $p['id'];
             $needed = max(1, (int) $p['cantidad']);
-            $item = $byId[$pid] ?? null;
 
-            if (! is_array($item)) {
+            if ($scraperEnabled) {
+                try {
+                    $portalQty = $scraper->branchStockNuevo($pid, $branchName);
+                    if ($portalQty !== null) {
+                        if ($portalQty < $needed) {
+                            $shortages[] = "ID {$pid} (portal Hermosillo), Solicitado: {$needed}, Existencia Hermosillo: {$portalQty}";
+                        }
+
+                        continue;
+                    }
+                } catch (\Throwable) {
+                    // Fall through to API verification.
+                }
+            }
+
+            $needApiFallback[] = $p;
+        }
+
+        if ($needApiFallback !== []) {
+            $apiIds = array_values(array_unique(array_map(static fn (array $p): int => (int) $p['id'], $needApiFallback)));
+            try {
+                $api = app(SyscomApiService::class);
+                $token = $api->getAccessToken();
+                $branchCode = $this->resolveOrderBranchCode($token, $branchName);
+                $items = $api->getProductsByIds($token, $apiIds, true, 'usd');
+            } catch (\Throwable $e) {
                 return [
                     'ok' => false,
                     'code' => 'STOCK_CHECK_UNAVAILABLE',
-                    'message' => "SYSCOM no devolvió información de existencia para producto {$pid}; se cancela el reintento por seguridad.",
+                    'message' => 'No se pudo verificar existencia en SYSCOM antes del reintento: '.mb_substr($e->getMessage(), 0, 400),
                 ];
             }
 
-            $existencia = is_array($item['existencia'] ?? null) ? $item['existencia'] : [];
-            $hermosilloStock = max(0, SyscomHermosilloStock::forBranch($existencia, $branchCode, $branchName));
-            if ($hermosilloStock < $needed) {
-                $modelo = trim((string) ($item['modelo'] ?? $pid));
-                $shortages[] = "Modelo: {$modelo} (ID {$pid}), Solicitado: {$needed}, Existencia Hermosillo: {$hermosilloStock}";
+            $byId = [];
+            foreach ($items as $item) {
+                if (! is_array($item)) {
+                    continue;
+                }
+                $pid = (int) ($item['producto_id'] ?? $item['id'] ?? 0);
+                if ($pid > 0) {
+                    $byId[$pid] = $item;
+                }
             }
+
+            foreach ($needApiFallback as $p) {
+                $pid = (int) $p['id'];
+                $needed = max(1, (int) $p['cantidad']);
+                $item = $byId[$pid] ?? null;
+
+                if (! is_array($item)) {
+                    return [
+                        'ok' => false,
+                        'code' => 'STOCK_CHECK_UNAVAILABLE',
+                        'message' => "SYSCOM no devolvió información de existencia para producto {$pid}; se cancela el reintento por seguridad.",
+                    ];
+                }
+
+                $existencia = is_array($item['existencia'] ?? null) ? $item['existencia'] : [];
+                $totalExistencia = array_key_exists('total_existencia', $item) && is_numeric($item['total_existencia'])
+                    ? max(0, (int) $item['total_existencia'])
+                    : null;
+
+                $confidence = SyscomHermosilloStock::resolveBranchStockWithConfidence(
+                    $existencia,
+                    $branchCode,
+                    $branchName,
+                    $totalExistencia,
+                );
+
+                $modelo = trim((string) ($item['modelo'] ?? $pid));
+                if ($confidence['status'] === 'unknown') {
+                    $unknowns[] = "Modelo: {$modelo} (ID {$pid}) sin desglose de sucursal Hermosillo en respuesta SYSCOM (total nacional={$totalExistencia})";
+
+                    continue;
+                }
+
+                $hermosilloStock = (int) ($confidence['stock'] ?? 0);
+                if ($hermosilloStock < $needed) {
+                    $shortages[] = "Modelo: {$modelo} (ID {$pid}), Solicitado: {$needed}, Existencia Hermosillo: {$hermosilloStock}";
+                }
+            }
+        }
+
+        if ($unknowns !== []) {
+            return [
+                'ok' => false,
+                'code' => 'SYSCOM_STOCK_UNKNOWN',
+                'message' => 'No fue posible confirmar existencia local en Hermosillo (no se usa inventario nacional como sustituto): '.implode('; ', $unknowns),
+                'http_status' => 503,
+                'raw' => ['precheck_unknown_branch_stock' => $unknowns],
+            ];
         }
 
         if ($shortages !== []) {
@@ -1333,14 +1603,109 @@ class SyscomOrderFromMeliService
     }
 
     /**
-     * Ejecuta POST /carrito/generar y persiste el resultado con clasificación estricta,
-     * preservación de respuesta original e historial de intentos.
+     * Reclamo durable previo a POST /carrito/generar (write-ahead guard).
+     *
+     * Persiste atómicamente en BD (bajo transacción + SELECT FOR UPDATE) una marca
+     * `AMBIGUOUS_MANUAL_VERIFY` + entrada `in_flight` ANTES de emitir la petición HTTP.
+     * De este modo:
+     * - Si PHP cae, agota memoria o falla BD tras aceptar SYSCOM el POST, el registro queda
+     *   bloqueado para cualquier reintento automático o manual hasta verificación humana.
+     * - Si el lock de Cache expira durante una petición HTTP lenta, un segundo proceso
+     *   recarga la fila desde BD, detecta la marca durable y NO envía un segundo POST.
+     *
+     * Nota técnica: como SYSCOM no ofrece idempotencia verificable por `orden_compra`,
+     * este mecanismo previene reintentos duplicados desde SBS (fail-closed), no garantiza
+     * semántica matemática exactly-once en el proveedor remoto.
+     *
+     * @return array{claimed: bool, token?: string, attempt?: int}
+     */
+    private function claimOrderForPostAtomically(
+        MeliOrder $order,
+        string $trigger,
+        ?int $actingUserId,
+        int $accountOwnerUserId,
+    ): array {
+        return DB::transaction(function () use ($order, $trigger, $actingUserId, $accountOwnerUserId): array {
+            /** @var MeliOrder|null $fresh */
+            $fresh = MeliOrder::query()->whereKey($order->id)->lockForUpdate()->first();
+            if (! $fresh) {
+                return ['claimed' => false];
+            }
+
+            if ($this->isMeliOrderCancelled($fresh->status) || mb_strtolower(trim((string) ($fresh->status ?? ''))) !== 'paid') {
+                return ['claimed' => false];
+            }
+
+            if ($fresh->syscom_order_synced_at !== null || trim((string) ($fresh->syscom_order_folio ?? '')) !== '') {
+                return ['claimed' => false];
+            }
+
+            if ($this->hasAmbiguousError($fresh)) {
+                return ['claimed' => false];
+            }
+
+            $token = (string) Str::uuid();
+            $now = now();
+            $attemptCount = max(0, (int) ($fresh->syscom_order_attempt_count ?? 0)) + 1;
+
+            $fresh->syscom_order_error = self::AMBIGUOUS_ERROR_PREFIX
+                .' POST /carrito/generar en curso (intento #'.$attemptCount.', token='.$token.'). '
+                .'Si quedó inconcluso por caída/timeout, verificar ML-'.$fresh->order_id.' en el portal SYSCOM antes de reintentar.';
+
+            if ($this->hasReliabilityColumns($fresh)) {
+                $fresh->syscom_order_error_code = self::CODE_AMBIGUOUS;
+                $fresh->syscom_order_attempt_count = $attemptCount;
+                $fresh->syscom_order_last_attempt_at = $now;
+                $fresh->syscom_order_next_retry_at = null;
+
+                $history = is_array($fresh->syscom_order_attempts) ? $fresh->syscom_order_attempts : [];
+                $history[] = [
+                    'attempt' => $attemptCount,
+                    'token' => $token,
+                    'at' => $now->toIso8601String(),
+                    'trigger' => $trigger,
+                    'outcome' => 'in_flight',
+                    'error_code' => self::CODE_AMBIGUOUS,
+                    'http_status' => null,
+                    'folio' => null,
+                    'acting_user_id' => $actingUserId,
+                    'account_owner_user_id' => $accountOwnerUserId,
+                    'message' => 'Intento durable registrado antes de POST /carrito/generar.',
+                    'raw' => null,
+                ];
+                if (count($history) > self::MAX_ATTEMPT_HISTORY) {
+                    $history = array_slice($history, -self::MAX_ATTEMPT_HISTORY);
+                }
+                $fresh->syscom_order_attempts = $history;
+            }
+
+            $fresh->save();
+            $order->setRawAttributes($fresh->getAttributes(), true);
+
+            return [
+                'claimed' => true,
+                'token' => $token,
+                'attempt' => $attemptCount,
+            ];
+        });
+    }
+
+    /**
+     * Ejecuta POST /carrito/generar con reclamo durable previo (write-ahead guard) y
+     * persiste el resultado con clasificación estricta, respuesta original e historial.
      *
      * @param  array<int, array{id:int, tipo:string, cantidad:int}>  $productos
      * @return array{outcome: string, code: ?string, folio: ?string, message: string}
      */
-    private function executeSyscomOrderPost(User $user, MeliOrder $order, array $productos, string $trigger): array
-    {
+    private function executeSyscomOrderPost(
+        User $user,
+        MeliOrder $order,
+        array $productos,
+        string $trigger,
+        ?int $actingUserId = null,
+    ): array {
+        $accountOwnerUserId = (int) $user->id;
+
         try {
             $token = app(SyscomApiService::class)->getAccessToken();
         } catch (\Throwable $e) {
@@ -1356,6 +1721,9 @@ class SyscomOrderFromMeliService
                 rawResponse: null,
                 markSynced: false,
                 scheduleNextRetry: true,
+                actingUserId: $actingUserId,
+                accountOwnerUserId: $accountOwnerUserId,
+                incrementAttemptCount: true,
             );
 
             return ['outcome' => 'payload_error', 'code' => self::CODE_PAYLOAD_ERROR, 'folio' => null, 'message' => $msg];
@@ -1378,6 +1746,9 @@ class SyscomOrderFromMeliService
                 rawResponse: null,
                 markSynced: false,
                 scheduleNextRetry: true,
+                actingUserId: $actingUserId,
+                accountOwnerUserId: $accountOwnerUserId,
+                incrementAttemptCount: true,
             );
 
             Log::warning('ML->SYSCOM payload inválido', [
@@ -1388,6 +1759,23 @@ class SyscomOrderFromMeliService
             return ['outcome' => 'payload_error', 'code' => self::CODE_PAYLOAD_ERROR, 'folio' => null, 'message' => $msg];
         }
 
+        // RECLAMO DURABLE PRE-POST: escribir AMBIGUOUS_MANUAL_VERIFY en BD antes de salir a red.
+        $claim = $this->claimOrderForPostAtomically($order, $trigger, $actingUserId, $accountOwnerUserId);
+        if (! $claim['claimed']) {
+            Log::warning('ML->SYSCOM: reclamo durable pre-POST rechazado (orden ya procesada, ambigua o en curso por otro worker)', [
+                'meli_order_id' => $order->order_id,
+                'trigger' => $trigger,
+            ]);
+
+            return [
+                'outcome' => 'blocked',
+                'code' => 'ALREADY_CLAIMED',
+                'folio' => null,
+                'message' => 'La orden ya está en curso, protegida por verificación manual o sincronizada.',
+            ];
+        }
+
+        $claimToken = (string) $claim['token'];
         $expectedOrdenCompra = 'ML-' . $order->order_id;
         $forbiddenValues = array_values(array_filter([
             (string) ($order->order_id ?? ''),
@@ -1405,7 +1793,7 @@ class SyscomOrderFromMeliService
                 . ' Error de red/timeout al crear pedido en SYSCOM (' . mb_substr($e->getMessage(), 0, 500) . '). '
                 . 'Verificar existencia remota de ' . $expectedOrdenCompra . ' antes de reintentar.';
 
-            $this->persistAttemptOutcome(
+            $this->persistAttemptOutcomeSafely(
                 order: $order,
                 trigger: $trigger,
                 outcome: 'ambiguous',
@@ -1416,6 +1804,9 @@ class SyscomOrderFromMeliService
                 rawResponse: ['exception' => mb_substr($e->getMessage(), 0, 500)],
                 markSynced: false,
                 scheduleNextRetry: false,
+                actingUserId: $actingUserId,
+                accountOwnerUserId: $accountOwnerUserId,
+                claimToken: $claimToken,
             );
 
             Log::warning('ML->SYSCOM respuesta ambigua por excepción de red/timeout; no se reintentará automáticamente', [
@@ -1444,7 +1835,7 @@ class SyscomOrderFromMeliService
         );
 
         if ($classification['outcome'] === 'created') {
-            $this->persistAttemptOutcome(
+            $persisted = $this->persistAttemptOutcomeSafely(
                 order: $order,
                 trigger: $trigger,
                 outcome: 'created',
@@ -1455,13 +1846,35 @@ class SyscomOrderFromMeliService
                 rawResponse: $rawToStore,
                 markSynced: true,
                 scheduleNextRetry: false,
+                actingUserId: $actingUserId,
+                accountOwnerUserId: $accountOwnerUserId,
+                claimToken: $claimToken,
             );
+
+            if (! $persisted) {
+                // La marca durable pre-POST (`AMBIGUOUS_MANUAL_VERIFY`) sigue en BD bloqueando duplicados.
+                Log::critical('ML->SYSCOM CRITICAL: SYSCOM devolvió folio válido pero falló la persistencia en BD; la orden permanece bloqueada con AMBIGUOUS_MANUAL_VERIFY', [
+                    'meli_order_id' => $order->order_id,
+                    'orden_compra' => $expectedOrdenCompra,
+                    'syscom_folio' => $classification['folio'],
+                    'claim_token' => $claimToken,
+                ]);
+
+                return [
+                    'outcome' => 'ambiguous',
+                    'code' => self::CODE_AMBIGUOUS,
+                    'folio' => $classification['folio'],
+                    'message' => self::AMBIGUOUS_ERROR_PREFIX.' Folio recibido ('.$classification['folio'].') pero falló la persistencia en BD; asignar manualmente.',
+                ];
+            }
 
             Log::info('ML->SYSCOM pedido creado exitosamente con folio', [
                 'meli_order_id' => $order->order_id,
                 'syscom_folio' => $classification['folio'],
                 'items' => count($productos),
                 'trigger' => $trigger,
+                'acting_user_id' => $actingUserId,
+                'account_owner_user_id' => $accountOwnerUserId,
                 'syscom_forma_pago' => is_array($json) ? data_get($json, 'resumen.forma_pago') : null,
                 'syscom_codigo_pago' => is_array($json) ? data_get($json, 'resumen.codigo_pago') : null,
             ]);
@@ -1469,7 +1882,7 @@ class SyscomOrderFromMeliService
             return $classification;
         }
 
-        $this->persistAttemptOutcome(
+        $this->persistAttemptOutcomeSafely(
             order: $order,
             trigger: $trigger,
             outcome: $classification['outcome'],
@@ -1480,6 +1893,9 @@ class SyscomOrderFromMeliService
             rawResponse: $rawToStore,
             markSynced: false,
             scheduleNextRetry: $classification['retryable'],
+            actingUserId: $actingUserId,
+            accountOwnerUserId: $accountOwnerUserId,
+            claimToken: $claimToken,
         );
 
         Log::warning('ML->SYSCOM pedido no creado', [
@@ -1496,6 +1912,53 @@ class SyscomOrderFromMeliService
         return $classification;
     }
 
+    private function persistAttemptOutcomeSafely(
+        MeliOrder $order,
+        string $trigger,
+        string $outcome,
+        ?string $errorCode,
+        ?string $errorMessage,
+        ?string $folio,
+        ?int $httpStatus,
+        mixed $rawResponse,
+        bool $markSynced,
+        bool $scheduleNextRetry,
+        ?int $actingUserId = null,
+        ?int $accountOwnerUserId = null,
+        ?string $claimToken = null,
+    ): bool {
+        try {
+            $this->persistAttemptOutcome(
+                order: $order,
+                trigger: $trigger,
+                outcome: $outcome,
+                errorCode: $errorCode,
+                errorMessage: $errorMessage,
+                folio: $folio,
+                httpStatus: $httpStatus,
+                rawResponse: $rawResponse,
+                markSynced: $markSynced,
+                scheduleNextRetry: $scheduleNextRetry,
+                actingUserId: $actingUserId,
+                accountOwnerUserId: $accountOwnerUserId,
+                incrementAttemptCount: $claimToken === null,
+                claimToken: $claimToken,
+            );
+
+            return true;
+        } catch (\Throwable $e) {
+            Log::critical('ML->SYSCOM: error de BD al persistir resultado de intento (guardia pre-POST permanece activa)', [
+                'meli_order_id' => $order->order_id,
+                'outcome' => $outcome,
+                'folio' => $folio,
+                'claim_token' => $claimToken,
+                'db_error' => $e->getMessage(),
+            ]);
+
+            return false;
+        }
+    }
+
     private function persistAttemptOutcome(
         MeliOrder $order,
         string $trigger,
@@ -1507,6 +1970,10 @@ class SyscomOrderFromMeliService
         mixed $rawResponse,
         bool $markSynced,
         bool $scheduleNextRetry,
+        ?int $actingUserId = null,
+        ?int $accountOwnerUserId = null,
+        bool $incrementAttemptCount = true,
+        ?string $claimToken = null,
     ): void {
         $now = now();
 
@@ -1526,7 +1993,9 @@ class SyscomOrderFromMeliService
         }
 
         if ($this->hasReliabilityColumns($order)) {
-            $attemptCount = max(0, (int) ($order->syscom_order_attempt_count ?? 0)) + 1;
+            $currentCount = max(0, (int) ($order->syscom_order_attempt_count ?? 0));
+            $attemptCount = $incrementAttemptCount ? ($currentCount + 1) : max(1, $currentCount);
+
             $order->syscom_order_error_code = $markSynced ? null : $errorCode;
             $order->syscom_order_attempt_count = $attemptCount;
             $order->syscom_order_last_attempt_at = $now;
@@ -1545,17 +2014,34 @@ class SyscomOrderFromMeliService
             }
 
             $history = is_array($order->syscom_order_attempts) ? $order->syscom_order_attempts : [];
-            $history[] = [
+            $entry = [
                 'attempt' => $attemptCount,
+                'token' => $claimToken,
                 'at' => $now->toIso8601String(),
                 'trigger' => $trigger,
                 'outcome' => $outcome,
                 'error_code' => $markSynced ? null : $errorCode,
                 'http_status' => $httpStatus,
                 'folio' => $markSynced ? $folio : null,
+                'acting_user_id' => $actingUserId,
+                'account_owner_user_id' => $accountOwnerUserId,
                 'message' => $errorMessage ? mb_substr($errorMessage, 0, 600) : null,
                 'raw' => $rawResponse,
             ];
+
+            $updatedInPlace = false;
+            if ($claimToken !== null && $history !== []) {
+                $lastIdx = count($history) - 1;
+                if (($history[$lastIdx]['token'] ?? null) === $claimToken && ($history[$lastIdx]['outcome'] ?? null) === 'in_flight') {
+                    $history[$lastIdx] = $entry;
+                    $updatedInPlace = true;
+                }
+            }
+
+            if (! $updatedInPlace) {
+                $history[] = $entry;
+            }
+
             if (count($history) > self::MAX_ATTEMPT_HISTORY) {
                 $history = array_slice($history, -self::MAX_ATTEMPT_HISTORY);
             }

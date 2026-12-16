@@ -517,6 +517,11 @@ return [
          */
         'verify_stock_before_retry' => filter_var(env('SYSCOM_ORDER_VERIFY_STOCK_BEFORE_RETRY', true), FILTER_VALIDATE_BOOL),
         /**
+         * Verificar estado remoto de la orden en Mercado Libre antes de ejecutar un reintento manual.
+         * Evita comprar en SYSCOM una orden ya cancelada en ML pero todavía `paid` localmente.
+         */
+        'verify_remote_meli_order_before_retry' => filter_var(env('SYSCOM_ORDER_VERIFY_REMOTE_MELI_BEFORE_RETRY', true), FILTER_VALIDATE_BOOL),
+        /**
          * Protección temporal para evitar recrear pedidos históricos ya atendidos manualmente (R4.3).
          * - sync_after: fecha/hora ISO-8601 mínima (ej. 2026-11-28T00:00:00-07:00). Vacío = sin corte fijo.
          * - max_order_age_hours: antigüedad máxima en horas para creación automática (default 72; 0 = sin límite rodante).
@@ -568,15 +573,28 @@ return [
     'backfill_sleep_ms' => max(0, (int) env('SYSCOM_BACKFILL_SLEEP_MS', 300)),
 
     /**
-     * Reconciliación y exposición de inventario en publicaciones Mercado Libre (R4.5.3).
+     * Reconciliación y exposición de inventario en publicaciones Mercado Libre (R4.5.3 / R4.5.3.1).
      * - shared_sku_stock_policy:
-     *   - 'split': distribuye stock_hermosillo entre las publicaciones activas/elegibles del mismo SKU
-     *              para que la suma expuesta nunca supere el inventario real de Hermosillo.
+     *   - 'disabled' (default seguro): solo audita y reporta sobreexposición; no redistribuye automáticamente
+     *              sin autorización independiente.
+     *   - 'split': distribuye stock_hermosillo determinísticamente entre publicaciones activas/elegibles
+     *              (confirmando primero reducciones antes de cualquier incremento).
      *   - 'full': expone el stock completo en cada publicación (comportamiento histórico).
-     * - stale_sync_days: días sin sincronizar para considerar una publicación desactualizada.
+     * - auto_reactivate_paused: false por defecto (nunca reactivar pausadas manualmente; solo bajo opt-in
+     *   explícito y únicamente si sub_status incluye out_of_stock).
+     * - max_stock_age_hours: vigencia máxima del stock confirmado en syscom_products antes de considerarlo stale.
+     * - reconcile_apply_meli_enabled: feature flag (false por defecto) para habilitar PUT desde syscom:reconcile-publications.
+     * - reconcile_pilot_mlms: lista opcional CSV de MLMs autorizados para piloto controlado.
      */
     'publications' => [
-        'shared_sku_stock_policy' => env('SYSCOM_SHARED_SKU_STOCK_POLICY', 'split'),
+        'shared_sku_stock_policy' => env('SYSCOM_SHARED_SKU_STOCK_POLICY', 'disabled'),
+        'auto_reactivate_paused' => filter_var(env('SYSCOM_PUBLICATIONS_AUTO_REACTIVATE_PAUSED', false), FILTER_VALIDATE_BOOL),
         'stale_sync_days' => max(1, (int) env('SYSCOM_PUBLICATIONS_STALE_DAYS', 7)),
+        'max_stock_age_hours' => max(1, (int) env('SYSCOM_PUBLICATIONS_MAX_STOCK_AGE_HOURS', 24)),
+        'reconcile_apply_meli_enabled' => filter_var(env('SYSCOM_RECONCILE_APPLY_MELI_ENABLED', false), FILTER_VALIDATE_BOOL),
+        'reconcile_pilot_mlms' => array_values(array_filter(array_map(
+            static fn (string $m): string => strtoupper(trim($m)),
+            explode(',', (string) env('SYSCOM_RECONCILE_PILOT_MLMS', ''))
+        ))),
     ],
 ];

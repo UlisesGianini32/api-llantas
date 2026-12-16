@@ -209,25 +209,23 @@ class SyscomSyncStockFastCommand extends Command
                 $oldBranchStock = (int) ($product->stock_hermosillo ?? 0);
                 $oldTotalStock = (int) ($product->total_existencia ?? 0);
 
-                // Distinguir stock cero confirmado vs stock desconocido (payload incompleto/sin bloque existencia).
-                $stockConfirmed = $hasExistenciaBlock || $rawTotalExistencia === 0;
-                if ($stockConfirmed) {
-                    $existencia = $hasExistenciaBlock ? $item['existencia'] : [];
-                    $newBranchStock = max(
-                        0,
-                        SyscomHermosilloStock::forBranch(
-                            $existencia,
-                            (string) $branchCode,
-                            $branchName
-                        )
-                    );
-                } else {
-                    $existencia = [];
+                // Distinguir stock confirmado (positivo o cero) vs stock desconocido (sin desglose de Hermosillo).
+                $existencia = $hasExistenciaBlock ? $item['existencia'] : [];
+                $confidence = SyscomHermosilloStock::resolveBranchStockWithConfidence(
+                    $existencia,
+                    (string) $branchCode,
+                    $branchName,
+                    $rawTotalExistencia,
+                );
+
+                if ($confidence['status'] === 'unknown') {
                     $newBranchStock = $oldBranchStock;
-                    Log::warning('syscom fast stock response without existencia block; preserving previous Hermosillo stock', [
+                    Log::warning('syscom fast stock response lacks Hermosillo breakdown; preserving previous stock', [
                         'syscom_producto_id' => $productId,
                         'total_existencia' => $rawTotalExistencia,
                     ]);
+                } else {
+                    $newBranchStock = max(0, (int) ($confidence['stock'] ?? 0));
                 }
 
                 $newTotalStock = $rawTotalExistencia ?? $oldTotalStock;

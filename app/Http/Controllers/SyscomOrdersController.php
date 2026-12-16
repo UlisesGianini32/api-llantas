@@ -214,46 +214,28 @@ class SyscomOrdersController extends Controller
             'syscom_order_folio' => ['required', 'string', 'max:100'],
         ]);
 
-        $newFolio = trim($validated['syscom_order_folio']);
-        $forbidden = array_values(array_filter([
-            (string) ($order->order_id ?? ''),
-            (string) ($order->shipping_id ?? ''),
-            (string) ($order->pack_id ?? ''),
-        ], static fn (string $v): bool => trim($v) !== ''));
-
-        if (! SyscomOrderFromMeliService::isValidSyscomFolioCandidate($newFolio, 'ML-' . $order->order_id, null, $forbidden)) {
+        $actingUser = $request->user();
+        if (! $actingUser) {
             return response()->json([
                 'success' => false,
-                'error' => 'El valor ingresado no corresponde a un folio SYSCOM válido (no puede ser ML-*, MLM*, SYSCOM-* ni un identificador ajeno).',
-            ], 422);
+                'error' => 'Se requiere sesión autenticada para asignar folio.',
+            ], 401);
         }
 
-        $order->syscom_order_folio = $newFolio;
-        $order->syscom_order_synced_at = $order->syscom_order_synced_at ?? now();
+        $result = $service->assignManualFolioSafely($actingUser, $order, (string) $validated['syscom_order_folio']);
 
-        if (
-            $order->syscom_order_error
-            && (
-                str_contains($order->syscom_order_error, 'no devolvió folio')
-                || $service->hasAmbiguousError($order)
-                || $service->hasOutOfStockError($order)
-            )
-        ) {
-            $order->syscom_order_error = null;
+        if ($result['ok']) {
+            return response()->json([
+                'success' => true,
+                'message' => $result['message'],
+                'syscom_order_folio' => $result['folio'] ?? null,
+            ], 200);
         }
-
-        if ($service->hasReliabilityColumns($order)) {
-            $order->syscom_order_error_code = null;
-            $order->syscom_order_next_retry_at = null;
-        }
-
-        $order->save();
 
         return response()->json([
-            'success' => true,
-            'message' => "Folio SYSCOM guardado exitosamente: {$newFolio}",
-            'syscom_order_folio' => $newFolio,
-        ]);
+            'success' => false,
+            'error' => $result['message'],
+        ], $result['http_status']);
     }
 
     /**

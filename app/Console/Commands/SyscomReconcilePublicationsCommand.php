@@ -15,6 +15,8 @@ class SyscomReconcilePublicationsCommand extends Command
                             {--mlm= : Uno o más IDs MLM separados por coma}
                             {--account= : ID local de meli_accounts, seller_id remoto, o "unassigned"}
                             {--limit=100 : Máximo de publicaciones a inspeccionar}
+                            {--after-id=0 : Cursor determinista (procesar solo meli_publications.id > after-id)}
+                            {--max-puts=50 : Máximo de PUT permitidos en Mercado Libre por ejecución (--apply-meli)}
                             {--only-stale : Solo publicaciones sin fecha de sincronización o con antigüedad >= 7 días}
                             {--only-zero-stock : Solo publicaciones cuyo producto SYSCOM tiene stock_hermosillo = 0}
                             {--only-pending : Solo publicaciones marcadas con syscom_sync_pending_at}
@@ -55,6 +57,8 @@ class SyscomReconcilePublicationsCommand extends Command
             'mlms' => $mlms,
             'account' => $this->option('account') ? trim((string) $this->option('account')) : null,
             'limit' => max(1, (int) ($this->option('limit') ?: 100)),
+            'after_id' => max(0, (int) ($this->option('after-id') ?: 0)),
+            'max_puts' => max(1, (int) ($this->option('max-puts') ?: 50)),
             'only_stale' => (bool) $this->option('only-stale'),
             'only_zero_stock' => (bool) $this->option('only-zero-stock'),
             'only_pending' => (bool) $this->option('only-pending'),
@@ -105,6 +109,7 @@ class SyscomReconcilePublicationsCommand extends Command
                 ['Errores HTTP / Fallos PUT', ($stats['http_errors'] ?? 0).' / '.($stats['meli_failed'] ?? 0)],
                 ['HTTP 429 (rate limit)', $stats['rate_limited_429'] ?? 0],
                 ['Peticiones HTTP usadas', $stats['requests_used'] ?? 0],
+                ['Último ID procesado (usar con --after-id=)', $result['last_processed_id'] ?? 0],
             ],
         );
 

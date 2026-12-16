@@ -15,12 +15,22 @@ return new class extends Migration
                     ->after('last_sync_at')
                     ->index('meli_pub_syscom_sync_pending_idx');
             }
+
+            if (! Schema::hasColumn('meli_publications', 'syscom_stock_applied_at')) {
+                $table->timestamp('syscom_stock_applied_at')
+                    ->nullable()
+                    ->after('syscom_sync_pending_at');
+            }
         });
     }
 
     public function down(): void
     {
         Schema::table('meli_publications', function (Blueprint $table) {
+            if (Schema::hasColumn('meli_publications', 'syscom_stock_applied_at')) {
+                $table->dropColumn('syscom_stock_applied_at');
+            }
+
             if (Schema::hasColumn('meli_publications', 'syscom_sync_pending_at')) {
                 $table->dropIndex('meli_pub_syscom_sync_pending_idx');
                 $table->dropColumn('syscom_sync_pending_at');

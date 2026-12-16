@@ -317,10 +317,14 @@ class R453SyscomOrderReliabilityTest extends TestCase
 
         $this->actingAs($user);
 
-        // Secuencia de stock:
+        // Secuencia de stock + verificación remota de orden ML paid:
         // Intento A: Hermosillo sigue en 0 (aunque haya nacional) -> NO debe llamar POST /carrito/generar
         // Intento B: Hermosillo ahora tiene 3 unidades -> POST /carrito/generar se ejecuta y guarda folio + historial
         Http::fake([
+            'https://api.mercadolibre.com/orders/2000020247398210' => Http::response([
+                'id' => 2000020247398210,
+                'status' => 'paid',
+            ], 200),
             'https://developers.syscom.mx/api/v1/productos/183737*' => Http::sequence()
                 ->push([
                     'producto_id' => 183737,
