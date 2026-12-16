@@ -34,10 +34,12 @@ class SyscomSyncProductsCommand extends Command
     public function handle(SyscomApiService $syscom): int
     {
         $rawProductIdOption = $this->option('producto-id');
+        $hasProductIdOption = $rawProductIdOption !== null
+            || $this->input->hasParameterOption('--producto-id', true);
         $directProductId = 0;
 
-        if ($rawProductIdOption !== null) {
-            $trimmedProductId = trim((string) $rawProductIdOption);
+        if ($hasProductIdOption) {
+            $trimmedProductId = trim((string) ($rawProductIdOption ?? ''));
             if (
                 $trimmedProductId === ''
                 || ! preg_match('/^[1-9]\d{0,9}$/', $trimmedProductId)
