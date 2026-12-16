@@ -129,6 +129,21 @@ return [
             env('MELI_PHOTO_INDEX_RECONCILE_ENABLED', false),
             FILTER_VALIDATE_BOOLEAN
         ),
+
+        /**
+         * R4.5.1 (P1-04): Pista ligera en Cache para webhooks topic=items aislada por cuenta.
+         * Jamás reactiva ProcessMeliItemNotification ni sobrescribe stock local. Deshabilitado por defecto.
+         */
+        'webhook_llantas_items_hint' => filter_var(
+            env('MELI_WEBHOOK_LLANTAS_ITEMS_HINT', false),
+            FILTER_VALIDATE_BOOLEAN
+        ),
+
+        /**
+         * R4.5.1 (P1-05): Transición controlada para SyncMeliAfterImportJob tras importación Excel por Telegram.
+         * Valores: legacy (comportamiento actual), llantas_dry_run, llantas_apply, disabled.
+         */
+        'telegram_import_sync_mode' => strtolower(trim((string) env('MELI_TELEGRAM_IMPORT_SYNC_MODE', 'legacy'))) ?: 'legacy',
     ],
 
     'shopify' => [

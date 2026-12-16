@@ -14,11 +14,12 @@ class LlantasMeliDiscoverCommand extends Command
                             {--account= : ID de meli_accounts o seller_id específico}
                             {--sku= : Uno o más SKUs separados por coma}
                             {--max=0 : Máximo de SKUs/ítems a procesar (0 = sin límite explícito, sujeto a presupuesto)}
-                            {--max-requests=150 : Presupuesto máximo de peticiones HTTP a Mercado Libre}
+                            {--max-requests=150 : Presupuesto máximo de intentos HTTP reales a Mercado Libre}
                             {--max-seconds=120 : Presupuesto máximo de tiempo en segundos}
-                            {--mode=sku : Modo de descubrimiento: sku (por catálogo de llantas) o scan (barrido de cuenta)}
+                            {--mode=sku : Modo de descubrimiento: recent (publicaciones nuevas/recientes), sku (por catálogo de llantas) o scan (barrido completo)}
                             {--resume : Continuar desde el último checkpoint guardado}
-                            {--reset-checkpoint : Reiniciar el checkpoint antes de comenzar}
+                            {--reset-checkpoint : Reiniciar checkpoints (requiere --apply o --confirm-reset-checkpoint)}
+                            {--confirm-reset-checkpoint : Confirmación explícita para reiniciar checkpoints sin --apply}
                             {--json : Emitir salida en formato JSON}';
 
     protected $description = 'Descubre y vincula publicaciones de llantas y compuestos en Mercado Libre sin modificar stock ni precio';
@@ -41,6 +42,7 @@ class LlantasMeliDiscoverCommand extends Command
             'mode' => (string) ($this->option('mode') ?? 'sku'),
             'resume' => (bool) $this->option('resume'),
             'reset_checkpoint' => (bool) $this->option('reset-checkpoint'),
+            'confirm_reset_checkpoint' => (bool) $this->option('confirm-reset-checkpoint'),
         ]);
 
         if ((bool) $this->option('json')) {

@@ -486,7 +486,10 @@ class R45TireMeliSyncTest extends TestCase
             }
 
             if ($request->method() === 'PUT') {
-                return Http::response(['id' => basename((string) parse_url($url, PHP_URL_PATH)), 'status' => 'active'], 200);
+                return Http::response(array_merge([
+                    'id' => basename((string) parse_url($url, PHP_URL_PATH)),
+                    'status' => 'active',
+                ], $request->data()), 200);
             }
 
             return Http::response([], 200);
@@ -589,7 +592,7 @@ class R45TireMeliSyncTest extends TestCase
         $this->assertTrue($discover['ok']);
         $this->assertSame('rate_limited_429', $discover['stopped_reason']);
         $this->assertSame(1, $discover['stats']['rate_limited']);
-        $this->assertNotNull(Cache::get(TireMeliDiscoveryService::CHECKPOINT_KEY_SKU));
+        $this->assertNotNull(Cache::get(TireMeliDiscoveryService::checkpointKey('sku', 1, 'default')));
         $this->assertTrue((bool) MeliPublication::query()->where('mlm', 'MLM600001')->value('is_current'));
 
         $sync = app(TireMeliSyncService::class)->sync([
@@ -996,7 +999,10 @@ class R45TireMeliSyncTest extends TestCase
                 $id = basename((string) parse_url($request->url(), PHP_URL_PATH));
                 $puts[$id] = $request->data();
 
-                return Http::response(['id' => $id, 'status' => $request->data()['status'] ?? 'active'], 200);
+                return Http::response(array_merge([
+                    'id' => $id,
+                    'status' => $request->data()['status'] ?? 'active',
+                ], $request->data()), 200);
             }
 
             return Http::response([], 200);

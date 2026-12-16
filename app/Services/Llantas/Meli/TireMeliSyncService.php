@@ -10,6 +10,7 @@ use App\Models\MeliPublication;
 use App\Models\ProductoCompuesto;
 use App\Services\MercadoLibre\MeliAccountApiClient;
 use App\Services\MercadoLibre\MeliApiRequestException;
+use Carbon\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
@@ -23,8 +24,6 @@ class TireMeliSyncService
 
     public const LOCK_KEY = 'llantas:meli:sync:lock';
 
-    public const CHECKPOINT_KEY = 'llantas:meli:sync:checkpoint';
-
     public function __construct(
         private readonly MeliAccountApiClient $api,
         private readonly TireMeliCatalogService $catalog,
@@ -35,9 +34,16 @@ class TireMeliSyncService
         return sprintf('llantas:meli:pub:%d:%s', $accountId, strtoupper(trim($mlm)));
     }
 
+    public static function checkpointKey(int $accountId, string $scopeHash = 'default'): string
+    {
+        return sprintf('llantas:meli:sync:checkpoint:acc:%d:%s', $accountId, $scopeHash);
+    }
+
     /**
      * Sincroniza stock y precio exclusivamente de llantas y productos compuestos hacia Mercado Libre.
-     * Dry-run por defecto: requiere `apply => true` para emitir PUT a Mercado Libre.
+     * - Dry-run por defecto: requiere `apply => true` para emitir PUT y actualizar BD/checkpoints.
+     * - Checkpoints independientes por cuenta y alcance, con paginación round-robin estable por ID.
+     * - Verifica respuesta de PUT, relectura fresca local contra concurrencia, y protege pausas manuales.
      *
      * @param  array{
      *     apply?: bool,
@@ -51,7 +57,10 @@ class TireMeliSyncService
      *     memory_limit_mb?: int,
      *     resume?: bool,
      *     reset_checkpoint?: bool,
+     *     confirm_reset_checkpoint?: bool,
      *     max_attempts?: int,
+     *     max_retry_delay?: int,
+     *     sql_chunk_size?: int,
      *     lock_ttl?: int
      * }  $options
      * @return array<string, mixed>
@@ -75,11 +84,23 @@ class TireMeliSyncService
         $memoryLimitMb = max(64, (int) ($options['memory_limit_mb'] ?? (int) config('scheduler.llantas_meli_memory_limit_mb', 256)));
         $resume = (bool) ($options['resume'] ?? false);
         $resetCheckpoint = (bool) ($options['reset_checkpoint'] ?? false);
+        $confirmReset = (bool) ($options['confirm_reset_checkpoint'] ?? false);
         $maxAttempts = max(1, min(5, (int) ($options['max_attempts'] ?? 2)));
-        $lockTtl = max(30, (int) ($options['lock_ttl'] ?? max(120, $maxSeconds + 60)));
+        $maxRetryDelay = max(0, min(15, (int) ($options['max_retry_delay'] ?? 5)));
+        $sqlChunkSize = max(1, min(self::MULTIGET_LIMIT, (int) ($options['sql_chunk_size'] ?? self::MULTIGET_LIMIT)));
+        $lockTtl = max(60, (int) ($options['lock_ttl'] ?? max(120, $maxSeconds + 60)));
 
-        if ($resetCheckpoint) {
-            Cache::forget(self::CHECKPOINT_KEY);
+        // P1-02: --reset-checkpoint en dry-run requiere confirmación explícita.
+        if ($resetCheckpoint && ! $apply && ! $confirmReset) {
+            return [
+                'ok' => false,
+                'locked' => false,
+                'apply' => false,
+                'message' => 'En modo dry-run no se reinician checkpoints operativos. Use --apply o --confirm-reset-checkpoint para confirmar explícitamente.',
+                'stats' => $this->emptyStats(),
+                'actions' => [],
+                'issues' => [],
+            ];
         }
 
         $lock = Cache::lock(self::LOCK_KEY, $lockTtl);
@@ -99,6 +120,7 @@ class TireMeliSyncService
         $stats = $this->emptyStats();
         $actions = [];
         $issues = [];
+        $scopeHash = $this->scopeHash($onlyChanged, $accountFilter, $skuFilter, $mlmFilter);
 
         try {
             $accounts = $this->catalog->resolveAccounts($accountFilter);
@@ -114,7 +136,12 @@ class TireMeliSyncService
                 ];
             }
 
-            $accountsById = $accounts->keyBy('id');
+            if ($resetCheckpoint && ($apply || $confirmReset)) {
+                foreach ($accounts as $account) {
+                    Cache::forget(self::checkpointKey((int) $account->id, $scopeHash));
+                }
+            }
+
             $stats['accounts_checked'] = $accounts->count();
 
             $tireSkus = $this->loadTireCatalogSkus($skuFilter);
@@ -131,187 +158,234 @@ class TireMeliSyncService
                 ];
             }
 
-            $lastPublicationId = 0;
             $useCheckpoint = $resume && $skuFilter === [] && $mlmFilter === [];
-            if ($useCheckpoint) {
-                $saved = Cache::get(self::CHECKPOINT_KEY);
-                if (is_array($saved) && isset($saved['last_publication_id']) && is_int($saved['last_publication_id'])) {
-                    $lastPublicationId = $saved['last_publication_id'];
-                }
-            }
-
-            $publications = $this->loadCandidatePublications(
-                $accountsById->keys()->map(static fn ($id): int => (int) $id)->all(),
-                $tireSkus,
-                $mlmFilter,
-                $lastPublicationId,
-                $maxItems > 0 ? $maxItems * 2 : 500,
-            );
-
-            // Si con checkpoint no quedaron filas al final, reiniciamos para el siguiente ciclo.
-            if ($publications->isEmpty() && $useCheckpoint && $lastPublicationId > 0) {
-                Cache::forget(self::CHECKPOINT_KEY);
-                $lastPublicationId = 0;
-            }
 
             $budget = [
                 'started_at' => $startedAt,
                 'requests_used' => 0,
+                'oauth_refreshes' => 0,
                 'max_requests' => $maxRequests,
                 'max_seconds' => $maxSeconds,
+                'max_retry_delay' => $maxRetryDelay,
                 'memory_limit_bytes' => $memoryLimitMb * 1024 * 1024,
                 'evaluated' => 0,
                 'max_items' => $maxItems,
                 'stopped_reason' => null,
             ];
 
-            $cursorId = $lastPublicationId;
-            $blockedAccountIds = [];
-
-            // Agrupar por cuenta para consultas multiget GET /items?ids=... de hasta 20 ítems.
-            foreach ($publications->groupBy('meli_account_id') as $accountId => $accountPublications) {
-                /** @var MeliAccount|null $account */
-                $account = $accountsById->get((int) $accountId);
-                if (! $account) {
-                    continue;
+            // Estado independiente por cuenta para round-robin justo (evita inanición de cuenta secundaria).
+            $accountStates = [];
+            foreach ($accounts as $account) {
+                $accId = (int) $account->id;
+                $cpKey = self::checkpointKey($accId, $scopeHash);
+                $cursor = 0;
+                if ($useCheckpoint) {
+                    $saved = Cache::get($cpKey);
+                    if (is_array($saved) && isset($saved['last_publication_id']) && is_int($saved['last_publication_id'])) {
+                        $cursor = $saved['last_publication_id'];
+                    }
                 }
+                $accountStates[$accId] = [
+                    'account' => $account,
+                    'cp_key' => $cpKey,
+                    'cursor' => $cursor,
+                    'exhausted' => false,
+                    'completed_full_pass' => false,
+                    'blocked' => false,
+                    'token_checked' => false,
+                ];
+            }
 
-                if (isset($blockedAccountIds[(int) $account->id])) {
-                    continue;
-                }
+            $round = 0;
+            while (! $this->budgetExhausted($budget)) {
+                $anyActive = false;
+                $round++;
 
-                if ($this->budgetExhausted($budget)) {
-                    break;
-                }
-
-                try {
-                    $this->api->ensureFreshAccessToken($account);
-                } catch (Throwable $e) {
-                    $stats['auth_errors']++;
-                    $blockedAccountIds[(int) $account->id] = true;
-                    $this->recordIssue($issues, 'auth_error', $account, null, null, $e->getMessage());
-                    continue;
-                }
-
-                foreach ($accountPublications->chunk(self::MULTIGET_LIMIT) as $chunk) {
-                    if ($this->budgetExhausted($budget) || isset($blockedAccountIds[(int) $account->id])) {
-                        break;
+                foreach (array_keys($accountStates) as $accId) {
+                    if ($accountStates[$accId]['exhausted'] || $accountStates[$accId]['blocked']) {
+                        continue;
                     }
 
-                    // Pre-filtrar publicaciones locales válidas antes de consultar ML.
-                    $eligibleChunk = [];
+                    if ($this->budgetExhausted($budget)) {
+                        break 2;
+                    }
+
+                    $anyActive = true;
+                    /** @var MeliAccount $account */
+                    $account = $accountStates[$accId]['account'];
+
+                    if (! $accountStates[$accId]['token_checked']) {
+                        $accountStates[$accId]['token_checked'] = true;
+                        if (! $this->ensureTokenWithinBudget($account, $budget, $stats, $issues)) {
+                            $accountStates[$accId]['blocked'] = true;
+                            continue;
+                        }
+                    }
+
+                    // Fetch $sqlChunkSize + 1 para distinguir fin de lote vs fin real de tabla (P0-02).
+                    $rows = $this->loadAccountPublicationsChunk(
+                        $accId,
+                        $tireSkus,
+                        $mlmFilter,
+                        $accountStates[$accId]['cursor'],
+                        $sqlChunkSize + 1,
+                    );
+
+                    $hasMoreRows = $rows->count() > $sqlChunkSize;
+                    $chunk = $hasMoreRows ? $rows->slice(0, $sqlChunkSize)->values() : $rows->values();
+
+                    if ($chunk->isEmpty()) {
+                        $accountStates[$accId]['exhausted'] = true;
+                        $accountStates[$accId]['completed_full_pass'] = true;
+                        continue;
+                    }
+
+                    $eligibleEntries = [];
+                    $stoppedMidChunk = false;
+
                     foreach ($chunk as $pub) {
-                        if ($budget['max_items'] > 0 && $budget['evaluated'] >= $budget['max_items']) {
+                        if ($this->budgetExhausted($budget)) {
+                            $stoppedMidChunk = true;
+                            break;
+                        }
+
+                        if ($budget['max_items'] > 0 && ($budget['evaluated'] + count($eligibleEntries)) >= $budget['max_items']) {
                             $budget['stopped_reason'] = 'max_items_reached';
-                            break 2;
+                            $stoppedMidChunk = true;
+                            break;
                         }
 
                         $entity = $this->catalog->resolveTireEntityBySku((string) $pub->sku);
                         if ($entity['status'] === TireMeliCatalogService::MATCH_AMBIGUOUS) {
                             $stats['skipped_ambiguous']++;
-                            $cursorId = max($cursorId, (int) $pub->id);
+                            $accountStates[$accId]['cursor'] = (int) $pub->id;
                             $this->recordIssue($issues, 'ambiguous_sku', $account, (string) $pub->mlm, (string) $pub->sku, (string) $entity['reason']);
                             continue;
                         }
 
                         if ($entity['status'] !== TireMeliCatalogService::MATCH_EXACT || $entity['model'] === null) {
                             $stats['skipped_unknown_sku']++;
-                            $cursorId = max($cursorId, (int) $pub->id);
+                            $accountStates[$accId]['cursor'] = (int) $pub->id;
                             continue;
                         }
 
-                        if ($onlyChanged && ! $this->hasPendingLocalChange($pub, $entity['model'])) {
+                        if ($onlyChanged && ! $this->hasPendingLocalChange($pub, $entity['model'], (string) $entity['kind'])) {
                             $stats['skipped_unchanged']++;
-                            $cursorId = max($cursorId, (int) $pub->id);
+                            $accountStates[$accId]['cursor'] = (int) $pub->id;
                             continue;
                         }
 
                         $price = round((float) ($entity['model']->precio_ML ?? 0), 2);
                         if ($price <= 0) {
                             $stats['skipped_invalid_price']++;
-                            $cursorId = max($cursorId, (int) $pub->id);
+                            $accountStates[$accId]['cursor'] = (int) $pub->id;
                             $this->recordIssue($issues, 'invalid_price', $account, (string) $pub->mlm, $entity['sku'], 'precio_ML <= 0.');
                             continue;
                         }
 
-                        $eligibleChunk[] = [
+                        $eligibleEntries[] = [
                             'publication' => $pub,
                             'entity' => $entity,
                         ];
                     }
 
-                    if ($eligibleChunk === []) {
-                        continue;
+                    if ($eligibleEntries !== []) {
+                        $mlms = array_values(array_unique(array_map(
+                            static fn (array $entry): string => strtoupper(trim((string) $entry['publication']->mlm)),
+                            $eligibleEntries,
+                        )));
+
+                        $remoteByMlm = $this->fetchFreshRemoteItems($account, $mlms, $maxAttempts, $budget, $stats, $issues, $accountStates[$accId]);
+                        if ($accountStates[$accId]['blocked'] || $budget['stopped_reason'] !== null) {
+                            // No avanzar el cursor sobre los ítems no evaluados del chunk.
+                            $stoppedMidChunk = true;
+                        } else {
+                            foreach ($eligibleEntries as $entry) {
+                                if ($this->budgetExhausted($budget) || $accountStates[$accId]['blocked']) {
+                                    $stoppedMidChunk = true;
+                                    break;
+                                }
+
+                                if ($budget['max_items'] > 0 && $budget['evaluated'] >= $budget['max_items']) {
+                                    $budget['stopped_reason'] = 'max_items_reached';
+                                    $stoppedMidChunk = true;
+                                    break;
+                                }
+
+                                /** @var MeliPublication $pub */
+                                $pub = $entry['publication'];
+                                $entity = $entry['entity'];
+                                $mlm = strtoupper(trim((string) $pub->mlm));
+
+                                $budget['evaluated']++;
+                                $stats['evaluated']++;
+
+                                $remoteItem = $remoteByMlm[$mlm] ?? null;
+                                if (! is_array($remoteItem)) {
+                                    $stats['errors']++;
+                                    $this->recordIssue($issues, 'remote_fetch_missing', $account, $mlm, $entity['sku'], 'No se obtuvo detalle remoto actualizado para el ítem.');
+                                    // Avanzamos cursor solo si no es un corte global; error puntual queda registrado.
+                                    $accountStates[$accId]['cursor'] = (int) $pub->id;
+                                    continue;
+                                }
+
+                                $shouldAdvanceCursor = $this->evaluateAndSyncItem(
+                                    $account,
+                                    $pub,
+                                    $entity,
+                                    $remoteItem,
+                                    $apply,
+                                    $maxAttempts,
+                                    $budget,
+                                    $stats,
+                                    $actions,
+                                    $issues,
+                                    $accountStates[$accId],
+                                );
+
+                                if ($shouldAdvanceCursor) {
+                                    $accountStates[$accId]['cursor'] = (int) $pub->id;
+                                } else {
+                                    $stoppedMidChunk = true;
+                                    break;
+                                }
+                            }
+                        }
                     }
 
-                    $mlms = array_values(array_unique(array_map(
-                        static fn (array $entry): string => strtoupper(trim((string) $entry['publication']->mlm)),
-                        $eligibleChunk,
-                    )));
-
-                    $remoteByMlm = $this->fetchFreshRemoteItems($account, $mlms, $maxAttempts, $budget, $stats, $issues, $blockedAccountIds);
-                    if ($budget['stopped_reason'] !== null || isset($blockedAccountIds[(int) $account->id])) {
-                        break;
+                    if (! $stoppedMidChunk && ! $hasMoreRows) {
+                        $accountStates[$accId]['exhausted'] = true;
+                        $accountStates[$accId]['completed_full_pass'] = true;
                     }
 
-                    foreach ($eligibleChunk as $entry) {
-                        if ($this->budgetExhausted($budget) || isset($blockedAccountIds[(int) $account->id])) {
-                            break 2;
-                        }
+                    unset($rows, $chunk, $eligibleEntries);
+                }
 
-                        if ($budget['max_items'] > 0 && $budget['evaluated'] >= $budget['max_items']) {
-                            $budget['stopped_reason'] = 'max_items_reached';
-                            break 2;
-                        }
+                if (! $anyActive) {
+                    break;
+                }
 
-                        /** @var MeliPublication $pub */
-                        $pub = $entry['publication'];
-                        $entity = $entry['entity'];
-                        $mlm = strtoupper(trim((string) $pub->mlm));
-
-                        $budget['evaluated']++;
-                        $stats['evaluated']++;
-
-                        $remoteItem = $remoteByMlm[$mlm] ?? null;
-                        if (! is_array($remoteItem)) {
-                            $stats['errors']++;
-                            $this->recordIssue($issues, 'remote_fetch_missing', $account, $mlm, $entity['sku'], 'No se obtuvo detalle remoto actualizado para el ítem.');
-                            continue;
-                        }
-
-                        $this->evaluateAndSyncItem(
-                            $account,
-                            $pub,
-                            $entity,
-                            $remoteItem,
-                            $apply,
-                            $maxAttempts,
-                            $budget,
-                            $stats,
-                            $actions,
-                            $issues,
-                            $blockedAccountIds,
-                        );
-
-                        if ($budget['stopped_reason'] === null) {
-                            $cursorId = max($cursorId, (int) $pub->id);
-                        }
-                    }
+                if ($round % 5 === 0) {
+                    gc_collect_cycles();
                 }
             }
 
-            if ($useCheckpoint) {
-                if ($budget['stopped_reason'] === null) {
-                    Cache::forget(self::CHECKPOINT_KEY);
-                } elseif ($cursorId > 0) {
-                    Cache::put(self::CHECKPOINT_KEY, [
-                        'last_publication_id' => $cursorId,
-                        'updated_at' => now()->toIso8601String(),
-                    ], now()->addHours(24));
+            // P0-02 y P1-02: Persistir checkpoints independientes por cuenta SOLO en --apply.
+            if ($apply && $useCheckpoint) {
+                foreach ($accountStates as $state) {
+                    if ($state['completed_full_pass'] && ! $state['blocked']) {
+                        Cache::forget($state['cp_key']);
+                    } elseif ($state['cursor'] > 0) {
+                        Cache::put($state['cp_key'], [
+                            'last_publication_id' => (int) $state['cursor'],
+                            'updated_at' => now()->toIso8601String(),
+                        ], now()->addHours(24));
+                    }
                 }
             }
 
             $stats['requests_used'] = $budget['requests_used'];
+            $stats['oauth_refreshes'] = $budget['oauth_refreshes'];
             $stats['elapsed_seconds'] = round(microtime(true) - $startedAt, 2);
 
             Log::info('LLANTAS MELI SYNC: resumen', [
@@ -342,6 +416,8 @@ class TireMeliSyncService
 
     /**
      * Evalúa una publicación contra su estado remoto fresco y emite PUT solo si hay diferencias válidas.
+     * Retorna `true` si el cursor puede avanzar de forma segura más allá de esta publicación,
+     * o `false` si se detuvo por rate-limit/auth/lock y debe retomarse en la siguiente corrida.
      *
      * @param  array{status:string,kind:?string,tipo:?string,sku:string,model:Llanta|ProductoCompuesto|null,reason:?string}  $entity
      * @param  array<string, mixed>  $remoteItem
@@ -349,7 +425,7 @@ class TireMeliSyncService
      * @param  array<string, int|float>  $stats
      * @param  list<array<string, mixed>>  $actions
      * @param  list<array<string, mixed>>  $issues
-     * @param  array<int, bool>  $blockedAccountIds
+     * @param  array<string, mixed>  $accountState
      */
     private function evaluateAndSyncItem(
         MeliAccount $account,
@@ -362,32 +438,43 @@ class TireMeliSyncService
         array &$stats,
         array &$actions,
         array &$issues,
-        array &$blockedAccountIds,
-    ): void {
+        array &$accountState,
+    ): bool {
         $mlm = strtoupper(trim((string) $pub->mlm));
         $sku = $entity['sku'];
         /** @var Llanta|ProductoCompuesto $model */
         $model = $entity['model'];
 
-        // 1) Validar seller_id contra la cuenta propietaria.
+        // 1) Validar duplicados activos en meli_publications para el mismo MLM (P1-05).
+        $activeDuplicates = MeliPublication::query()
+            ->where('mlm', $mlm)
+            ->where('is_current', true)
+            ->count();
+        if ($activeDuplicates > 1) {
+            $stats['skipped_ambiguous']++;
+            $this->recordIssue($issues, 'duplicate_publication', $account, $mlm, $sku, 'Existen múltiples registros is_current=true para el mismo MLM.');
+
+            return true;
+        }
+
+        // 2) Validar seller_id contra la cuenta propietaria.
         if (! $this->catalog->sellerMatchesAccount($remoteItem, $account)) {
             $stats['skipped_seller_mismatch']++;
             $this->recordIssue($issues, 'seller_mismatch', $account, $mlm, $sku, 'seller_id remoto no coincide con la cuenta propietaria.');
 
-            return;
+            return true;
         }
 
-        // 2) Validar SKU remoto sin conflictos ni ambigüedad.
+        // 3) P1-05: Exigir SKU remoto presente, sin conflictos y coincidente con el vínculo local.
         $skuAnalysis = $this->catalog->analyzeItemSku($remoteItem);
-        if (in_array($skuAnalysis['status'], [TireMeliCatalogService::SKU_CONFLICT, TireMeliCatalogService::SKU_VARIATION_CONFLICT], true)) {
+        if ($skuAnalysis['status'] !== TireMeliCatalogService::SKU_OK || ! is_string($skuAnalysis['sku'])) {
             $stats['skipped_ambiguous']++;
             $this->recordIssue($issues, $skuAnalysis['status'], $account, $mlm, $sku, (string) $skuAnalysis['reason']);
 
-            return;
+            return true;
         }
 
-        if ($skuAnalysis['status'] === TireMeliCatalogService::SKU_OK
-            && $this->catalog->canonicalSku($skuAnalysis['sku']) !== $this->catalog->canonicalSku($sku)) {
+        if ($this->catalog->canonicalSku($skuAnalysis['sku']) !== $this->catalog->canonicalSku($sku)) {
             $stats['skipped_ambiguous']++;
             $this->recordIssue(
                 $issues,
@@ -395,61 +482,72 @@ class TireMeliSyncService
                 $account,
                 $mlm,
                 $sku,
-                sprintf('SKU remoto (%s) difiere del SKU local vinculado (%s).', (string) $skuAnalysis['sku'], $sku),
+                sprintf('SKU remoto (%s) difiere del SKU local vinculado (%s).', $skuAnalysis['sku'], $sku),
             );
 
-            return;
+            return true;
         }
 
-        // 3) Inspeccionar restricciones remotas: estado, variaciones, FULL, multialmacén y ownership de Inventory.
+        // 4) Inspeccionar restricciones remotas: estado, variaciones, FULL, multialmacén, User Product y ownership Inventory.
         $restrictions = $this->catalog->inspectRemoteRestrictions($remoteItem, $account, $mlm);
 
         if (! $restrictions['allows_put']) {
             $stats['skipped_status']++;
             $this->recordIssue($issues, 'status_not_writable', $account, $mlm, $sku, implode(' ', $restrictions['reasons']));
 
-            return;
+            return true;
         }
 
         if ($restrictions['has_variations']) {
             $stats['skipped_variations']++;
             $this->recordIssue($issues, 'has_variations', $account, $mlm, $sku, implode(' ', $restrictions['reasons']));
 
-            return;
+            return true;
         }
 
         if ($restrictions['is_full']) {
             $stats['full_stock_protected']++;
         }
-        if ($restrictions['is_multi_warehouse']) {
+        if ($restrictions['is_multi_warehouse'] || $restrictions['is_user_product_managed']) {
             $stats['multi_warehouse_protected']++;
         }
         if ($restrictions['inventory_owns_stock']) {
             $stats['inventory_owned_stock_protected']++;
         }
 
-        // 4) Calcular estado deseado respetando reglas existentes de precio manual, compuestos y pausa/reactivación.
-        // Nunca interpretamos remote available_quantity=1 como prueba del stock físico local.
+        // 5) Calcular estado deseado respetando precio manual, compuestos y pausa/reactivación (protegiendo pausas manuales).
+        $tireSyncMeta = $this->catalog->extractTireSyncMeta(is_array($pub->raw) ? $pub->raw : null);
         $targetPrice = round((float) $model->precio_ML, 2);
         $localStock = max(0, (int) $model->stock);
         $remoteStatus = $restrictions['status'];
-        $remoteQty = is_numeric($remoteItem['available_quantity'] ?? null) ? (int) $remoteItem['available_quantity'] : null;
+        $remoteQty = $restrictions['stock_comparable'] ? (int) $remoteItem['available_quantity'] : null;
         $remotePrice = is_numeric($remoteItem['price'] ?? null) ? round((float) $remoteItem['price'], 2) : null;
 
         $targetStock = $localStock;
         $targetStatus = null;
+        $pausedBySyncFlag = (bool) ($tireSyncMeta['paused_by_sync'] ?? false);
 
         if ($entity['kind'] === TireMeliCatalogService::KIND_LLANTA && $restrictions['can_write_stock']) {
             $pauseAt = max(0, (int) config('services.meli.pause_llantas_when_stock_equals', 1));
             if ($pauseAt > 0 && $localStock === $pauseAt) {
                 $targetStock = max(1, $localStock);
                 $targetStatus = 'paused';
+                $pausedBySyncFlag = true;
             } elseif ($pauseAt > 0 && $localStock > $pauseAt && $remoteStatus === 'paused') {
-                $targetStatus = 'active';
+                // P1-05: Proteger pausas manuales; solo reactivar si fue pausada por nuestro sync o por out_of_stock.
+                if ($this->catalog->isAutoReactivatablePause($remoteItem, $tireSyncMeta)) {
+                    $targetStatus = 'active';
+                    $pausedBySyncFlag = false;
+                } else {
+                    $stats['manual_pauses_protected']++;
+                    $this->recordIssue($issues, 'manual_pause_protected', $account, $mlm, $sku, 'Publicación pausada manualmente; se omite reactivación automática.');
+                }
+            } elseif ($remoteStatus === 'active') {
+                $pausedBySyncFlag = false;
             }
         }
 
-        // 5) Construir payload mínimo únicamente con los campos que realmente cambian respecto al estado remoto fresco.
+        // 6) Construir payload mínimo únicamente con los campos que cambian respecto al estado remoto fresco.
         $payload = [];
 
         if ($restrictions['can_write_price'] && ($remotePrice === null || ! $this->catalog->pricesEqual($remotePrice, $targetPrice))) {
@@ -464,14 +562,22 @@ class TireMeliSyncService
             $payload['status'] = $targetStatus;
         }
 
-        // Si no hay diferencias reales, omitir PUT.
+        $confirmationFields = [
+            'confirmed_price' => $targetPrice,
+            'confirmed_stock' => $restrictions['can_write_stock'] ? $targetStock : null,
+            'confirmed_status' => $targetStatus ?? $remoteStatus,
+            'confirmed_local_updated_at' => $model->updated_at?->toDateTimeString(),
+            'paused_by_sync' => $pausedBySyncFlag,
+        ];
+
+        // Sin diferencias reales -> omitir PUT y confirmar estado en --apply.
         if ($payload === []) {
             $stats['skipped_noop']++;
             if ($apply) {
-                $this->refreshLocalPublicationSnapshot($account, $pub, $remoteItem, 'llantas-meli-sync-noop');
+                $this->persistConfirmedSnapshot($account, $pub, $remoteItem, 'llantas-meli-sync-noop', $confirmationFields);
             }
 
-            return;
+            return true;
         }
 
         $actionRecord = [
@@ -491,46 +597,90 @@ class TireMeliSyncService
             'applied' => false,
         ];
 
-        // Dry-run por defecto: jamás emitir PUT ni modificar BD.
+        // Dry-run por defecto: cero PUTs, cero escrituras BD, cero mutación de checkpoints.
         if (! $apply) {
             $stats['would_update']++;
             $this->recordAction($actions, $actionRecord);
 
-            return;
+            return true;
         }
 
-        // 6) Protección contra escrituras concurrentes por publicación.
-        $pubLock = Cache::lock(self::publicationLockKey((int) $account->id, $mlm), 60);
+        // 7) Lock por publicación con TTL suficiente para la duración del PUT (P1-03 / P1-05).
+        $pubLockTtl = max(60, min(180, (int) $budget['max_seconds'] + 30));
+        $pubLock = Cache::lock(self::publicationLockKey((int) $account->id, $mlm), $pubLockTtl);
         if (! $pubLock->get()) {
             $stats['skipped_locked']++;
+            $accountState['blocked'] = true;
             $this->recordIssue($issues, 'publication_locked', $account, $mlm, $sku, 'Otra corrida está escribiendo esta publicación.');
 
-            return;
+            return false;
         }
 
         try {
-            $budget['requests_used']++;
-            $response = $this->api->request(
+            // P1-05: Relectura fresca local justo antes del PUT para evitar enviar stock/precio obsoleto si corrió una importación o venta.
+            $freshModel = $model->fresh();
+            if (! $freshModel
+                || max(0, (int) $freshModel->stock) !== $localStock
+                || ! $this->catalog->pricesEqual(round((float) $freshModel->precio_ML, 2), $targetPrice)) {
+                $stats['skipped_stale_local']++;
+                $this->recordIssue($issues, 'stale_local_state', $account, $mlm, $sku, 'El stock o precio local cambió durante la evaluación; se aborta PUT para reintentar con valor fresco.');
+                $this->persistFailedSnapshot($account, $pub, $remoteItem, 'llantas-meli-sync-stale', TireMeliCatalogService::CONFIRMATION_PENDING, 'Cambio local concurrente detectado antes de PUT.');
+
+                return true;
+            }
+
+            $response = $this->requestWithBudget(
                 $account,
                 'put',
                 '/items/'.rawurlencode($mlm),
                 $payload,
-                maxAttempts: $maxAttempts,
+                $maxAttempts,
+                $budget,
             );
 
             $updatedItem = $response->json();
-            if (is_array($updatedItem) && ! empty($updatedItem['id'])) {
-                $this->refreshLocalPublicationSnapshot($account, $pub, $updatedItem, 'llantas-meli-sync-put');
-            } else {
-                $pub->forceFill(['last_sync_at' => now()])->save();
+            if (! is_array($updatedItem) || empty($updatedItem['id'])) {
+                $stats['unverified_puts']++;
+                $this->recordIssue($issues, 'put_unverified', $account, $mlm, $sku, 'PUT devolvió HTTP 200 sin cuerpo de ítem verificable.');
+                $this->persistFailedSnapshot($account, $pub, $remoteItem, 'llantas-meli-sync-unverified', TireMeliCatalogService::CONFIRMATION_UNVERIFIED, 'Respuesta PUT sin payload verificable.');
+
+                return true;
             }
+
+            // P1-05: Verificar respuesta del PUT antes de registrar confirmación.
+            $verification = $this->catalog->verifyPutResponse($payload, $updatedItem);
+            if (! $verification['verified']) {
+                $msg = 'Respuesta PUT no coincide con lo enviado: '.implode('; ', $verification['mismatches']);
+                $stats['unverified_puts']++;
+                $this->recordIssue($issues, 'put_unverified', $account, $mlm, $sku, $msg);
+                $this->persistFailedSnapshot($account, $pub, $updatedItem, 'llantas-meli-sync-unverified', TireMeliCatalogService::CONFIRMATION_UNVERIFIED, $msg);
+
+                return true;
+            }
+
+            $confirmationFields['confirmed_local_updated_at'] = $freshModel->updated_at?->toDateTimeString();
+            $this->persistConfirmedSnapshot($account, $pub, $updatedItem, 'llantas-meli-sync-put', $confirmationFields);
 
             $stats['updated']++;
             $actionRecord['applied'] = true;
             $actionRecord['http_status'] = $response->status();
             $this->recordAction($actions, $actionRecord);
+
+            return true;
         } catch (MeliApiRequestException $e) {
-            $this->handleApiException($e, $account, $mlm, $sku, $budget, $stats, $issues, $blockedAccountIds);
+            $this->handleApiException($e, $account, $mlm, $sku, $budget, $stats, $issues, $accountState);
+
+            // Marcar retry_pending para errores transitorios (429 / 5xx) sin perder evidencia.
+            if ($e->httpStatus() === 429 || $e->httpStatus() >= 500 || $e->httpStatus() === 0) {
+                $this->persistFailedSnapshot($account, $pub, $remoteItem, 'llantas-meli-sync-error', TireMeliCatalogService::CONFIRMATION_FAILED, $e->getMessage());
+            }
+
+            // Si nos detuvimos por 429 o 401/403, no avanzar el cursor más allá de este ítem.
+            if ($budget['stopped_reason'] !== null || $accountState['blocked']) {
+                return false;
+            }
+
+            return true;
         } finally {
             try {
                 $pubLock->release();
@@ -541,11 +691,77 @@ class TireMeliSyncService
     }
 
     /**
+     * Determina si una publicación tiene cambios pendientes respecto a su última CONFIRMACIÓN efectiva
+     * (P0-01). No depende de `last_sync_at` genérico: redescubrir una publicación nunca borra un cambio pendiente.
+     */
+    public function hasPendingLocalChange(MeliPublication $pub, Llanta|ProductoCompuesto $model, string $entityKind): bool
+    {
+        $raw = is_array($pub->raw) ? $pub->raw : [];
+        $meta = $this->catalog->extractTireSyncMeta($raw);
+
+        if (($meta['confirmation_state'] ?? null) !== TireMeliCatalogService::CONFIRMATION_CONFIRMED) {
+            return true;
+        }
+
+        if (empty($meta['confirmed_at']) || ($meta['retry_pending'] ?? false) === true) {
+            return true;
+        }
+
+        $targetPrice = round((float) $model->precio_ML, 2);
+        if (! is_numeric($meta['confirmed_price'] ?? null)
+            || ! $this->catalog->pricesEqual((float) $meta['confirmed_price'], $targetPrice)) {
+            return true;
+        }
+
+        $localStock = max(0, (int) $model->stock);
+        $desiredStock = $localStock;
+        if ($entityKind === TireMeliCatalogService::KIND_LLANTA) {
+            $pauseAt = max(0, (int) config('services.meli.pause_llantas_when_stock_equals', 1));
+            if ($pauseAt > 0 && $localStock === $pauseAt) {
+                $desiredStock = max(1, $localStock);
+            }
+        }
+
+        if (array_key_exists('confirmed_stock', $meta) && $meta['confirmed_stock'] !== null) {
+            if ((int) $meta['confirmed_stock'] !== $desiredStock) {
+                return true;
+            }
+        }
+
+        if (! empty($meta['confirmed_local_updated_at']) && $model->updated_at !== null) {
+            try {
+                if ($model->updated_at->greaterThan(Carbon::parse((string) $meta['confirmed_local_updated_at']))) {
+                    return true;
+                }
+            } catch (Throwable) {
+                return true;
+            }
+        }
+
+        // Si una observación remota posterior (discover/reconcile) ya detectó discrepancia visible en raw['item'].
+        $observedItem = MeliPublication::itemArrayFromRaw($raw);
+        if ($observedItem !== []) {
+            if (is_numeric($observedItem['price'] ?? null)
+                && ! $this->catalog->pricesEqual((float) $observedItem['price'], $targetPrice)) {
+                return true;
+            }
+            if (array_key_exists('confirmed_stock', $meta)
+                && $meta['confirmed_stock'] !== null
+                && is_numeric($observedItem['available_quantity'] ?? null)
+                && (int) $observedItem['available_quantity'] !== $desiredStock) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * @param  list<string>  $mlms
      * @param  array<string, mixed>  $budget
      * @param  array<string, int|float>  $stats
      * @param  list<array<string, mixed>>  $issues
-     * @param  array<int, bool>  $blockedAccountIds
+     * @param  array<string, mixed>  $accountState
      * @return array<string, array<string, mixed>>
      */
     private function fetchFreshRemoteItems(
@@ -555,24 +771,23 @@ class TireMeliSyncService
         array &$budget,
         array &$stats,
         array &$issues,
-        array &$blockedAccountIds,
+        array &$accountState,
     ): array {
         if ($mlms === []) {
             return [];
         }
 
-        $budget['requests_used']++;
-
         try {
-            $response = $this->api->request(
+            $response = $this->requestWithBudget(
                 $account,
                 'get',
                 '/items',
                 ['ids' => implode(',', $mlms)],
-                maxAttempts: $maxAttempts,
+                $maxAttempts,
+                $budget,
             );
         } catch (MeliApiRequestException $e) {
-            $this->handleApiException($e, $account, implode(',', $mlms), null, $budget, $stats, $issues, $blockedAccountIds);
+            $this->handleApiException($e, $account, implode(',', $mlms), null, $budget, $stats, $issues, $accountState);
 
             return [];
         }
@@ -599,12 +814,14 @@ class TireMeliSyncService
 
     /**
      * @param  array<string, mixed>  $item
+     * @param  array<string, mixed>  $confirmationFields
      */
-    private function refreshLocalPublicationSnapshot(
+    private function persistConfirmedSnapshot(
         MeliAccount $account,
         MeliPublication $pub,
         array $item,
         string $source,
+        array $confirmationFields,
     ): void {
         $pub->forceFill([
             'meli_account_id' => $account->id,
@@ -612,30 +829,92 @@ class TireMeliSyncService
             'sub_status' => $this->catalog->normalizeSubStatus($item),
             'permalink' => $item['permalink'] ?? $pub->permalink,
             'last_sync_at' => now(),
-            'raw' => $this->catalog->buildPublicationRaw($item, is_array($pub->raw) ? $pub->raw : null, $source),
+            'raw' => $this->catalog->buildConfirmedSyncRaw($item, is_array($pub->raw) ? $pub->raw : null, $source, $confirmationFields),
             'category_id' => $item['category_id'] ?? $pub->category_id,
-            'pictures' => $item['pictures'] ?? $pub->pictures,
             'is_current' => true,
         ])->save();
     }
 
-    private function hasPendingLocalChange(MeliPublication $pub, Llanta|ProductoCompuesto $model): bool
-    {
-        if ($pub->last_sync_at === null) {
-            return true;
-        }
-
-        if ($model->updated_at !== null && $model->updated_at->greaterThan($pub->last_sync_at)) {
-            return true;
-        }
-
-        return false;
+    /**
+     * @param  array<string, mixed>  $item
+     */
+    private function persistFailedSnapshot(
+        MeliAccount $account,
+        MeliPublication $pub,
+        array $item,
+        string $source,
+        string $state,
+        string $errorMessage,
+    ): void {
+        $pub->forceFill([
+            'meli_account_id' => $account->id,
+            'raw' => $this->catalog->buildFailedSyncRaw($item, is_array($pub->raw) ? $pub->raw : null, $source, $state, $errorMessage),
+        ])->save();
     }
 
     /**
-     * Carga el conjunto de SKUs pertenecientes exclusivamente a llantas y compuestos.
-     * Garantiza aislamiento total frente a SYSCOM, Beauty y Autopartes.
-     *
+     * @param  array<string, mixed>  $budget
+     * @param  array<string, int|float>  $stats
+     * @param  list<array<string, mixed>>  $issues
+     */
+    private function ensureTokenWithinBudget(
+        MeliAccount $account,
+        array &$budget,
+        array &$stats,
+        array &$issues,
+    ): bool {
+        try {
+            $this->api->ensureFreshAccessToken($account, false, function () use (&$budget): void {
+                $budget['requests_used']++;
+                $budget['oauth_refreshes']++;
+            });
+
+            return true;
+        } catch (Throwable $e) {
+            $stats['auth_errors']++;
+            $this->recordIssue($issues, 'auth_error', $account, null, null, $this->api->sanitizeMessage($e->getMessage()));
+
+            return false;
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     * @param  array<string, mixed>  $budget
+     */
+    private function requestWithBudget(
+        MeliAccount $account,
+        string $method,
+        string $path,
+        array $payload,
+        int $maxAttempts,
+        array &$budget,
+    ): \Illuminate\Http\Client\Response {
+        $remainingRequests = max(1, (int) $budget['max_requests'] - (int) $budget['requests_used']);
+        $effectiveAttempts = min($maxAttempts, $remainingRequests);
+
+        $remainingSeconds = max(3, (int) floor((float) $budget['max_seconds'] - (microtime(true) - (float) $budget['started_at'])));
+        $timeoutSeconds = min(30, $remainingSeconds);
+        $maxRetryDelay = min((int) $budget['max_retry_delay'], max(0, $remainingSeconds - 3));
+
+        return $this->api->request(
+            $account,
+            $method,
+            $path,
+            $payload,
+            maxAttempts: $effectiveAttempts,
+            timeoutSeconds: $timeoutSeconds,
+            maxRetryDelaySeconds: $maxRetryDelay,
+            onHttpAttempt: function (string $kind) use (&$budget): void {
+                $budget['requests_used']++;
+                if ($kind === 'oauth_refresh') {
+                    $budget['oauth_refreshes']++;
+                }
+            },
+        );
+    }
+
+    /**
      * @param  list<string>  $skuFilter
      * @return list<string>
      */
@@ -665,24 +944,26 @@ class TireMeliSyncService
     }
 
     /**
-     * @param  list<int>  $accountIds
+     * Consulta acotada en columnas (sin `pictures`) y ordenada por ID para una cuenta específica (P0-02, P1-03).
+     *
      * @param  list<string>  $tireSkus
      * @param  list<string>  $mlmFilter
      * @return Collection<int, MeliPublication>
      */
-    private function loadCandidatePublications(
-        array $accountIds,
+    private function loadAccountPublicationsChunk(
+        int $accountId,
         array $tireSkus,
         array $mlmFilter,
         int $afterId,
         int $limit,
     ): Collection {
-        if ($accountIds === [] || $tireSkus === []) {
+        if ($tireSkus === []) {
             return collect();
         }
 
         return MeliPublication::query()
-            ->whereIn('meli_account_id', $accountIds)
+            ->select(['id', 'user_id', 'meli_account_id', 'sku', 'mlm', 'status', 'sub_status', 'permalink', 'category_id', 'last_sync_at', 'is_current', 'raw'])
+            ->where('meli_account_id', $accountId)
             ->where('is_current', true)
             ->whereIn('sku', $tireSkus)
             ->when($mlmFilter !== [], static fn ($q) => $q->whereIn('mlm', $mlmFilter))
@@ -690,6 +971,26 @@ class TireMeliSyncService
             ->orderBy('id')
             ->limit(max(1, $limit))
             ->get();
+    }
+
+    /**
+     * @param  list<string>  $skuFilter
+     * @param  list<string>  $mlmFilter
+     */
+    private function scopeHash(bool $onlyChanged, ?string $accountFilter, array $skuFilter, array $mlmFilter): string
+    {
+        $cleanAccount = trim((string) $accountFilter);
+        if (! $onlyChanged && $cleanAccount === '' && $skuFilter === [] && $mlmFilter === []) {
+            return 'full';
+        }
+        if ($onlyChanged && $cleanAccount === '' && $skuFilter === [] && $mlmFilter === []) {
+            return 'changed';
+        }
+
+        sort($skuFilter);
+        sort($mlmFilter);
+
+        return substr(hash('sha256', ($onlyChanged ? '1' : '0').'|'.$cleanAccount.'|'.implode(',', $skuFilter).'|'.implode(',', $mlmFilter)), 0, 12);
     }
 
     /**
@@ -726,7 +1027,7 @@ class TireMeliSyncService
      * @param  array<string, mixed>  $budget
      * @param  array<string, int|float>  $stats
      * @param  list<array<string, mixed>>  $issues
-     * @param  array<int, bool>  $blockedAccountIds
+     * @param  array<string, mixed>  $accountState
      */
     private function handleApiException(
         MeliApiRequestException $e,
@@ -736,7 +1037,7 @@ class TireMeliSyncService
         array &$budget,
         array &$stats,
         array &$issues,
-        array &$blockedAccountIds,
+        array &$accountState,
     ): void {
         $httpStatus = $e->httpStatus();
 
@@ -750,13 +1051,13 @@ class TireMeliSyncService
 
         if (in_array($httpStatus, [401, 403], true)) {
             $stats['auth_errors']++;
-            $blockedAccountIds[(int) $account->id] = true;
+            $accountState['blocked'] = true;
             $this->recordIssue($issues, "http_{$httpStatus}", $account, $mlm, $sku, $e->getMessage());
 
             return;
         }
 
-        if ($httpStatus >= 500) {
+        if ($httpStatus >= 500 || $httpStatus === 0) {
             $stats['server_errors']++;
             $this->recordIssue($issues, "http_{$httpStatus}", $account, $mlm, $sku, $e->getMessage());
 
@@ -815,6 +1116,7 @@ class TireMeliSyncService
             'evaluated' => 0,
             'would_update' => 0,
             'updated' => 0,
+            'unverified_puts' => 0,
             'skipped_noop' => 0,
             'skipped_unchanged' => 0,
             'skipped_status' => 0,
@@ -824,6 +1126,8 @@ class TireMeliSyncService
             'skipped_seller_mismatch' => 0,
             'skipped_invalid_price' => 0,
             'skipped_locked' => 0,
+            'skipped_stale_local' => 0,
+            'manual_pauses_protected' => 0,
             'full_stock_protected' => 0,
             'multi_warehouse_protected' => 0,
             'inventory_owned_stock_protected' => 0,
@@ -832,6 +1136,7 @@ class TireMeliSyncService
             'server_errors' => 0,
             'failed' => 0,
             'errors' => 0,
+            'oauth_refreshes' => 0,
             'requests_used' => 0,
             'elapsed_seconds' => 0.0,
         ];

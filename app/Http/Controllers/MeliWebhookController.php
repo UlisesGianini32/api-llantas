@@ -50,7 +50,7 @@ class MeliWebhookController extends Controller
         }
 
         if ($topic === 'items') {
-            if (!preg_match('#^/items/(MLM\d+)#', $resource)) {
+            if (! preg_match('#^/items/(MLM\d+)#', $resource, $matches)) {
                 Log::warning('MELI WEBHOOK: items ignorado por resource inválido', [
                     'topic' => $topic,
                     'resource' => $resource,
@@ -63,11 +63,34 @@ class MeliWebhookController extends Controller
                 ], 200);
             }
 
+            if ((bool) config('services.meli.webhook_llantas_items_hint', false)) {
+                $account = $this->resolveOwnerAccount($payload);
+                if (! $account) {
+                    return response()->json([
+                        'ok' => true,
+                        'ignored' => true,
+                        'reason' => 'items_account_not_found',
+                    ], 200);
+                }
+
+                \App\Services\Llantas\Meli\TireMeliDiscoveryService::recordWebhookItemHint((int) $account->id, $matches[1]);
+
+                Log::info('MELI WEBHOOK: pista ligera registrada para descubrimiento de llantas', [
+                    'mlm' => $matches[1],
+                    'meli_account_id' => $account->id,
+                ]);
+
+                return response()->json([
+                    'ok' => true,
+                    'hint_recorded' => true,
+                ], 200);
+            }
+
             Log::info('MELI WEBHOOK: items recibido pero job desactivado', [
                 'resource' => $resource,
             ]);
 
-            // ProcessMeliItemNotification::dispatch($payload)->onQueue('meli');
+            // ProcessMeliItemNotification permanece desactivado (sobrescribía stock local).
 
             return response()->json([
                 'ok' => true,

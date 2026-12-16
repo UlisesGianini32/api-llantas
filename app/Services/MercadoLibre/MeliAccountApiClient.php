@@ -20,18 +20,21 @@ class MeliAccountApiClient
 
     public function __construct(private readonly MeliOAuthService $oauth) {}
 
-    public function ensureFreshAccessToken(MeliAccount $account, bool $force = false): void
+    /**
+     * @param  (callable(string): void)|null  $onHttpAttempt
+     */
+    public function ensureFreshAccessToken(MeliAccount $account, bool $force = false, ?callable $onHttpAttempt = null): bool
     {
         $usable = filled($account->access_token)
             && ($account->expires_at === null || $account->expires_at->greaterThan(now()->addMinutes(5)));
 
         if (! $force && $usable) {
-            return;
+            return false;
         }
 
         if (! filled($account->refresh_token)) {
             if (filled($account->access_token)) {
-                return;
+                return false;
             }
 
             throw new RuntimeException('La cuenta no tiene access_token ni refresh_token.');
@@ -42,6 +45,10 @@ class MeliAccountApiClient
 
         if ($clientId === '' || $clientSecret === '') {
             throw new RuntimeException('Faltan MELI_CLIENT_ID/MELI_APP_ID o MELI_CLIENT_SECRET.');
+        }
+
+        if ($onHttpAttempt !== null) {
+            $onHttpAttempt('oauth_refresh');
         }
 
         $data = $this->oauth->refreshAccessToken(
@@ -58,9 +65,14 @@ class MeliAccountApiClient
 
         $account->refresh();
         $account->user?->syncMeliColumnsFromDefaultAccount();
+
+        return true;
     }
 
-    /** @param array<string, mixed> $payload */
+    /**
+     * @param  array<string, mixed>  $payload
+     * @param  (callable(string): void)|null  $onHttpAttempt
+     */
     public function request(
         MeliAccount $account,
         string $method,
@@ -69,6 +81,9 @@ class MeliAccountApiClient
         bool $refreshAfterUnauthorized = true,
         array $headers = [],
         int $maxAttempts = self::MAX_ATTEMPTS,
+        ?int $timeoutSeconds = null,
+        ?int $maxRetryDelaySeconds = null,
+        ?callable $onHttpAttempt = null,
     ): Response
     {
         $lastResponse = null;
@@ -76,12 +91,18 @@ class MeliAccountApiClient
         $refreshedAfterUnauthorized = false;
 
         $maxAttempts = max(1, min(self::MAX_ATTEMPTS, $maxAttempts));
+        $effectiveTimeout = $timeoutSeconds !== null ? max(3, min(60, $timeoutSeconds)) : 60;
+
         for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            if ($onHttpAttempt !== null) {
+                $onHttpAttempt(strtolower($method));
+            }
+
             try {
                 $client = Http::withToken((string) $account->access_token)
                     ->acceptJson()
                     ->withHeaders($headers)
-                    ->timeout(60);
+                    ->timeout($effectiveTimeout);
 
                 $url = self::API_BASE_URL.'/'.ltrim($path, '/');
                 $response = match (strtolower($method)) {
@@ -96,7 +117,11 @@ class MeliAccountApiClient
                 $lastException = $exception;
 
                 if ($attempt < $maxAttempts) {
-                    Sleep::sleep($this->backoffSeconds($attempt));
+                    $delay = $this->backoffSeconds($attempt);
+                    if ($maxRetryDelaySeconds !== null && $delay > $maxRetryDelaySeconds) {
+                        break;
+                    }
+                    Sleep::sleep($delay);
 
                     continue;
                 }
@@ -109,14 +134,19 @@ class MeliAccountApiClient
             }
 
             if ($response->status() === 401 && $refreshAfterUnauthorized && ! $refreshedAfterUnauthorized) {
-                $this->ensureFreshAccessToken($account, true);
+                $this->ensureFreshAccessToken($account, true, $onHttpAttempt);
                 $refreshedAfterUnauthorized = true;
 
                 continue;
             }
 
             if (($response->status() === 429 || $response->serverError()) && $attempt < $maxAttempts) {
-                Sleep::sleep($this->retryDelaySeconds($response, $attempt));
+                $delay = $this->retryDelaySeconds($response, $attempt);
+                if ($maxRetryDelaySeconds !== null && $delay > $maxRetryDelaySeconds) {
+                    // Respetar Retry-After sin bloquear el scheduler: abortar y devolver 429/5xx para checkpoint.
+                    break;
+                }
+                Sleep::sleep($delay);
 
                 continue;
             }

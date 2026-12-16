@@ -227,7 +227,7 @@ class MeliAccountPublicationSyncService
         $oldRaw = is_array($publication->raw) ? $publication->raw : [];
 
         $metadata = [];
-        foreach (['metrics', 'moderations', 'visits', 'conversion', 'deleted_from_panel_at'] as $key) {
+        foreach (['metrics', 'moderations', 'visits', 'conversion', 'deleted_from_panel_at', 'tire_sync'] as $key) {
             if (array_key_exists($key, $oldRaw)) {
                 $metadata[$key] = $oldRaw[$key];
             }

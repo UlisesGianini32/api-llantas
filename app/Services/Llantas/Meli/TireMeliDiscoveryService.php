@@ -10,6 +10,7 @@ use App\Models\MeliPublication;
 use App\Models\ProductoCompuesto;
 use App\Services\MercadoLibre\MeliAccountApiClient;
 use App\Services\MercadoLibre\MeliApiRequestException;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Throwable;
@@ -20,23 +21,63 @@ class TireMeliDiscoveryService
 
     private const SCAN_LIMIT = 100;
 
+    private const SKU_SEARCH_LIMIT = 50;
+
+    private const SKU_SEARCH_MAX_OFFSET = 950;
+
+    private const RECENT_LIMIT = 50;
+
     private const SAMPLE_LIMIT = 50;
 
-    private const LOCK_KEY = 'llantas:meli:discover:lock';
+    public const LOCK_KEY = 'llantas:meli:discover:lock';
 
-    public const CHECKPOINT_KEY_SKU = 'llantas:meli:discover:checkpoint:sku';
-
-    public const CHECKPOINT_KEY_SCAN = 'llantas:meli:discover:checkpoint:scan';
+    public const WEBHOOK_HINT_PREFIX = 'llantas:meli:webhook:dirty_items:';
 
     public function __construct(
         private readonly MeliAccountApiClient $api,
         private readonly TireMeliCatalogService $catalog,
     ) {}
 
+    public static function checkpointKey(string $mode, int $accountId, string $scopeHash = 'default'): string
+    {
+        return sprintf('llantas:meli:discover:checkpoint:%s:acc:%d:%s', $mode, $accountId, $scopeHash);
+    }
+
+    public static function webhookHintKey(int $accountId): string
+    {
+        return self::WEBHOOK_HINT_PREFIX.$accountId;
+    }
+
+    /**
+     * Registra un MLM como pista ligera desde webhook (solo lectura posterior, sin tocar stock local).
+     */
+    public static function recordWebhookItemHint(int $accountId, string $mlm): void
+    {
+        $mlm = strtoupper(trim($mlm));
+        if ($accountId <= 0 || $mlm === '') {
+            return;
+        }
+
+        $key = self::webhookHintKey($accountId);
+        $existing = Cache::get($key, []);
+        $list = is_array($existing) ? array_values(array_unique(array_map('strval', $existing))) : [];
+        if (! in_array($mlm, $list, true)) {
+            $list[] = $mlm;
+        }
+        if (count($list) > 200) {
+            $list = array_slice($list, -200);
+        }
+
+        Cache::put($key, $list, now()->addHours(2));
+    }
+
     /**
      * Ejecuta el descubrimiento y vinculación de publicaciones de llantas y compuestos.
-     * Nunca realiza PUT ni modifica stock/precio en Mercado Libre.
-     * Nunca marca publicaciones como obsoletas en recorridos parciales.
+     * - Nunca realiza PUT ni modifica stock/precio en Mercado Libre.
+     * - Nunca marca publicaciones como obsoletas en recorridos parciales.
+     * - En dry-run (apply=false) jamás modifica BD ni checkpoints operativos.
+     * - Nota OAuth: si el access_token expiró o está por expirar, MeliAccountApiClient
+     *   puede renovarlo vía refresh_token para ejecutar los GET; ese intento cuenta en el presupuesto real.
      *
      * @param  array{
      *     apply?: bool,
@@ -49,8 +90,11 @@ class TireMeliDiscoveryService
      *     mode?: string,
      *     resume?: bool,
      *     reset_checkpoint?: bool,
+     *     confirm_reset_checkpoint?: bool,
      *     max_attempts?: int,
-     *     lock_ttl?: int
+     *     max_retry_delay?: int,
+     *     lock_ttl?: int,
+     *     recent_pages?: int
      * }  $options
      * @return array<string, mixed>
      */
@@ -66,15 +110,27 @@ class TireMeliDiscoveryService
         $maxRequests = max(1, (int) ($options['max_requests'] ?? 150));
         $maxSeconds = max(5, (int) ($options['max_seconds'] ?? 120));
         $memoryLimitMb = max(64, (int) ($options['memory_limit_mb'] ?? (int) config('scheduler.llantas_meli_memory_limit_mb', 256)));
-        $mode = strtolower(trim((string) ($options['mode'] ?? 'sku'))) === 'scan' ? 'scan' : 'sku';
+        $rawMode = strtolower(trim((string) ($options['mode'] ?? 'sku')));
+        $mode = in_array($rawMode, ['sku', 'scan', 'recent'], true) ? $rawMode : 'sku';
         $resume = (bool) ($options['resume'] ?? false);
         $resetCheckpoint = (bool) ($options['reset_checkpoint'] ?? false);
+        $confirmReset = (bool) ($options['confirm_reset_checkpoint'] ?? false);
         $maxAttempts = max(1, min(5, (int) ($options['max_attempts'] ?? 2)));
-        $lockTtl = max(30, (int) ($options['lock_ttl'] ?? max(120, $maxSeconds + 60)));
+        $maxRetryDelay = max(0, min(15, (int) ($options['max_retry_delay'] ?? 5)));
+        $lockTtl = max(60, (int) ($options['lock_ttl'] ?? max(120, $maxSeconds + 60)));
+        $recentPages = max(1, min(5, (int) ($options['recent_pages'] ?? 1)));
 
-        $checkpointKey = $mode === 'scan' ? self::CHECKPOINT_KEY_SCAN : self::CHECKPOINT_KEY_SKU;
-        if ($resetCheckpoint) {
-            Cache::forget($checkpointKey);
+        // P1-02: --reset-checkpoint en dry-run requiere confirmación explícita para no alterar progreso operativo.
+        if ($resetCheckpoint && ! $apply && ! $confirmReset) {
+            return [
+                'ok' => false,
+                'locked' => false,
+                'apply' => false,
+                'mode' => $mode,
+                'message' => 'En modo dry-run no se reinician checkpoints operativos. Use --apply o --confirm-reset-checkpoint para confirmar explícitamente.',
+                'stats' => $this->emptyStats(),
+                'issues' => [],
+            ];
         }
 
         $lock = Cache::lock(self::LOCK_KEY, $lockTtl);
@@ -93,7 +149,7 @@ class TireMeliDiscoveryService
         $startedAt = microtime(true);
         $stats = $this->emptyStats();
         $issues = [];
-        $stoppedReason = null;
+        $scopeHash = $this->scopeHash($accountFilter, $skuFilter);
 
         try {
             $accounts = $this->catalog->resolveAccounts($accountFilter);
@@ -109,33 +165,43 @@ class TireMeliDiscoveryService
                 ];
             }
 
+            if ($resetCheckpoint && ($apply || $confirmReset)) {
+                foreach ($accounts as $account) {
+                    Cache::forget(self::checkpointKey($mode, (int) $account->id, $scopeHash));
+                }
+            }
+
             $stats['accounts_checked'] = $accounts->count();
 
             $budget = [
                 'started_at' => $startedAt,
                 'requests_used' => 0,
+                'oauth_refreshes' => 0,
                 'max_requests' => $maxRequests,
                 'max_seconds' => $maxSeconds,
+                'max_retry_delay' => $maxRetryDelay,
                 'memory_limit_bytes' => $memoryLimitMb * 1024 * 1024,
                 'items_processed' => 0,
                 'max_items' => $maxItems,
                 'stopped_reason' => null,
             ];
 
-            if ($mode === 'scan') {
-                $this->runScanMode($accounts, $apply, $resume, $maxAttempts, $checkpointKey, $budget, $stats, $issues);
+            if ($mode === 'recent') {
+                $this->runRecentMode($accounts, $apply, $recentPages, $maxAttempts, $budget, $stats, $issues);
+            } elseif ($mode === 'scan') {
+                $this->runScanMode($accounts, $apply, $resume, $scopeHash, $maxAttempts, $budget, $stats, $issues);
             } else {
-                $this->runSkuMode($accounts, $skuFilter, $apply, $resume, $maxAttempts, $checkpointKey, $budget, $stats, $issues);
+                $this->runSkuMode($accounts, $skuFilter, $apply, $resume, $scopeHash, $maxAttempts, $budget, $stats, $issues);
             }
 
-            $stoppedReason = $budget['stopped_reason'];
             $stats['requests_used'] = $budget['requests_used'];
+            $stats['oauth_refreshes'] = $budget['oauth_refreshes'];
             $stats['elapsed_seconds'] = round(microtime(true) - $startedAt, 2);
 
             Log::info('LLANTAS MELI DISCOVER: resumen', [
                 'apply' => $apply,
                 'mode' => $mode,
-                'stopped_reason' => $stoppedReason,
+                'stopped_reason' => $budget['stopped_reason'],
                 'stats' => $stats,
             ]);
 
@@ -144,8 +210,8 @@ class TireMeliDiscoveryService
                 'locked' => false,
                 'apply' => $apply,
                 'mode' => $mode,
-                'stopped_reason' => $stoppedReason,
-                'partial_run' => $stoppedReason !== null,
+                'stopped_reason' => $budget['stopped_reason'],
+                'partial_run' => $budget['stopped_reason'] !== null,
                 'stats' => $stats,
                 'issues' => $issues,
             ];
@@ -159,19 +225,122 @@ class TireMeliDiscoveryService
     }
 
     /**
-     * @param  \Illuminate\Support\Collection<int, MeliAccount>  $accounts
+     * Modo incremental rápido (P1-04): detecta publicaciones nuevas o recién modificadas en < 5 min
+     * usando pistas de webhook (si existen) + orders=start_time_desc y orders=last_updated_desc.
+     *
+     * @param  Collection<int, MeliAccount>  $accounts
+     * @param  array<string, mixed>  $budget
+     * @param  array<string, int|float>  $stats
+     * @param  list<array<string, mixed>>  $issues
+     */
+    private function runRecentMode(
+        Collection $accounts,
+        bool $apply,
+        int $recentPages,
+        int $maxAttempts,
+        array &$budget,
+        array &$stats,
+        array &$issues,
+    ): void {
+        foreach ($accounts as $account) {
+            if ($this->budgetExhausted($budget)) {
+                break;
+            }
+
+            if (! $this->ensureTokenWithinBudget($account, $budget, $stats, $issues)) {
+                continue;
+            }
+
+            $candidateIds = [];
+
+            // 1) Drenar pistas de webhook aisladas por cuenta (solo si existen en Cache).
+            $hintKey = self::webhookHintKey((int) $account->id);
+            $hints = Cache::get($hintKey, []);
+            if (is_array($hints) && $hints !== []) {
+                foreach ($hints as $hintMlm) {
+                    $clean = strtoupper(trim((string) $hintMlm));
+                    if ($clean !== '') {
+                        $candidateIds[$clean] = $clean;
+                    }
+                }
+                if ($apply) {
+                    Cache::forget($hintKey);
+                }
+            }
+
+            // 2) Publicaciones más recientes (start_time_desc) y recién actualizadas (last_updated_desc).
+            foreach (['start_time_desc', 'last_updated_desc'] as $order) {
+                for ($page = 0; $page < $recentPages; $page++) {
+                    if ($this->budgetExhausted($budget)) {
+                        break 2;
+                    }
+
+                    $offset = $page * self::RECENT_LIMIT;
+                    $response = $this->performGet(
+                        $account,
+                        "/users/{$account->meli_user_id}/items/search",
+                        [
+                            'orders' => $order,
+                            'limit' => self::RECENT_LIMIT,
+                            'offset' => $offset,
+                        ],
+                        $maxAttempts,
+                        $budget,
+                        $stats,
+                        $issues,
+                    );
+
+                    if ($response === null) {
+                        if ($budget['stopped_reason'] !== null) {
+                            break 2;
+                        }
+                        break;
+                    }
+
+                    $batch = $this->extractIdsFromSearchResponse($response->json('results', []));
+                    foreach ($batch as $id) {
+                        $candidateIds[$id] = $id;
+                    }
+
+                    $total = (int) $response->json('paging.total', 0);
+                    if (count($batch) < self::RECENT_LIMIT || ($offset + count($batch)) >= $total) {
+                        break;
+                    }
+                }
+            }
+
+            if ($candidateIds === []) {
+                continue;
+            }
+
+            $pending = array_values($candidateIds);
+            $this->processPendingIdsWithMultiget($account, $pending, $apply, $maxAttempts, $budget, $stats, $issues);
+
+            // Si quedaron pistas sin procesar por presupuesto y estamos en apply, devolverlas a Cache.
+            if ($apply && $pending !== []) {
+                foreach ($pending as $remainingMlm) {
+                    self::recordWebhookItemHint((int) $account->id, $remainingMlm);
+                }
+            }
+        }
+    }
+
+    /**
+     * Modo por catálogo SKU con checkpoint independiente por cuenta y paginación completa de seller_sku.
+     *
+     * @param  Collection<int, MeliAccount>  $accounts
      * @param  list<string>  $skuFilter
      * @param  array<string, mixed>  $budget
      * @param  array<string, int|float>  $stats
      * @param  list<array<string, mixed>>  $issues
      */
     private function runSkuMode(
-        \Illuminate\Support\Collection $accounts,
+        Collection $accounts,
         array $skuFilter,
         bool $apply,
         bool $resume,
+        string $scopeHash,
         int $maxAttempts,
-        string $checkpointKey,
         array &$budget,
         array &$stats,
         array &$issues,
@@ -181,127 +350,150 @@ class TireMeliDiscoveryService
             return;
         }
 
-        $startIndex = 0;
-        if ($resume && $skuFilter === []) {
-            $saved = Cache::get($checkpointKey);
-            if (is_array($saved) && isset($saved['next_index']) && is_int($saved['next_index'])) {
-                $startIndex = $saved['next_index'] < count($targets) ? $saved['next_index'] : 0;
-            }
-        }
-
         $totalTargets = count($targets);
-        $nextIndex = $startIndex;
 
-        for ($i = $startIndex; $i < $totalTargets; $i++) {
+        foreach ($accounts as $account) {
             if ($this->budgetExhausted($budget)) {
                 break;
             }
 
-            if ($budget['max_items'] > 0 && $stats['skus_queried'] >= $budget['max_items']) {
-                $budget['stopped_reason'] = 'max_items_reached';
-                break;
+            if (! $this->ensureTokenWithinBudget($account, $budget, $stats, $issues)) {
+                continue;
             }
 
-            $target = $targets[$i];
-            $sku = $target['sku'];
-            $stats['skus_queried']++;
-            $nextIndex = $i + 1;
+            $cpKey = self::checkpointKey('sku', (int) $account->id, $scopeHash);
+            $saved = ($resume && $skuFilter === []) ? (Cache::get($cpKey) ?: []) : [];
+            $startIndex = is_array($saved) && isset($saved['next_index']) && is_int($saved['next_index'])
+                ? ($saved['next_index'] < $totalTargets ? $saved['next_index'] : 0)
+                : 0;
+            $pendingIds = is_array($saved) && is_array($saved['pending_ids'] ?? null)
+                ? array_values(array_filter(array_map('strval', $saved['pending_ids'])))
+                : [];
 
-            foreach ($accounts as $account) {
+            // 1) Completar primero cualquier MLM pendiente del lote interrumpido previo.
+            if ($pendingIds !== []) {
+                $this->processPendingIdsWithMultiget($account, $pendingIds, $apply, $maxAttempts, $budget, $stats, $issues);
+                if ($budget['stopped_reason'] !== null || $pendingIds !== []) {
+                    if ($apply && $skuFilter === []) {
+                        $this->saveCheckpoint($cpKey, [
+                            'next_index' => $startIndex,
+                            'pending_ids' => $pendingIds,
+                        ]);
+                    }
+
+                    return;
+                }
+            }
+
+            $nextIndex = $startIndex;
+
+            for ($i = $startIndex; $i < $totalTargets; $i++) {
                 if ($this->budgetExhausted($budget)) {
-                    $nextIndex = $i;
-                    break 2;
+                    break;
                 }
 
-                try {
-                    $this->api->ensureFreshAccessToken($account);
-                } catch (Throwable $e) {
-                    $stats['auth_errors']++;
-                    $this->recordIssue($issues, 'auth_error', $account, null, $sku, $e->getMessage());
-                    continue;
+                if ($budget['max_items'] > 0 && $stats['skus_queried'] >= $budget['max_items']) {
+                    $budget['stopped_reason'] = 'max_items_reached';
+                    break;
                 }
 
-                $discoveredIds = $this->searchItemIdsBySellerSku($account, $sku, $maxAttempts, $budget, $stats, $issues);
+                $sku = $targets[$i]['sku'];
+                $stats['skus_queried']++;
+
+                $discoveredIds = $this->searchAllItemIdsBySellerSku($account, $sku, $maxAttempts, $budget, $stats, $issues);
                 if ($budget['stopped_reason'] !== null) {
                     $nextIndex = $i;
-                    break 2;
+                    break;
                 }
 
-                if ($discoveredIds === []) {
-                    continue;
-                }
+                $nextIndex = $i + 1;
 
-                $this->fetchAndProcessItemIds($account, $discoveredIds, $apply, $maxAttempts, $budget, $stats, $issues);
-                if ($budget['stopped_reason'] !== null) {
-                    $nextIndex = $i;
-                    break 2;
+                if ($discoveredIds !== []) {
+                    $pendingIds = $discoveredIds;
+                    $this->processPendingIdsWithMultiget($account, $pendingIds, $apply, $maxAttempts, $budget, $stats, $issues);
+                    if ($budget['stopped_reason'] !== null || $pendingIds !== []) {
+                        break;
+                    }
                 }
             }
-        }
 
-        if ($skuFilter === []) {
-            if ($nextIndex >= $totalTargets && $budget['stopped_reason'] === null) {
-                Cache::forget($checkpointKey);
-            } else {
-                Cache::put($checkpointKey, [
-                    'next_index' => $nextIndex,
-                    'updated_at' => now()->toIso8601String(),
-                ], now()->addHours(24));
+            if ($apply && $skuFilter === []) {
+                if ($nextIndex >= $totalTargets && $pendingIds === [] && $budget['stopped_reason'] === null) {
+                    Cache::forget($cpKey);
+                } else {
+                    $this->saveCheckpoint($cpKey, [
+                        'next_index' => $nextIndex,
+                        'pending_ids' => $pendingIds,
+                    ]);
+                }
+            }
+
+            if ($budget['stopped_reason'] !== null) {
+                break;
             }
         }
     }
 
     /**
-     * @param  \Illuminate\Support\Collection<int, MeliAccount>  $accounts
+     * Modo scan (P1-01): checkpoint independiente por cuenta con `pending_ids` persistidos
+     * para completar cada lote antes de avanzar `scroll_id`, y recuperación segura ante `scroll_id` expirado.
+     *
+     * @param  Collection<int, MeliAccount>  $accounts
      * @param  array<string, mixed>  $budget
      * @param  array<string, int|float>  $stats
      * @param  list<array<string, mixed>>  $issues
      */
     private function runScanMode(
-        \Illuminate\Support\Collection $accounts,
+        Collection $accounts,
         bool $apply,
         bool $resume,
+        string $scopeHash,
         int $maxAttempts,
-        string $checkpointKey,
         array &$budget,
         array &$stats,
         array &$issues,
     ): void {
-        $checkpoint = $resume ? (Cache::get($checkpointKey) ?: []) : [];
-        $savedAccountId = is_array($checkpoint) ? ($checkpoint['account_id'] ?? null) : null;
-        $savedScrollId = is_array($checkpoint) ? ($checkpoint['scroll_id'] ?? null) : null;
-        $foundSavedAccount = $savedAccountId === null;
-
         foreach ($accounts as $account) {
-            if (! $foundSavedAccount) {
-                if ((int) $account->id === (int) $savedAccountId) {
-                    $foundSavedAccount = true;
-                } else {
-                    continue;
-                }
-            }
-
             if ($this->budgetExhausted($budget)) {
                 break;
             }
 
-            try {
-                $this->api->ensureFreshAccessToken($account);
-            } catch (Throwable $e) {
-                $stats['auth_errors']++;
-                $this->recordIssue($issues, 'auth_error', $account, null, null, $e->getMessage());
+            if (! $this->ensureTokenWithinBudget($account, $budget, $stats, $issues)) {
                 continue;
             }
 
-            $scrollId = ((int) $account->id === (int) $savedAccountId) ? $savedScrollId : null;
+            $cpKey = self::checkpointKey('scan', (int) $account->id, $scopeHash);
+            $saved = $resume ? (Cache::get($cpKey) ?: []) : [];
+            $scrollId = is_array($saved) && filled($saved['scroll_id'] ?? null) ? (string) $saved['scroll_id'] : null;
+            $pendingIds = is_array($saved) && is_array($saved['pending_ids'] ?? null)
+                ? array_values(array_filter(array_map('strval', $saved['pending_ids'])))
+                : [];
+            $completedAccountScan = false;
 
-            do {
+            // 1) Completar primero el lote pendiente antes de solicitar otra página de scroll_id.
+            if ($pendingIds !== []) {
+                $this->processPendingIdsWithMultiget($account, $pendingIds, $apply, $maxAttempts, $budget, $stats, $issues);
+                if ($budget['stopped_reason'] !== null || $pendingIds !== []) {
+                    if ($apply) {
+                        $this->saveCheckpoint($cpKey, [
+                            'scroll_id' => $scrollId,
+                            'pending_ids' => $pendingIds,
+                        ]);
+                    }
+
+                    return;
+                }
+            }
+
+            // 2) Recorrer páginas scan de esta cuenta.
+            while (true) {
                 if ($this->budgetExhausted($budget)) {
-                    Cache::put($checkpointKey, [
-                        'account_id' => (int) $account->id,
-                        'scroll_id' => $scrollId,
-                        'updated_at' => now()->toIso8601String(),
-                    ], now()->addHours(24));
+                    if ($apply) {
+                        $this->saveCheckpoint($cpKey, [
+                            'scroll_id' => $scrollId,
+                            'pending_ids' => [],
+                        ]);
+                    }
 
                     return;
                 }
@@ -310,72 +502,99 @@ class TireMeliDiscoveryService
                     'search_type' => 'scan',
                     'limit' => self::SCAN_LIMIT,
                 ];
+                $usedScrollId = false;
                 if (filled($scrollId)) {
                     $params['scroll_id'] = $scrollId;
+                    $usedScrollId = true;
                 }
 
-                $budget['requests_used']++;
                 try {
-                    $response = $this->api->request(
+                    $response = $this->requestWithBudget(
                         $account,
                         'get',
                         "/users/{$account->meli_user_id}/items/search",
                         $params,
-                        maxAttempts: $maxAttempts,
+                        $maxAttempts,
+                        $budget,
                     );
                 } catch (MeliApiRequestException $e) {
-                    $this->handleApiException($e, $account, null, null, $budget, $stats, $issues);
-                    if ($budget['stopped_reason'] !== null) {
-                        Cache::put($checkpointKey, [
-                            'account_id' => (int) $account->id,
-                            'scroll_id' => $scrollId,
-                            'updated_at' => now()->toIso8601String(),
-                        ], now()->addHours(24));
-
-                        return;
+                    // Recuperación segura ante scroll_id expirado (HTTP 400/404 con scroll_id activo).
+                    if ($usedScrollId && in_array($e->httpStatus(), [400, 404], true)) {
+                        $stats['scroll_expired_recoveries']++;
+                        $this->recordIssue(
+                            $issues,
+                            'scroll_id_expired',
+                            $account,
+                            null,
+                            null,
+                            'scroll_id expirado; se reinicia el cursor scan de la cuenta sin perder vínculos existentes.',
+                        );
+                        $scrollId = null;
+                        if ($apply) {
+                            Cache::forget($cpKey);
+                        }
+                        continue;
                     }
-                    break;
-                }
 
-                $batch = array_values(array_unique(array_filter(array_map(
-                    static fn ($id): string => strtoupper(trim((string) $id)),
-                    (array) $response->json('results', []),
-                ))));
-
-                $nextScrollId = $response->json('scroll_id');
-
-                if ($batch !== []) {
-                    $this->fetchAndProcessItemIds($account, $batch, $apply, $maxAttempts, $budget, $stats, $issues);
-                }
-
-                if ($budget['stopped_reason'] !== null) {
-                    Cache::put($checkpointKey, [
-                        'account_id' => (int) $account->id,
-                        'scroll_id' => $nextScrollId,
-                        'updated_at' => now()->toIso8601String(),
-                    ], now()->addHours(24));
+                    $this->handleApiException($e, $account, null, null, $budget, $stats, $issues);
+                    if ($apply && $budget['stopped_reason'] !== null) {
+                        $this->saveCheckpoint($cpKey, [
+                            'scroll_id' => $scrollId,
+                            'pending_ids' => [],
+                        ]);
+                    }
 
                     return;
                 }
 
+                $batch = $this->extractIdsFromSearchResponse($response->json('results', []));
+                $nextScrollId = $response->json('scroll_id');
+                $nextScrollId = filled($nextScrollId) ? (string) $nextScrollId : null;
+
+                if ($batch === []) {
+                    $completedAccountScan = true;
+                    break;
+                }
+
+                // Procesar lote completo antes de avanzar scrollId.
+                $pendingIds = $batch;
+                $this->processPendingIdsWithMultiget($account, $pendingIds, $apply, $maxAttempts, $budget, $stats, $issues);
+
+                if ($budget['stopped_reason'] !== null || $pendingIds !== []) {
+                    // Guardar los MLM restantes del lote actual + el nextScrollId para continuar después de terminar el lote.
+                    if ($apply) {
+                        $this->saveCheckpoint($cpKey, [
+                            'scroll_id' => $nextScrollId,
+                            'pending_ids' => $pendingIds,
+                        ]);
+                    }
+
+                    return;
+                }
+
+                // Lote 100% procesado -> avanzar al siguiente scroll_id.
                 $scrollId = $nextScrollId;
-            } while ($batch !== [] && filled($scrollId));
+                if (! filled($scrollId)) {
+                    $completedAccountScan = true;
+                    break;
+                }
+            }
 
-            $savedScrollId = null;
-        }
-
-        if ($budget['stopped_reason'] === null) {
-            Cache::forget($checkpointKey);
+            if ($apply && $completedAccountScan && $budget['stopped_reason'] === null) {
+                Cache::forget($cpKey);
+            }
         }
     }
 
     /**
+     * Busca todos los ítems por seller_sku paginando offset/limit cuando hay múltiples resultados.
+     *
      * @param  array<string, mixed>  $budget
      * @param  array<string, int|float>  $stats
      * @param  list<array<string, mixed>>  $issues
      * @return list<string>
      */
-    private function searchItemIdsBySellerSku(
+    private function searchAllItemIdsBySellerSku(
         MeliAccount $account,
         string $sku,
         int $maxAttempts,
@@ -383,80 +602,126 @@ class TireMeliDiscoveryService
         array &$stats,
         array &$issues,
     ): array {
-        $budget['requests_used']++;
+        $collected = [];
+        $offset = 0;
 
-        try {
-            $response = $this->api->request(
+        while ($offset <= self::SKU_SEARCH_MAX_OFFSET) {
+            if ($this->budgetExhausted($budget)) {
+                break;
+            }
+
+            $params = [
+                'seller_sku' => $sku,
+                'limit' => self::SKU_SEARCH_LIMIT,
+            ];
+            if ($offset > 0) {
+                $params['offset'] = $offset;
+            }
+
+            $response = $this->performGet(
                 $account,
-                'get',
                 "/users/{$account->meli_user_id}/items/search",
-                ['seller_sku' => $sku],
-                maxAttempts: $maxAttempts,
+                $params,
+                $maxAttempts,
+                $budget,
+                $stats,
+                $issues,
+                $sku,
             );
-        } catch (MeliApiRequestException $e) {
-            $this->handleApiException($e, $account, null, $sku, $budget, $stats, $issues);
 
-            return [];
+            if ($response === null) {
+                break;
+            }
+
+            $batch = $this->extractIdsFromSearchResponse($response->json('results', []));
+            foreach ($batch as $id) {
+                $collected[$id] = $id;
+            }
+
+            $total = (int) $response->json('paging.total', count($batch));
+            $offset += self::SKU_SEARCH_LIMIT;
+
+            if (count($batch) < self::SKU_SEARCH_LIMIT || $offset >= $total) {
+                break;
+            }
         }
 
-        $results = (array) $response->json('results', []);
-
-        return array_values(array_unique(array_filter(array_map(
-            static fn ($id): string => strtoupper(trim((string) $id)),
-            $results,
-        ))));
+        return array_values($collected);
     }
 
     /**
-     * @param  list<string>  $itemIds
+     * Procesa una lista de MLM pendientes en sublotes multiget de hasta 20 ítems,
+     * removiendo únicamente los ítems realmente inspeccionados para no perder pendientes al interrumpir.
+     *
+     * @param  list<string>  $pendingIds
      * @param  array<string, mixed>  $budget
      * @param  array<string, int|float>  $stats
      * @param  list<array<string, mixed>>  $issues
      */
-    private function fetchAndProcessItemIds(
+    private function processPendingIdsWithMultiget(
         MeliAccount $account,
-        array $itemIds,
+        array &$pendingIds,
         bool $apply,
         int $maxAttempts,
         array &$budget,
         array &$stats,
         array &$issues,
     ): void {
-        foreach (array_chunk($itemIds, self::MULTIGET_LIMIT) as $chunk) {
+        while ($pendingIds !== []) {
             if ($this->budgetExhausted($budget)) {
                 return;
             }
 
-            $budget['requests_used']++;
-            try {
-                $response = $this->api->request(
-                    $account,
-                    'get',
-                    '/items',
-                    ['ids' => implode(',', $chunk)],
-                    maxAttempts: $maxAttempts,
-                );
-            } catch (MeliApiRequestException $e) {
-                $this->handleApiException($e, $account, implode(',', $chunk), null, $budget, $stats, $issues);
+            if ($budget['max_items'] > 0 && $budget['items_processed'] >= $budget['max_items']) {
+                $budget['stopped_reason'] = 'max_items_reached';
+
+                return;
+            }
+
+            $take = self::MULTIGET_LIMIT;
+            if ($budget['max_items'] > 0) {
+                $remainingAllowance = max(1, $budget['max_items'] - $budget['items_processed']);
+                $take = min($take, $remainingAllowance);
+            }
+
+            $chunk = array_slice($pendingIds, 0, $take);
+            $response = $this->performGet(
+                $account,
+                '/items',
+                ['ids' => implode(',', $chunk)],
+                $maxAttempts,
+                $budget,
+                $stats,
+                $issues,
+                null,
+                implode(',', $chunk),
+            );
+
+            if ($response === null) {
+                // Si se detuvo por presupuesto o 429, conservamos $chunk en $pendingIds para reintento.
                 if ($budget['stopped_reason'] !== null) {
                     return;
                 }
+                // Error no recuperable de este chunk -> avanzamos para no ciclar infinitamente.
+                $pendingIds = array_slice($pendingIds, count($chunk));
                 continue;
             }
 
             $entries = $response->json();
             if (! is_array($entries)) {
                 $stats['errors']++;
+                $pendingIds = array_slice($pendingIds, count($chunk));
                 continue;
             }
 
+            $processedInChunk = 0;
             foreach ($entries as $entry) {
                 if ($budget['max_items'] > 0 && $budget['items_processed'] >= $budget['max_items']) {
                     $budget['stopped_reason'] = 'max_items_reached';
-
-                    return;
+                    break;
                 }
 
+                $processedInChunk++;
                 $code = (int) ($entry['code'] ?? 0);
                 $item = $entry['body'] ?? null;
 
@@ -469,6 +734,13 @@ class TireMeliDiscoveryService
                 $stats['items_inspected']++;
 
                 $this->processDiscoveredItem($account, $item, $apply, $stats, $issues);
+            }
+
+            $consumed = $processedInChunk > 0 ? min(count($chunk), $processedInChunk) : count($chunk);
+            $pendingIds = array_slice($pendingIds, $consumed);
+
+            if ($budget['stopped_reason'] !== null) {
+                return;
             }
         }
     }
@@ -547,13 +819,17 @@ class TireMeliDiscoveryService
             return;
         }
 
-        // 4) Verificar aislamiento por cuenta en meli_publications.
-        $existing = MeliPublication::query()
-            ->where('user_id', $account->user_id)
+        // 4) P1-05: Verificar duplicados y conflictos con otras cuentas en toda la tabla meli_publications.
+        $allForMlm = MeliPublication::query()
             ->where('mlm', $mlm)
-            ->first();
+            ->orderBy('id')
+            ->get();
 
-        if ($existing !== null && $existing->meli_account_id !== null && (int) $existing->meli_account_id !== (int) $account->id) {
+        $conflictAccount = $allForMlm->first(
+            static fn (MeliPublication $row): bool => $row->meli_account_id !== null && (int) $row->meli_account_id !== (int) $account->id,
+        );
+
+        if ($conflictAccount !== null) {
             $stats['account_conflicts']++;
             $this->recordIssue(
                 $issues,
@@ -562,9 +838,9 @@ class TireMeliDiscoveryService
                 $mlm,
                 $sku,
                 sprintf(
-                    'La publicación %s ya está asignada a meli_account_id=%d; se omite para cuenta #%d.',
+                    'La publicación %s ya pertenece a meli_account_id=%d; se omite para cuenta #%d.',
                     $mlm,
-                    (int) $existing->meli_account_id,
+                    (int) $conflictAccount->meli_account_id,
                     (int) $account->id,
                 ),
             );
@@ -572,8 +848,25 @@ class TireMeliDiscoveryService
             return;
         }
 
-        $isNew = $existing === null;
-        if ($isNew) {
+        $sameUserRows = $allForMlm->where('user_id', $account->user_id)->values();
+        if ($sameUserRows->count() > 1) {
+            $stats['duplicate_publications']++;
+            $this->recordIssue(
+                $issues,
+                'duplicate_publication',
+                $account,
+                $mlm,
+                $sku,
+                sprintf('Existen %d registros duplicados para %s en user_id=%d; se omite vinculación.', $sameUserRows->count(), $mlm, (int) $account->user_id),
+            );
+
+            return;
+        }
+
+        /** @var MeliPublication|null $existing */
+        $existing = $sameUserRows->first();
+
+        if ($existing === null) {
             $stats['linked_new']++;
         } else {
             $stats['linked_existing']++;
@@ -589,8 +882,8 @@ class TireMeliDiscoveryService
             return;
         }
 
-        // 5) Upsert idempotente y aislado por cuenta en meli_publications.
-        // Preserva múltiples publicaciones del mismo SKU (nunca desactiva publicaciones hermanas).
+        // 5) P0-01: Upsert idempotente separando observación remota de confirmación de stock/precio.
+        // NO tocamos last_sync_at (conserva su valor previo o null si es nueva) para no ocultar cambios pendientes.
         $publication = $existing ?? new MeliPublication();
         $publication->forceFill([
             'user_id' => $account->user_id,
@@ -601,8 +894,7 @@ class TireMeliDiscoveryService
             'status' => strtolower(trim((string) ($item['status'] ?? ''))),
             'sub_status' => $this->catalog->normalizeSubStatus($item),
             'permalink' => $item['permalink'] ?? $publication->permalink,
-            'last_sync_at' => now(),
-            'raw' => $this->catalog->buildPublicationRaw($item, is_array($publication->raw) ? $publication->raw : null, 'llantas-meli-discover'),
+            'raw' => $this->catalog->buildDiscoveryRaw($item, is_array($publication->raw) ? $publication->raw : null, 'llantas-meli-discover'),
             'category_id' => $item['category_id'] ?? $publication->category_id,
             'pictures' => $item['pictures'] ?? $publication->pictures,
             'is_current' => true,
@@ -616,6 +908,134 @@ class TireMeliDiscoveryService
             $model->save();
             $stats['legacy_mlm_populated']++;
         }
+    }
+
+    /**
+     * @param  array<string, mixed>  $budget
+     * @param  array<string, int|float>  $stats
+     * @param  list<array<string, mixed>>  $issues
+     */
+    private function ensureTokenWithinBudget(
+        MeliAccount $account,
+        array &$budget,
+        array &$stats,
+        array &$issues,
+    ): bool {
+        try {
+            $this->api->ensureFreshAccessToken($account, false, function () use (&$budget): void {
+                $budget['requests_used']++;
+                $budget['oauth_refreshes']++;
+            });
+
+            return true;
+        } catch (Throwable $e) {
+            $stats['auth_errors']++;
+            $this->recordIssue($issues, 'auth_error', $account, null, null, $this->api->sanitizeMessage($e->getMessage()));
+
+            return false;
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $params
+     * @param  array<string, mixed>  $budget
+     * @param  array<string, int|float>  $stats
+     * @param  list<array<string, mixed>>  $issues
+     */
+    private function performGet(
+        MeliAccount $account,
+        string $path,
+        array $params,
+        int $maxAttempts,
+        array &$budget,
+        array &$stats,
+        array &$issues,
+        ?string $sku = null,
+        ?string $mlm = null,
+    ): ?\Illuminate\Http\Client\Response {
+        try {
+            return $this->requestWithBudget($account, 'get', $path, $params, $maxAttempts, $budget);
+        } catch (MeliApiRequestException $e) {
+            $this->handleApiException($e, $account, $mlm, $sku, $budget, $stats, $issues);
+
+            return null;
+        }
+    }
+
+    /**
+     * Ejecuta una petición HTTP acotada al presupuesto real de intentos, tiempo y Retry-After (P1-03).
+     *
+     * @param  array<string, mixed>  $payload
+     * @param  array<string, mixed>  $budget
+     */
+    private function requestWithBudget(
+        MeliAccount $account,
+        string $method,
+        string $path,
+        array $payload,
+        int $maxAttempts,
+        array &$budget,
+    ): \Illuminate\Http\Client\Response {
+        $remainingRequests = max(1, (int) $budget['max_requests'] - (int) $budget['requests_used']);
+        $effectiveAttempts = min($maxAttempts, $remainingRequests);
+
+        $remainingSeconds = max(3, (int) floor((float) $budget['max_seconds'] - (microtime(true) - (float) $budget['started_at'])));
+        $timeoutSeconds = min(30, $remainingSeconds);
+        $maxRetryDelay = min((int) $budget['max_retry_delay'], max(0, $remainingSeconds - 3));
+
+        return $this->api->request(
+            $account,
+            $method,
+            $path,
+            $payload,
+            maxAttempts: $effectiveAttempts,
+            timeoutSeconds: $timeoutSeconds,
+            maxRetryDelaySeconds: $maxRetryDelay,
+            onHttpAttempt: function (string $kind) use (&$budget): void {
+                $budget['requests_used']++;
+                if ($kind === 'oauth_refresh') {
+                    $budget['oauth_refreshes']++;
+                }
+            },
+        );
+    }
+
+    /**
+     * @param  mixed  $rawResults
+     * @return list<string>
+     */
+    private function extractIdsFromSearchResponse(mixed $rawResults): array
+    {
+        return array_values(array_unique(array_filter(array_map(
+            static fn ($id): string => strtoupper(trim((string) $id)),
+            is_array($rawResults) ? $rawResults : [],
+        ))));
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     */
+    private function saveCheckpoint(string $key, array $payload): void
+    {
+        Cache::put($key, [
+            ...$payload,
+            'updated_at' => now()->toIso8601String(),
+        ], now()->addHours(24));
+    }
+
+    /**
+     * @param  list<string>  $skuFilter
+     */
+    private function scopeHash(?string $accountFilter, array $skuFilter): string
+    {
+        $cleanAccount = trim((string) $accountFilter);
+        if ($cleanAccount === '' && $skuFilter === []) {
+            return 'default';
+        }
+
+        sort($skuFilter);
+
+        return substr(hash('sha256', $cleanAccount.'|'.implode(',', $skuFilter)), 0, 12);
     }
 
     /**
@@ -788,10 +1208,13 @@ class TireMeliDiscoveryService
             'sku_conflicts' => 0,
             'seller_mismatch' => 0,
             'account_conflicts' => 0,
+            'duplicate_publications' => 0,
+            'scroll_expired_recoveries' => 0,
             'rate_limited' => 0,
             'auth_errors' => 0,
             'server_errors' => 0,
             'errors' => 0,
+            'oauth_refreshes' => 0,
             'requests_used' => 0,
             'elapsed_seconds' => 0.0,
         ];

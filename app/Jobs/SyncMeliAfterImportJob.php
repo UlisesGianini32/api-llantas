@@ -22,8 +22,32 @@ class SyncMeliAfterImportJob implements ShouldQueue
 
     public function handle(): void
     {
+        $mode = strtolower(trim((string) config('services.meli.telegram_import_sync_mode', 'legacy')));
+
         try {
-            // Tu comando que ya hace refresh token + sync
+            if ($mode === 'disabled') {
+                Log::info('SyncMeliAfterImportJob: sincronización post-importación deshabilitada por configuración.');
+                $this->send('ℹ️ Importación terminada. La sincronización automática con ML está pausada por configuración.');
+
+                return;
+            }
+
+            if ($mode === 'llantas_dry_run') {
+                Artisan::call('llantas:meli-sync', ['--only-changed' => true, '--max' => 50]);
+                $this->send('✅ Simulación (dry-run) de sincronización de llantas con Mercado Libre completada.');
+
+                return;
+            }
+
+            if ($mode === 'llantas_apply') {
+                Artisan::call('llantas:meli-discover', ['--mode' => 'recent', '--apply' => true, '--max' => 100]);
+                Artisan::call('llantas:meli-sync', ['--apply' => true, '--only-changed' => true, '--max' => 100]);
+                $this->send('✅ Sincronización independiente de llantas con Mercado Libre terminada (stock/precio).');
+
+                return;
+            }
+
+            // Modo legacy por defecto para preservar comportamiento previo hasta autorización explícita de transición.
             Artisan::call('meli:sync-stock');
 
             $this->send("✅ Sincronización con Mercado Libre terminada (stock/precio).");

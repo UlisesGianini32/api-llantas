@@ -31,6 +31,14 @@ class TireMeliCatalogService
 
     public const SKU_VARIATION_CONFLICT = 'variation_sku_conflict';
 
+    public const CONFIRMATION_PENDING = 'pending';
+
+    public const CONFIRMATION_CONFIRMED = 'confirmed';
+
+    public const CONFIRMATION_UNVERIFIED = 'unverified';
+
+    public const CONFIRMATION_FAILED = 'failed';
+
     public function __construct(
         private readonly InventoryMeliStockOwnershipService $stockOwnership,
     ) {}
@@ -74,17 +82,11 @@ class TireMeliCatalogService
         return $query->get();
     }
 
-    /**
-     * Normaliza un SKU para comparaciones exactas sin espacios sobrantes.
-     */
     public function normalizeSku(?string $sku): string
     {
         return trim((string) $sku);
     }
 
-    /**
-     * Clave canónica en mayúsculas para detectar colisiones y búsquedas.
-     */
     public function canonicalSku(?string $sku): string
     {
         return mb_strtoupper($this->normalizeSku($sku));
@@ -291,7 +293,7 @@ class TireMeliCatalogService
     }
 
     /**
-     * Valida que el seller_id del ítem coincida con la cuenta propietaria.
+     * Valida que el seller_id del ítem coincida explícitamente con la cuenta propietaria.
      *
      * @param  array<string, mixed>  $item
      */
@@ -300,12 +302,7 @@ class TireMeliCatalogService
         $remoteSellerId = trim((string) ($item['seller_id'] ?? ''));
         $accountSellerId = trim((string) ($account->meli_user_id ?? ''));
 
-        if ($accountSellerId === '') {
-            return false;
-        }
-
-        // Si ML omitió seller_id en un payload parcial, solo aceptamos si está ausente? No: exigimos seller_id explícito.
-        if ($remoteSellerId === '') {
+        if ($accountSellerId === '' || $remoteSellerId === '') {
             return false;
         }
 
@@ -314,6 +311,7 @@ class TireMeliCatalogService
 
     /**
      * Inspecciona restricciones remotas y de propiedad del stock para un ítem.
+     * Contempla FULL, multialmacén, variaciones, modelos User Product / catálogo y propiedad Inventory.
      *
      * @param  array<string, mixed>  $item
      * @return array{
@@ -322,9 +320,12 @@ class TireMeliCatalogService
      *     has_variations: bool,
      *     is_full: bool,
      *     is_multi_warehouse: bool,
+     *     is_user_product_managed: bool,
+     *     is_catalog_restricted: bool,
      *     inventory_owns_stock: bool,
      *     can_write_stock: bool,
      *     can_write_price: bool,
+     *     stock_comparable: bool,
      *     reasons: list<string>
      * }
      */
@@ -340,6 +341,10 @@ class TireMeliCatalogService
             static fn ($tag): string => strtolower(trim((string) $tag)),
             (array) ($item['tags'] ?? []),
         );
+        $subStatuses = array_map(
+            static fn ($s): string => strtolower(trim((string) $s)),
+            $this->normalizeSubStatus($item),
+        );
 
         $isFull = $logisticType === 'fulfillment'
             || filled($item['inventory_id'] ?? null)
@@ -350,11 +355,29 @@ class TireMeliCatalogService
             || in_array('multi_warehouse', $tags, true)
             || in_array('self_service_in', $tags, true);
 
+        // Modelo User Product con stock gestionado fuera de PUT /items clásico (coexistencia o distribución por nodos).
+        $isUserProductManaged = filled($item['user_product_id'] ?? null)
+            && (
+                $isFull
+                || $isMultiWarehouse
+                || in_array('user_product_listing', $tags, true) && is_array($item['channels'] ?? null) && count((array) $item['channels']) > 1
+            );
+
+        // Restricciones de catálogo o moderación que impiden edición segura.
+        $isCatalogRestricted = in_array('not_yet_active', $tags, true)
+            || in_array('forbidden', $subStatuses, true)
+            || in_array('suspended', $subStatuses, true)
+            || in_array('deleted', $subStatuses, true)
+            || in_array('waiting_for_patch', $subStatuses, true);
+
         $inventoryOwnsStock = $this->stockOwnership->shouldSkipLegacyListing((int) $account->id, $mlm);
 
         $reasons = [];
         if (! $allowsPut) {
             $reasons[] = "Estado remoto '{$status}' no permite PUT de precio/stock.";
+        }
+        if ($isCatalogRestricted) {
+            $reasons[] = 'Publicación con restricción/moderación activa en Mercado Libre.';
         }
         if ($hasVariations) {
             $reasons[] = 'La publicación tiene variaciones; se omite escritura top-level para evitar corrupción.';
@@ -365,37 +388,229 @@ class TireMeliCatalogService
         if ($isMultiWarehouse) {
             $reasons[] = 'Publicación multialmacén: stock protegido.';
         }
+        if ($isUserProductManaged) {
+            $reasons[] = 'Modelo User Product con stock gestionado externamente: stock protegido.';
+        }
         if ($inventoryOwnsStock) {
             $reasons[] = 'Módulo Inventory es propietario del stock para esta publicación.';
         }
 
-        $canWritePrice = $allowsPut && ! $hasVariations;
-        $canWriteStock = $allowsPut && ! $hasVariations && ! $isFull && ! $isMultiWarehouse && ! $inventoryOwnsStock;
+        $canWritePrice = $allowsPut && ! $isCatalogRestricted && ! $hasVariations;
+        $canWriteStock = $allowsPut
+            && ! $isCatalogRestricted
+            && ! $hasVariations
+            && ! $isFull
+            && ! $isMultiWarehouse
+            && ! $isUserProductManaged
+            && ! $inventoryOwnsStock;
+
+        // Solo consideramos available_quantity comparable cuando el stock es editable y numérico.
+        $stockComparable = $canWriteStock && is_numeric($item['available_quantity'] ?? null);
 
         return [
             'status' => $status,
-            'allows_put' => $allowsPut,
+            'allows_put' => $allowsPut && ! $isCatalogRestricted,
             'has_variations' => $hasVariations,
             'is_full' => $isFull,
             'is_multi_warehouse' => $isMultiWarehouse,
+            'is_user_product_managed' => $isUserProductManaged,
+            'is_catalog_restricted' => $isCatalogRestricted,
             'inventory_owns_stock' => $inventoryOwnsStock,
             'can_write_stock' => $canWriteStock,
             'can_write_price' => $canWritePrice,
+            'stock_comparable' => $stockComparable,
             'reasons' => $reasons,
         ];
     }
 
     /**
-     * Compara dos precios con tolerancia de centavos.
+     * Protege pausas manuales: solo permite reactivar automáticamente si nuestro sync
+     * registró previamente la pausa automática o si ML indica sub_status=out_of_stock.
+     *
+     * @param  array<string, mixed>  $remoteItem
+     * @param  array<string, mixed>  $tireSyncMeta
      */
+    public function isAutoReactivatablePause(array $remoteItem, array $tireSyncMeta): bool
+    {
+        if (($tireSyncMeta['paused_by_sync'] ?? false) === true) {
+            return true;
+        }
+
+        $subStatuses = array_map(
+            static fn ($s): string => strtolower(trim((string) $s)),
+            $this->normalizeSubStatus($remoteItem),
+        );
+
+        return in_array('out_of_stock', $subStatuses, true);
+    }
+
+    /**
+     * Verifica que la respuesta de PUT /items/{mlm} realmente refleje lo enviado antes de confirmar.
+     *
+     * @param  array<string, mixed>  $sentPayload
+     * @param  array<string, mixed>  $responseItem
+     * @return array{verified: bool, mismatches: list<string>}
+     */
+    public function verifyPutResponse(array $sentPayload, array $responseItem): array
+    {
+        $mismatches = [];
+
+        if (array_key_exists('price', $sentPayload)) {
+            $respPrice = is_numeric($responseItem['price'] ?? null) ? round((float) $responseItem['price'], 2) : null;
+            if ($respPrice === null || ! $this->pricesEqual($respPrice, (float) $sentPayload['price'])) {
+                $mismatches[] = sprintf('price esperado=%.2f recibido=%s', (float) $sentPayload['price'], $respPrice === null ? 'null' : (string) $respPrice);
+            }
+        }
+
+        if (array_key_exists('available_quantity', $sentPayload)) {
+            $respQty = is_numeric($responseItem['available_quantity'] ?? null) ? (int) $responseItem['available_quantity'] : null;
+            if ($respQty === null || $respQty !== (int) $sentPayload['available_quantity']) {
+                $mismatches[] = sprintf('available_quantity esperado=%d recibido=%s', (int) $sentPayload['available_quantity'], $respQty === null ? 'null' : (string) $respQty);
+            }
+        }
+
+        if (array_key_exists('status', $sentPayload)) {
+            $respStatus = strtolower(trim((string) ($responseItem['status'] ?? '')));
+            if ($respStatus !== strtolower(trim((string) $sentPayload['status']))) {
+                $mismatches[] = sprintf('status esperado=%s recibido=%s', (string) $sentPayload['status'], $respStatus !== '' ? $respStatus : 'null');
+            }
+        }
+
+        return [
+            'verified' => $mismatches === [],
+            'mismatches' => $mismatches,
+        ];
+    }
+
+    /**
+     * Extrae la metadata persistente `raw['tire_sync']`.
+     *
+     * @param  array<string, mixed>|null  $raw
+     * @return array<string, mixed>
+     */
+    public function extractTireSyncMeta(?array $raw): array
+    {
+        if (! is_array($raw) || ! is_array($raw['tire_sync'] ?? null)) {
+            return [];
+        }
+
+        return $raw['tire_sync'];
+    }
+
+    /**
+     * Construye el payload `raw` durante el descubrimiento: actualiza observación remota
+     * (`discovered_at`, `observed_at`) SIN borrar ni falsificar la confirmación de stock/precio.
+     *
+     * @param  array<string, mixed>  $item
+     * @param  array<string, mixed>|null  $existingRaw
+     * @return array<string, mixed>
+     */
+    public function buildDiscoveryRaw(array $item, ?array $existingRaw, string $source): array
+    {
+        $existingMeta = $this->extractTireSyncMeta($existingRaw);
+        $now = now()->toDateTimeString();
+
+        $tireSync = [
+            ...$existingMeta,
+            'discovered_at' => $now,
+            'observed_at' => $now,
+            'source' => $source,
+            // Nunca marcar como confirmado durante descubrimiento; conservar estado previo o dejar pendiente.
+            'confirmation_state' => $existingMeta['confirmation_state'] ?? self::CONFIRMATION_PENDING,
+        ];
+
+        return $this->assembleRaw($item, $existingRaw, $tireSync);
+    }
+
+    /**
+     * Construye el payload `raw` tras confirmar stock/precio/estado en Mercado Libre.
+     *
+     * @param  array<string, mixed>  $item
+     * @param  array<string, mixed>|null  $existingRaw
+     * @param  array<string, mixed>  $confirmationFields
+     * @return array<string, mixed>
+     */
+    public function buildConfirmedSyncRaw(array $item, ?array $existingRaw, string $source, array $confirmationFields): array
+    {
+        $existingMeta = $this->extractTireSyncMeta($existingRaw);
+        $now = now()->toDateTimeString();
+
+        $tireSync = [
+            ...$existingMeta,
+            ...$confirmationFields,
+            'observed_at' => $now,
+            'synced_at' => $now,
+            'source' => $source,
+            'confirmation_state' => self::CONFIRMATION_CONFIRMED,
+            'confirmed_at' => $now,
+            'retry_pending' => false,
+            'last_error' => null,
+            'last_error_at' => null,
+        ];
+
+        return $this->assembleRaw($item, $existingRaw, $tireSync);
+    }
+
+    /**
+     * Construye el payload `raw` cuando falla una escritura o la verificación de respuesta PUT.
+     *
+     * @param  array<string, mixed>  $item
+     * @param  array<string, mixed>|null  $existingRaw
+     * @return array<string, mixed>
+     */
+    public function buildFailedSyncRaw(
+        array $item,
+        ?array $existingRaw,
+        string $source,
+        string $state,
+        string $errorMessage,
+    ): array {
+        $existingMeta = $this->extractTireSyncMeta($existingRaw);
+        $now = now()->toDateTimeString();
+
+        $tireSync = [
+            ...$existingMeta,
+            'observed_at' => $now,
+            'source' => $source,
+            'confirmation_state' => $state,
+            'retry_pending' => true,
+            'last_error' => mb_substr($errorMessage, 0, 500),
+            'last_error_at' => $now,
+        ];
+
+        return $this->assembleRaw($item, $existingRaw, $tireSync);
+    }
+
+    /**
+     * @param  array<string, mixed>  $item
+     * @param  array<string, mixed>|null  $existingRaw
+     * @param  array<string, mixed>  $tireSync
+     * @return array<string, mixed>
+     */
+    private function assembleRaw(array $item, ?array $existingRaw, array $tireSync): array
+    {
+        $oldRaw = is_array($existingRaw) ? $existingRaw : [];
+        $metadata = [];
+
+        foreach (['metrics', 'moderations', 'visits', 'conversion', 'deleted_from_panel_at', 'copied_from_mlm', 'account_catalog_sync'] as $key) {
+            if (array_key_exists($key, $oldRaw)) {
+                $metadata[$key] = $oldRaw[$key];
+            }
+        }
+
+        return [
+            'item' => $item,
+            ...$metadata,
+            'tire_sync' => $tireSync,
+        ];
+    }
+
     public function pricesEqual(float $a, float $b): bool
     {
         return (int) round($a * 100 + 1e-9) === (int) round($b * 100 + 1e-9);
     }
 
     /**
-     * Normaliza sub_status de ML para persistir en meli_publications.
-     *
      * @param  array<string, mixed>  $item
      * @return list<string>
      */
@@ -414,34 +629,6 @@ class TireMeliCatalogService
             array_map(static fn ($v): string => trim((string) $v), $subStatus),
             static fn (string $v): bool => $v !== '',
         ));
-    }
-
-    /**
-     * Construye el payload `raw` preservando metadatos previos del panel (metrics, moderations, etc.).
-     *
-     * @param  array<string, mixed>  $item
-     * @param  array<string, mixed>|null  $existingRaw
-     * @return array<string, mixed>
-     */
-    public function buildPublicationRaw(array $item, ?array $existingRaw, string $source): array
-    {
-        $oldRaw = is_array($existingRaw) ? $existingRaw : [];
-        $metadata = [];
-
-        foreach (['metrics', 'moderations', 'visits', 'conversion', 'deleted_from_panel_at', 'copied_from_mlm'] as $key) {
-            if (array_key_exists($key, $oldRaw)) {
-                $metadata[$key] = $oldRaw[$key];
-            }
-        }
-
-        return [
-            'item' => $item,
-            ...$metadata,
-            'tire_sync' => [
-                'synced_at' => now()->toDateTimeString(),
-                'source' => $source,
-            ],
-        ];
     }
 
     /**

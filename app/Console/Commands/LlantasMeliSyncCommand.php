@@ -14,12 +14,13 @@ class LlantasMeliSyncCommand extends Command
                             {--account= : ID de meli_accounts o seller_id específico}
                             {--sku= : Uno o más SKUs separados por coma}
                             {--mlm= : Uno o más IDs MLM separados por coma}
-                            {--only-changed : Solo evaluar publicaciones con cambios locales desde el último sync}
+                            {--only-changed : Solo evaluar publicaciones pendientes o con cambios locales desde la última confirmación}
                             {--max=50 : Máximo de publicaciones a evaluar en esta corrida}
-                            {--max-requests=120 : Presupuesto máximo de peticiones HTTP a Mercado Libre}
+                            {--max-requests=120 : Presupuesto máximo de intentos HTTP reales a Mercado Libre}
                             {--max-seconds=120 : Presupuesto máximo de tiempo en segundos}
-                            {--resume : Continuar desde el último checkpoint guardado}
-                            {--reset-checkpoint : Reiniciar el checkpoint antes de comenzar}
+                            {--resume : Continuar desde el último checkpoint guardado por cuenta}
+                            {--reset-checkpoint : Reiniciar checkpoints (requiere --apply o --confirm-reset-checkpoint)}
+                            {--confirm-reset-checkpoint : Confirmación explícita para reiniciar checkpoints sin --apply}
                             {--json : Emitir salida en formato JSON}';
 
     protected $description = 'Sincroniza stock y precio exclusivamente de llantas y compuestos con Mercado Libre';
@@ -48,6 +49,7 @@ class LlantasMeliSyncCommand extends Command
             'max_seconds' => max(5, (int) $this->option('max-seconds')),
             'resume' => (bool) $this->option('resume'),
             'reset_checkpoint' => (bool) $this->option('reset-checkpoint'),
+            'confirm_reset_checkpoint' => (bool) $this->option('confirm-reset-checkpoint'),
         ]);
 
         if ((bool) $this->option('json')) {
