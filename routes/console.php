@@ -100,6 +100,9 @@ $amsRefreshMax = max(1, (int) config('scheduler.ams_refresh_max', 150));
 $runPendingShipmentsRefresh = (bool) config('scheduler.tasks.pending_shipments_refresh', true);
 $pendingShipmentsIntervalMinutes = (int) config('scheduler.pending_shipments_interval_minutes', 10);
 $pendingShipmentsMax = max(1, (int) config('scheduler.pending_shipments_max', 30));
+$runLlantasMeliDiscover = (bool) config('scheduler.tasks.llantas_meli_discover', false);
+$runLlantasMeliSync = (bool) config('scheduler.tasks.llantas_meli_sync', false);
+$runLlantasMeliReconcile = (bool) config('scheduler.tasks.llantas_meli_reconcile', false);
 
 $guardHeavy = static function ($event, string $taskName) use ($globalLockEnabled, $globalLockTtl) {
     if ($globalLockEnabled) {
@@ -296,5 +299,61 @@ if ($runPriceManagerSync) {
             ->withoutOverlapping(60)
             ->appendOutputTo(storage_path('logs/meli-price-manager-categories.log')),
         'meli-price-manager:sync-categories'
+    );
+}
+
+// ===============================
+// R4.5: Sincronizador exclusivo de llantas con Mercado Libre (deshabilitado por defecto)
+// ===============================
+if ($runLlantasMeliDiscover) {
+    $discoverMax = max(1, (int) config('scheduler.llantas_meli_discover_max', 100));
+    $discoverReq = max(10, (int) config('scheduler.llantas_meli_discover_max_requests', 80));
+    $discoverSec = max(15, (int) config('scheduler.llantas_meli_discover_max_seconds', 90));
+
+    // P1-04: Detección oportuna (< 5 min) priorizando publicaciones nuevas/recientes y pistas webhook.
+    $guardHeavy(
+        Schedule::command("llantas:meli-discover --mode=recent --apply --resume --max={$discoverMax} --max-requests={$discoverReq} --max-seconds={$discoverSec}")
+            ->everyFiveMinutes()
+            ->withoutOverlapping(15)
+            ->appendOutputTo(storage_path('logs/llantas-meli-discover.log')),
+        'llantas:meli-discover'
+    );
+}
+
+if ($runLlantasMeliSync) {
+    $syncMax = max(1, (int) config('scheduler.llantas_meli_sync_max', 50));
+    $syncReq = max(10, (int) config('scheduler.llantas_meli_sync_max_requests', 80));
+    $syncSec = max(15, (int) config('scheduler.llantas_meli_sync_max_seconds', 90));
+
+    $guardHeavy(
+        Schedule::command("llantas:meli-sync --apply --only-changed --resume --max={$syncMax} --max-requests={$syncReq} --max-seconds={$syncSec}")
+            ->everyFifteenMinutes()
+            ->withoutOverlapping(25)
+            ->appendOutputTo(storage_path('logs/llantas-meli-sync.log')),
+        'llantas:meli-sync'
+    );
+}
+
+if ($runLlantasMeliReconcile) {
+    $recMax = max(1, (int) config('scheduler.llantas_meli_reconcile_max', 100));
+    $recReq = max(10, (int) config('scheduler.llantas_meli_reconcile_max_requests', 100));
+    $recSec = max(15, (int) config('scheduler.llantas_meli_reconcile_max_seconds', 120));
+
+    // Reconciliación completa acotada de catálogo (scan) cada hora.
+    $guardHeavy(
+        Schedule::command("llantas:meli-discover --mode=scan --apply --resume --max={$recMax} --max-requests={$recReq} --max-seconds={$recSec}")
+            ->hourlyAt(20)
+            ->withoutOverlapping(45)
+            ->appendOutputTo(storage_path('logs/llantas-meli-reconcile.log')),
+        'llantas:meli-reconcile-discover'
+    );
+
+    // P0-01: Reconciliación periódica acotada de discrepancias remotas aunque no haya cambios locales.
+    $guardHeavy(
+        Schedule::command("llantas:meli-sync --apply --resume --max={$recMax} --max-requests={$recReq} --max-seconds={$recSec}")
+            ->hourlyAt(40)
+            ->withoutOverlapping(45)
+            ->appendOutputTo(storage_path('logs/llantas-meli-reconcile-sync.log')),
+        'llantas:meli-reconcile-sync'
     );
 }

@@ -168,7 +168,7 @@ class MeliSharedStockPushService
         $oldRaw = is_array($publication->raw) ? $publication->raw : [];
         $metadata = [];
 
-        foreach (['metrics', 'moderations', 'visits', 'conversion', 'account_catalog_sync'] as $key) {
+        foreach (['metrics', 'moderations', 'visits', 'conversion', 'account_catalog_sync', 'tire_sync'] as $key) {
             if (array_key_exists($key, $oldRaw)) {
                 $metadata[$key] = $oldRaw[$key];
             }
