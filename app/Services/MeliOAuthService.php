@@ -23,19 +23,33 @@ class MeliOAuthService
     }
 
     /**
-     * POST /oauth/token como en la documentación (body x-www-form-urlencoded, Accept: application/json).
+     * Paso 2 / Refresh: POST /oauth/token (body x-www-form-urlencoded, Accept: application/json).
      *
      * @param  array<string, string>  $formFields
+     * @param  (callable(string): (?int))|null  $beforeAttempt  Valida presupuesto antes de cada intento y retorna timeout dinámico.
      * @return array<string, mixed>
      */
-    public function requestToken(array $formFields): array
-    {
+    public function requestToken(
+        array $formFields,
+        ?callable $beforeAttempt = null,
+        ?int $maxAttempts = null,
+        ?int $maxRetryDelaySeconds = null,
+    ): array {
         $lastResponse = null;
         $lastException = null;
+        $attempts = max(1, min(self::MAX_ATTEMPTS, $maxAttempts ?? self::MAX_ATTEMPTS));
 
-        for ($attempt = 1; $attempt <= self::MAX_ATTEMPTS; $attempt++) {
+        for ($attempt = 1; $attempt <= $attempts; $attempt++) {
+            $timeout = 30;
+            if ($beforeAttempt !== null) {
+                $dynamicTimeout = $beforeAttempt('oauth_refresh');
+                if (is_int($dynamicTimeout) && $dynamicTimeout > 0) {
+                    $timeout = max(3, min(30, $dynamicTimeout));
+                }
+            }
+
             try {
-                $response = Http::timeout(30)
+                $response = Http::timeout($timeout)
                     ->withHeaders(['Accept' => 'application/json'])
                     ->asForm()
                     ->post($this->tokenEndpoint(), $formFields);
@@ -45,8 +59,12 @@ class MeliOAuthService
             } catch (ConnectionException $exception) {
                 $lastException = $exception;
 
-                if ($attempt < self::MAX_ATTEMPTS) {
-                    Sleep::sleep(min(4, 2 ** ($attempt - 1)));
+                if ($attempt < $attempts) {
+                    $delay = min(4, 2 ** ($attempt - 1));
+                    if ($maxRetryDelaySeconds !== null && $delay > $maxRetryDelaySeconds) {
+                        break;
+                    }
+                    Sleep::sleep($delay);
 
                     continue;
                 }
@@ -63,9 +81,12 @@ class MeliOAuthService
                 return $data;
             }
 
-            if (($response->status() === 429 || $response->serverError()) && $attempt < self::MAX_ATTEMPTS) {
+            if (($response->status() === 429 || $response->serverError()) && $attempt < $attempts) {
                 $retryAfter = trim((string) $response->header('Retry-After'));
                 $delay = ctype_digit($retryAfter) ? min(10, max(1, (int) $retryAfter)) : min(4, 2 ** ($attempt - 1));
+                if ($maxRetryDelaySeconds !== null && $delay > $maxRetryDelaySeconds) {
+                    break;
+                }
                 Sleep::sleep($delay);
 
                 continue;
@@ -129,18 +150,22 @@ class MeliOAuthService
     /**
      * Renovar access_token con el último refresh_token válido.
      *
+     * @param  (callable(string): (?int))|null  $beforeAttempt
      * @return array<string, mixed>
      */
     public function refreshAccessToken(
         string $clientId,
         string $clientSecret,
         string $refreshToken,
+        ?callable $beforeAttempt = null,
+        ?int $maxAttempts = null,
+        ?int $maxRetryDelaySeconds = null,
     ): array {
         return $this->requestToken([
             'grant_type' => 'refresh_token',
             'client_id' => $clientId,
             'client_secret' => $clientSecret,
             'refresh_token' => $refreshToken,
-        ]);
+        ], $beforeAttempt, $maxAttempts, $maxRetryDelaySeconds);
     }
 }

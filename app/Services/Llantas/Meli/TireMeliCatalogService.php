@@ -355,12 +355,13 @@ class TireMeliCatalogService
             || in_array('multi_warehouse', $tags, true)
             || in_array('self_service_in', $tags, true);
 
-        // Modelo User Product con stock gestionado fuera de PUT /items clásico (coexistencia o distribución por nodos).
+        // Modelo User Product con stock gestionado fuera de PUT /items clásico (coexistencia, multialmacén o distribución por nodos).
         $isUserProductManaged = filled($item['user_product_id'] ?? null)
             && (
                 $isFull
                 || $isMultiWarehouse
-                || in_array('user_product_listing', $tags, true) && is_array($item['channels'] ?? null) && count((array) $item['channels']) > 1
+                || in_array('user_product_listing', $tags, true)
+                || (is_array($item['channels'] ?? null) && count((array) $item['channels']) > 1)
             );
 
         // Restricciones de catálogo o moderación que impiden edición segura.
@@ -404,8 +405,12 @@ class TireMeliCatalogService
             && ! $isUserProductManaged
             && ! $inventoryOwnsStock;
 
-        // Solo consideramos available_quantity comparable cuando el stock es editable y numérico.
-        $stockComparable = $canWriteStock && is_numeric($item['available_quantity'] ?? null);
+        // Diferenciar stock protegido, desconocido (no numérico) y comparable editable (P1-01).
+        $stockState = 'protected';
+        if ($canWriteStock) {
+            $stockState = is_numeric($item['available_quantity'] ?? null) ? 'comparable' : 'unknown';
+        }
+        $stockComparable = $stockState === 'comparable';
 
         return [
             'status' => $status,
@@ -419,6 +424,7 @@ class TireMeliCatalogService
             'can_write_stock' => $canWriteStock,
             'can_write_price' => $canWritePrice,
             'stock_comparable' => $stockComparable,
+            'stock_state' => $stockState,
             'reasons' => $reasons,
         ];
     }
@@ -445,15 +451,42 @@ class TireMeliCatalogService
     }
 
     /**
-     * Verifica que la respuesta de PUT /items/{mlm} realmente refleje lo enviado antes de confirmar.
+     * Verifica identidad del ítem, seller_id/SKU (si están presentes) y campos enviados en PUT /items/{mlm} antes de confirmar (P1-01).
      *
      * @param  array<string, mixed>  $sentPayload
      * @param  array<string, mixed>  $responseItem
      * @return array{verified: bool, mismatches: list<string>}
      */
-    public function verifyPutResponse(array $sentPayload, array $responseItem): array
-    {
+    public function verifyPutResponse(
+        array $sentPayload,
+        array $responseItem,
+        ?string $expectedMlm = null,
+        ?MeliAccount $account = null,
+        ?string $expectedSku = null,
+    ): array {
         $mismatches = [];
+
+        if ($expectedMlm !== null && $expectedMlm !== '') {
+            $respId = strtoupper(trim((string) ($responseItem['id'] ?? '')));
+            if ($respId !== strtoupper(trim($expectedMlm))) {
+                $mismatches[] = sprintf('id esperado=%s recibido=%s', strtoupper(trim($expectedMlm)), $respId !== '' ? $respId : 'null');
+            }
+        }
+
+        if ($account !== null && isset($responseItem['seller_id']) && trim((string) $responseItem['seller_id']) !== '') {
+            if (! $this->sellerMatchesAccount($responseItem, $account)) {
+                $mismatches[] = sprintf('seller_id esperado=%s recibido=%s', (string) $account->meli_user_id, (string) $responseItem['seller_id']);
+            }
+        }
+
+        if ($expectedSku !== null && $expectedSku !== '') {
+            $skuAnalysis = $this->analyzeItemSku($responseItem);
+            if (in_array($skuAnalysis['status'], [self::SKU_CONFLICT, self::SKU_VARIATION_CONFLICT], true)) {
+                $mismatches[] = 'SKU en conflicto en respuesta PUT';
+            } elseif ($skuAnalysis['status'] === self::SKU_OK && $this->canonicalSku($skuAnalysis['sku']) !== $this->canonicalSku($expectedSku)) {
+                $mismatches[] = sprintf('sku esperado=%s recibido=%s', $expectedSku, (string) $skuAnalysis['sku']);
+            }
+        }
 
         if (array_key_exists('price', $sentPayload)) {
             $respPrice = is_numeric($responseItem['price'] ?? null) ? round((float) $responseItem['price'], 2) : null;

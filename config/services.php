@@ -140,10 +140,15 @@ return [
         ),
 
         /**
-         * R4.5.1 (P1-05): Transición controlada para SyncMeliAfterImportJob tras importación Excel por Telegram.
-         * Valores: legacy (comportamiento actual), llantas_dry_run, llantas_apply, disabled.
+         * R4.5.1 / R4.5.2 (P1-02): Transición controlada para SyncMeliAfterImportJob tras importación Excel por Telegram.
+         * Valores: legacy (comportamiento actual), disabled (apaga sync legacy durante piloto), llantas_dry_run, llantas_apply.
+         * La modalidad llantas_apply exige además MELI_TELEGRAM_IMPORT_SYNC_APPLY_AUTHORIZED=true.
          */
         'telegram_import_sync_mode' => strtolower(trim((string) env('MELI_TELEGRAM_IMPORT_SYNC_MODE', 'legacy'))) ?: 'legacy',
+        'telegram_import_sync_apply_authorized' => filter_var(
+            env('MELI_TELEGRAM_IMPORT_SYNC_APPLY_AUTHORIZED', false),
+            FILTER_VALIDATE_BOOLEAN
+        ),
     ],
 
     'shopify' => [

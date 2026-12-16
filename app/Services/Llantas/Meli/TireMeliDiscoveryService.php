@@ -33,6 +33,8 @@ class TireMeliDiscoveryService
 
     public const WEBHOOK_HINT_PREFIX = 'llantas:meli:webhook:dirty_items:';
 
+    public const RECENT_ROTATION_KEY = 'llantas:meli:discover:recent:rotation';
+
     public function __construct(
         private readonly MeliAccountApiClient $api,
         private readonly TireMeliCatalogService $catalog,
@@ -48,8 +50,14 @@ class TireMeliDiscoveryService
         return self::WEBHOOK_HINT_PREFIX.$accountId;
     }
 
+    public static function webhookHintLockKey(int $accountId): string
+    {
+        return self::WEBHOOK_HINT_PREFIX.'lock:'.$accountId;
+    }
+
     /**
      * Registra un MLM como pista ligera desde webhook (solo lectura posterior, sin tocar stock local).
+     * Protegido con lock corto en Cache para evitar pérdida de pistas ante escrituras concurrentes.
      */
     public static function recordWebhookItemHint(int $accountId, string $mlm): void
     {
@@ -58,17 +66,84 @@ class TireMeliDiscoveryService
             return;
         }
 
-        $key = self::webhookHintKey($accountId);
-        $existing = Cache::get($key, []);
-        $list = is_array($existing) ? array_values(array_unique(array_map('strval', $existing))) : [];
-        if (! in_array($mlm, $list, true)) {
-            $list[] = $mlm;
-        }
-        if (count($list) > 200) {
-            $list = array_slice($list, -200);
+        $lock = Cache::lock(self::webhookHintLockKey($accountId), 5);
+        $acquired = false;
+        try {
+            $acquired = $lock->block(2);
+        } catch (Throwable) {
+            $acquired = false;
         }
 
-        Cache::put($key, $list, now()->addHours(2));
+        try {
+            $key = self::webhookHintKey($accountId);
+            $existing = Cache::get($key, []);
+            $list = is_array($existing) ? array_values(array_unique(array_map('strval', $existing))) : [];
+            if (! in_array($mlm, $list, true)) {
+                $list[] = $mlm;
+            }
+            if (count($list) > 200) {
+                $list = array_slice($list, -200);
+            }
+
+            Cache::put($key, $list, now()->addHours(2));
+        } finally {
+            if ($acquired) {
+                try {
+                    $lock->release();
+                } catch (Throwable) {
+                    // Best-effort release.
+                }
+            }
+        }
+    }
+
+    /**
+     * Remueve únicamente los MLMs confirmados como procesados de la cola de pistas webhook,
+     * protegiendo la modificación concurrente en Cache (P0-01).
+     *
+     * @param  list<string>  $processedMlms
+     */
+    public static function removeProcessedWebhookHints(int $accountId, array $processedMlms): void
+    {
+        if ($accountId <= 0 || $processedMlms === []) {
+            return;
+        }
+
+        $processedSet = array_flip(array_map(static fn (string $m): string => strtoupper(trim($m)), $processedMlms));
+        $lock = Cache::lock(self::webhookHintLockKey($accountId), 5);
+        $acquired = false;
+        try {
+            $acquired = $lock->block(2);
+        } catch (Throwable) {
+            $acquired = false;
+        }
+
+        try {
+            $key = self::webhookHintKey($accountId);
+            $existing = Cache::get($key, []);
+            if (! is_array($existing) || $existing === []) {
+                return;
+            }
+
+            $remaining = array_values(array_filter(
+                array_map(static fn ($m): string => strtoupper(trim((string) $m)), $existing),
+                static fn (string $m): bool => $m !== '' && ! isset($processedSet[$m]),
+            ));
+
+            if ($remaining === []) {
+                Cache::forget($key);
+            } else {
+                Cache::put($key, $remaining, now()->addHours(2));
+            }
+        } finally {
+            if ($acquired) {
+                try {
+                    $lock->release();
+                } catch (Throwable) {
+                    // Best-effort release.
+                }
+            }
+        }
     }
 
     /**
@@ -187,7 +262,7 @@ class TireMeliDiscoveryService
             ];
 
             if ($mode === 'recent') {
-                $this->runRecentMode($accounts, $apply, $recentPages, $maxAttempts, $budget, $stats, $issues);
+                $this->runRecentMode($accounts, $apply, $resume, $scopeHash, $recentPages, $maxAttempts, $budget, $stats, $issues);
             } elseif ($mode === 'scan') {
                 $this->runScanMode($accounts, $apply, $resume, $scopeHash, $maxAttempts, $budget, $stats, $issues);
             } else {
@@ -225,8 +300,11 @@ class TireMeliDiscoveryService
     }
 
     /**
-     * Modo incremental rápido (P1-04): detecta publicaciones nuevas o recién modificadas en < 5 min
-     * usando pistas de webhook (si existen) + orders=start_time_desc y orders=last_updated_desc.
+     * Modo incremental justo entre cuentas (P0-01 / P1-04):
+     * - Rota la cuenta inicial entre corridas para evitar inanición.
+     * - Distribuye equitativamente el presupuesto en rondas round-robin.
+     * - Persiste `pending_ids` por cuenta y solo remueve pistas webhook después de procesarlas.
+     * - Prioriza publicaciones verdaderamente nuevas (no existentes en meli_publications) antes que ya conocidas.
      *
      * @param  Collection<int, MeliAccount>  $accounts
      * @param  array<string, mixed>  $budget
@@ -236,39 +314,78 @@ class TireMeliDiscoveryService
     private function runRecentMode(
         Collection $accounts,
         bool $apply,
+        bool $resume,
+        string $scopeHash,
         int $recentPages,
         int $maxAttempts,
         array &$budget,
         array &$stats,
         array &$issues,
     ): void {
-        foreach ($accounts as $account) {
+        $accountList = $accounts->values()->all();
+        $accountCount = count($accountList);
+        if ($accountCount === 0) {
+            return;
+        }
+
+        // Rotar cuenta inicial entre ejecuciones (solo avanzar rotación en --apply para respetar P1-02).
+        $rotationOffset = $accountCount > 1 ? ((int) Cache::get(self::RECENT_ROTATION_KEY, 0)) % $accountCount : 0;
+        if ($rotationOffset > 0) {
+            $accountList = array_merge(
+                array_slice($accountList, $rotationOffset),
+                array_slice($accountList, 0, $rotationOffset),
+            );
+        }
+        if ($apply && $accountCount > 1) {
+            Cache::put(self::RECENT_ROTATION_KEY, ($rotationOffset + 1) % $accountCount, now()->addHours(24));
+        }
+
+        $accountStates = [];
+        foreach ($accountList as $account) {
+            $accId = (int) $account->id;
+            $cpKey = self::checkpointKey('recent', $accId, $scopeHash);
+            $saved = $resume ? (Cache::get($cpKey) ?: []) : [];
+            $pendingIds = is_array($saved) && is_array($saved['pending_ids'] ?? null)
+                ? array_values(array_unique(array_filter(array_map('strval', $saved['pending_ids']))))
+                : [];
+
+            // Leer pistas webhook SIN borrarlas todavía (se borran solo al confirmarse procesadas).
+            $hints = Cache::get(self::webhookHintKey($accId), []);
+            $hintIds = is_array($hints)
+                ? array_values(array_unique(array_filter(array_map(static fn ($m): string => strtoupper(trim((string) $m)), $hints))))
+                : [];
+
+            $mergedPending = array_values(array_unique(array_merge($hintIds, $pendingIds)));
+
+            $accountStates[$accId] = [
+                'account' => $account,
+                'cp_key' => $cpKey,
+                'pending_ids' => $mergedPending,
+                'fetched_remote_list' => false,
+                'processed_ids' => [],
+                'blocked' => false,
+            ];
+        }
+
+        // Fase 1: Recolectar candidatos recientes de TODAS las cuentas que no tengan backlog pendiente (o con cuota equitativa).
+        foreach (array_keys($accountStates) as $accId) {
             if ($this->budgetExhausted($budget)) {
                 break;
             }
 
+            /** @var MeliAccount $account */
+            $account = $accountStates[$accId]['account'];
             if (! $this->ensureTokenWithinBudget($account, $budget, $stats, $issues)) {
+                $accountStates[$accId]['blocked'] = true;
                 continue;
             }
 
-            $candidateIds = [];
-
-            // 1) Drenar pistas de webhook aisladas por cuenta (solo si existen en Cache).
-            $hintKey = self::webhookHintKey((int) $account->id);
-            $hints = Cache::get($hintKey, []);
-            if (is_array($hints) && $hints !== []) {
-                foreach ($hints as $hintMlm) {
-                    $clean = strtoupper(trim((string) $hintMlm));
-                    if ($clean !== '') {
-                        $candidateIds[$clean] = $clean;
-                    }
-                }
-                if ($apply) {
-                    Cache::forget($hintKey);
-                }
+            // Si ya hay suficiente backlog pendiente en esta cuenta, primero drenamos antes de pedir más páginas.
+            if (count($accountStates[$accId]['pending_ids']) >= self::RECENT_LIMIT) {
+                continue;
             }
 
-            // 2) Publicaciones más recientes (start_time_desc) y recién actualizadas (last_updated_desc).
+            $discovered = [];
             foreach (['start_time_desc', 'last_updated_desc'] as $order) {
                 for ($page = 0; $page < $recentPages; $page++) {
                     if ($this->budgetExhausted($budget)) {
@@ -299,7 +416,7 @@ class TireMeliDiscoveryService
 
                     $batch = $this->extractIdsFromSearchResponse($response->json('results', []));
                     foreach ($batch as $id) {
-                        $candidateIds[$id] = $id;
+                        $discovered[$id] = $id;
                     }
 
                     $total = (int) $response->json('paging.total', 0);
@@ -309,17 +426,93 @@ class TireMeliDiscoveryService
                 }
             }
 
-            if ($candidateIds === []) {
-                continue;
+            if ($discovered !== []) {
+                $allIds = array_values(array_unique(array_merge($accountStates[$accId]['pending_ids'], array_values($discovered))));
+                // Priorizar publicaciones verdaderamente nuevas (no registradas aún en meli_publications para esta cuenta).
+                $existingKnown = MeliPublication::query()
+                    ->where('meli_account_id', $accId)
+                    ->whereIn('mlm', $allIds)
+                    ->pluck('mlm')
+                    ->map(static fn ($m): string => strtoupper(trim((string) $m)))
+                    ->all();
+                $knownSet = array_flip($existingKnown);
+
+                $newFirst = [];
+                $existingLater = [];
+                foreach ($allIds as $id) {
+                    if (! isset($knownSet[$id])) {
+                        $newFirst[] = $id;
+                    } else {
+                        $existingLater[] = $id;
+                    }
+                }
+                $accountStates[$accId]['pending_ids'] = array_merge($newFirst, $existingLater);
+            }
+        }
+
+        // Fase 2: Procesar candidatos en rondas round-robin equitativas entre todas las cuentas.
+        $perTurnChunk = $budget['max_items'] > 0
+            ? max(1, min(self::MULTIGET_LIMIT, (int) floor($budget['max_items'] / max(1, $accountCount))))
+            : self::MULTIGET_LIMIT;
+
+        while (! $this->budgetExhausted($budget)) {
+            $progressed = false;
+
+            foreach (array_keys($accountStates) as $accId) {
+                if ($accountStates[$accId]['blocked'] || $accountStates[$accId]['pending_ids'] === []) {
+                    continue;
+                }
+
+                if ($this->budgetExhausted($budget)) {
+                    break 2;
+                }
+
+                if ($budget['max_items'] > 0 && $budget['items_processed'] >= $budget['max_items']) {
+                    $budget['stopped_reason'] = 'max_items_reached';
+                    break 2;
+                }
+
+                $progressed = true;
+                /** @var MeliAccount $account */
+                $account = $accountStates[$accId]['account'];
+                $processedBatch = $this->processOneMultigetSlice(
+                    $account,
+                    $accountStates[$accId]['pending_ids'],
+                    $perTurnChunk,
+                    $apply,
+                    $maxAttempts,
+                    $budget,
+                    $stats,
+                    $issues,
+                );
+
+                if ($processedBatch !== []) {
+                    $accountStates[$accId]['processed_ids'] = array_merge($accountStates[$accId]['processed_ids'], $processedBatch);
+                }
+
+                if ($budget['stopped_reason'] !== null) {
+                    break 2;
+                }
             }
 
-            $pending = array_values($candidateIds);
-            $this->processPendingIdsWithMultiget($account, $pending, $apply, $maxAttempts, $budget, $stats, $issues);
+            if (! $progressed) {
+                break;
+            }
+        }
 
-            // Si quedaron pistas sin procesar por presupuesto y estamos en apply, devolverlas a Cache.
-            if ($apply && $pending !== []) {
-                foreach ($pending as $remainingMlm) {
-                    self::recordWebhookItemHint((int) $account->id, $remainingMlm);
+        // Fase 3: Solo en --apply, confirmar remoción de pistas webhook procesadas y guardar pendientes por cuenta.
+        if ($apply) {
+            foreach ($accountStates as $accId => $state) {
+                if ($state['processed_ids'] !== []) {
+                    self::removeProcessedWebhookHints((int) $accId, $state['processed_ids']);
+                }
+
+                if ($state['pending_ids'] !== []) {
+                    $this->saveCheckpoint($state['cp_key'], [
+                        'pending_ids' => array_slice($state['pending_ids'], 0, 500),
+                    ]);
+                } else {
+                    Cache::forget($state['cp_key']);
                 }
             }
         }
@@ -650,6 +843,101 @@ class TireMeliDiscoveryService
     }
 
     /**
+     * Procesa un único sublote multiget (hasta $sliceLimit ítems) de $pendingIds y devuelve los IDs procesados.
+     *
+     * @param  list<string>  $pendingIds
+     * @param  array<string, mixed>  $budget
+     * @param  array<string, int|float>  $stats
+     * @param  list<array<string, mixed>>  $issues
+     * @return list<string>
+     */
+    private function processOneMultigetSlice(
+        MeliAccount $account,
+        array &$pendingIds,
+        int $sliceLimit,
+        bool $apply,
+        int $maxAttempts,
+        array &$budget,
+        array &$stats,
+        array &$issues,
+    ): array {
+        if ($pendingIds === [] || $this->budgetExhausted($budget)) {
+            return [];
+        }
+
+        if ($budget['max_items'] > 0 && $budget['items_processed'] >= $budget['max_items']) {
+            $budget['stopped_reason'] = 'max_items_reached';
+
+            return [];
+        }
+
+        $take = max(1, min(self::MULTIGET_LIMIT, $sliceLimit));
+        if ($budget['max_items'] > 0) {
+            $remainingAllowance = max(1, $budget['max_items'] - $budget['items_processed']);
+            $take = min($take, $remainingAllowance);
+        }
+
+        $chunk = array_slice($pendingIds, 0, $take);
+        $response = $this->performGet(
+            $account,
+            '/items',
+            ['ids' => implode(',', $chunk)],
+            $maxAttempts,
+            $budget,
+            $stats,
+            $issues,
+            null,
+            implode(',', $chunk),
+        );
+
+        if ($response === null) {
+            if ($budget['stopped_reason'] !== null) {
+                return [];
+            }
+            $pendingIds = array_slice($pendingIds, count($chunk));
+
+            return $chunk;
+        }
+
+        $entries = $response->json();
+        if (! is_array($entries)) {
+            $stats['errors']++;
+            $pendingIds = array_slice($pendingIds, count($chunk));
+
+            return $chunk;
+        }
+
+        $processedIds = [];
+        $processedInChunk = 0;
+        foreach ($entries as $entry) {
+            if ($budget['max_items'] > 0 && $budget['items_processed'] >= $budget['max_items']) {
+                $budget['stopped_reason'] = 'max_items_reached';
+                break;
+            }
+
+            $processedInChunk++;
+            $code = (int) ($entry['code'] ?? 0);
+            $item = $entry['body'] ?? null;
+
+            if ($code !== 200 || ! is_array($item) || empty($item['id'])) {
+                $stats['errors']++;
+                continue;
+            }
+
+            $budget['items_processed']++;
+            $stats['items_inspected']++;
+            $processedIds[] = strtoupper(trim((string) $item['id']));
+
+            $this->processDiscoveredItem($account, $item, $apply, $stats, $issues);
+        }
+
+        $consumed = $processedInChunk > 0 ? min(count($chunk), $processedInChunk) : count($chunk);
+        $pendingIds = array_slice($pendingIds, $consumed);
+
+        return $processedIds !== [] ? $processedIds : array_slice($chunk, 0, $consumed);
+    }
+
+    /**
      * Procesa una lista de MLM pendientes en sublotes multiget de hasta 20 ítems,
      * removiendo únicamente los ítems realmente inspeccionados para no perder pendientes al interrumpir.
      *
@@ -678,66 +966,7 @@ class TireMeliDiscoveryService
                 return;
             }
 
-            $take = self::MULTIGET_LIMIT;
-            if ($budget['max_items'] > 0) {
-                $remainingAllowance = max(1, $budget['max_items'] - $budget['items_processed']);
-                $take = min($take, $remainingAllowance);
-            }
-
-            $chunk = array_slice($pendingIds, 0, $take);
-            $response = $this->performGet(
-                $account,
-                '/items',
-                ['ids' => implode(',', $chunk)],
-                $maxAttempts,
-                $budget,
-                $stats,
-                $issues,
-                null,
-                implode(',', $chunk),
-            );
-
-            if ($response === null) {
-                // Si se detuvo por presupuesto o 429, conservamos $chunk en $pendingIds para reintento.
-                if ($budget['stopped_reason'] !== null) {
-                    return;
-                }
-                // Error no recuperable de este chunk -> avanzamos para no ciclar infinitamente.
-                $pendingIds = array_slice($pendingIds, count($chunk));
-                continue;
-            }
-
-            $entries = $response->json();
-            if (! is_array($entries)) {
-                $stats['errors']++;
-                $pendingIds = array_slice($pendingIds, count($chunk));
-                continue;
-            }
-
-            $processedInChunk = 0;
-            foreach ($entries as $entry) {
-                if ($budget['max_items'] > 0 && $budget['items_processed'] >= $budget['max_items']) {
-                    $budget['stopped_reason'] = 'max_items_reached';
-                    break;
-                }
-
-                $processedInChunk++;
-                $code = (int) ($entry['code'] ?? 0);
-                $item = $entry['body'] ?? null;
-
-                if ($code !== 200 || ! is_array($item) || empty($item['id'])) {
-                    $stats['errors']++;
-                    continue;
-                }
-
-                $budget['items_processed']++;
-                $stats['items_inspected']++;
-
-                $this->processDiscoveredItem($account, $item, $apply, $stats, $issues);
-            }
-
-            $consumed = $processedInChunk > 0 ? min(count($chunk), $processedInChunk) : count($chunk);
-            $pendingIds = array_slice($pendingIds, $consumed);
+            $this->processOneMultigetSlice($account, $pendingIds, self::MULTIGET_LIMIT, $apply, $maxAttempts, $budget, $stats, $issues);
 
             if ($budget['stopped_reason'] !== null) {
                 return;
@@ -922,12 +1151,27 @@ class TireMeliDiscoveryService
         array &$issues,
     ): bool {
         try {
-            $this->api->ensureFreshAccessToken($account, false, function () use (&$budget): void {
-                $budget['requests_used']++;
-                $budget['oauth_refreshes']++;
-            });
+            $remainingRequests = max(1, (int) $budget['max_requests'] - (int) $budget['requests_used']);
+            $remainingSeconds = max(0, (int) floor((float) $budget['max_seconds'] - (microtime(true) - (float) $budget['started_at'])));
+            $maxRetryDelay = min((int) $budget['max_retry_delay'], max(0, $remainingSeconds - 3));
+
+            $this->api->ensureFreshAccessToken(
+                $account,
+                false,
+                $this->makeBeforeAttemptCallback($budget),
+                min(2, $remainingRequests),
+                $maxRetryDelay,
+            );
 
             return true;
+        } catch (MeliApiRequestException $e) {
+            if ($budget['stopped_reason'] !== null) {
+                return false;
+            }
+            $stats['auth_errors']++;
+            $this->recordIssue($issues, 'auth_error', $account, null, null, $this->api->sanitizeMessage($e->getMessage()));
+
+            return false;
         } catch (Throwable $e) {
             $stats['auth_errors']++;
             $this->recordIssue($issues, 'auth_error', $account, null, null, $this->api->sanitizeMessage($e->getMessage()));
@@ -956,6 +1200,9 @@ class TireMeliDiscoveryService
         try {
             return $this->requestWithBudget($account, 'get', $path, $params, $maxAttempts, $budget);
         } catch (MeliApiRequestException $e) {
+            if ($budget['stopped_reason'] !== null && in_array($budget['stopped_reason'], ['max_requests_reached', 'max_seconds_reached', 'memory_limit_reached'], true)) {
+                return null;
+            }
             $this->handleApiException($e, $account, $mlm, $sku, $budget, $stats, $issues);
 
             return null;
@@ -963,7 +1210,7 @@ class TireMeliDiscoveryService
     }
 
     /**
-     * Ejecuta una petición HTTP acotada al presupuesto real de intentos, tiempo y Retry-After (P1-03).
+     * Ejecuta una petición HTTP acotada al presupuesto real de intentos, tiempo dinámico por intento y Retry-After (P1-01).
      *
      * @param  array<string, mixed>  $payload
      * @param  array<string, mixed>  $budget
@@ -976,11 +1223,20 @@ class TireMeliDiscoveryService
         int $maxAttempts,
         array &$budget,
     ): \Illuminate\Http\Client\Response {
-        $remainingRequests = max(1, (int) $budget['max_requests'] - (int) $budget['requests_used']);
-        $effectiveAttempts = min($maxAttempts, $remainingRequests);
+        $remainingRequests = max(0, (int) $budget['max_requests'] - (int) $budget['requests_used']);
+        if ($remainingRequests <= 0) {
+            $budget['stopped_reason'] = 'max_requests_reached';
+            throw new MeliApiRequestException('Presupuesto de peticiones HTTP agotado.', 0);
+        }
 
-        $remainingSeconds = max(3, (int) floor((float) $budget['max_seconds'] - (microtime(true) - (float) $budget['started_at'])));
-        $timeoutSeconds = min(30, $remainingSeconds);
+        $effectiveAttempts = min($maxAttempts, $remainingRequests);
+        $remainingSeconds = max(0, (int) floor((float) $budget['max_seconds'] - (microtime(true) - (float) $budget['started_at'])));
+        if ($remainingSeconds <= 0) {
+            $budget['stopped_reason'] = 'max_seconds_reached';
+            throw new MeliApiRequestException('Presupuesto de tiempo agotado.', 0);
+        }
+
+        $timeoutSeconds = max(3, min(30, $remainingSeconds));
         $maxRetryDelay = min((int) $budget['max_retry_delay'], max(0, $remainingSeconds - 3));
 
         return $this->api->request(
@@ -991,13 +1247,37 @@ class TireMeliDiscoveryService
             maxAttempts: $effectiveAttempts,
             timeoutSeconds: $timeoutSeconds,
             maxRetryDelaySeconds: $maxRetryDelay,
-            onHttpAttempt: function (string $kind) use (&$budget): void {
-                $budget['requests_used']++;
-                if ($kind === 'oauth_refresh') {
-                    $budget['oauth_refreshes']++;
-                }
-            },
+            onHttpAttempt: $this->makeBeforeAttemptCallback($budget),
         );
+    }
+
+    /**
+     * Valida presupuesto y recalcula timeout dinámico antes de CADA intento HTTP/OAuth (P1-01).
+     *
+     * @param  array<string, mixed>  $budget
+     * @return callable(string): int
+     */
+    private function makeBeforeAttemptCallback(array &$budget): callable
+    {
+        return static function (string $kind) use (&$budget): int {
+            if ($budget['requests_used'] >= $budget['max_requests']) {
+                $budget['stopped_reason'] = 'max_requests_reached';
+                throw new MeliApiRequestException('Presupuesto de peticiones HTTP agotado antes de intento '.$kind.'.', 0);
+            }
+
+            $remaining = (float) $budget['max_seconds'] - (microtime(true) - (float) $budget['started_at']);
+            if ($remaining <= 0.0) {
+                $budget['stopped_reason'] = 'max_seconds_reached';
+                throw new MeliApiRequestException('Presupuesto de tiempo agotado antes de intento '.$kind.'.', 0);
+            }
+
+            $budget['requests_used']++;
+            if ($kind === 'oauth_refresh') {
+                $budget['oauth_refreshes']++;
+            }
+
+            return max(3, min(30, (int) floor($remaining)));
+        };
     }
 
     /**
