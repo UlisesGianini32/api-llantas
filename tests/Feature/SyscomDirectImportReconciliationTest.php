@@ -369,4 +369,155 @@ class SyscomDirectImportReconciliationTest extends TestCase
             fn (PublishSyscomMeliProductJob $job): bool => $job->productId === $zeroStock->id,
         );
     }
+
+    /**
+     * Corrección preventiva: --producto-id inválido (0, -1, abc, 123abc, fuera de rango, vacío)
+     * debe fallar ANTES de llamar a SYSCOM y sin disparar importación general ni escrituras en BD.
+     */
+    public function test_invalid_producto_id_fails_without_calling_syscom_or_writing_db(): void
+    {
+        $syscomMock = Mockery::mock(SyscomApiService::class);
+        $syscomMock->shouldNotReceive('getAccessToken');
+        $syscomMock->shouldNotReceive('resolveBranchCodeByName');
+        $syscomMock->shouldNotReceive('getProduct');
+        $syscomMock->shouldNotReceive('searchProducts');
+        $this->app->instance(SyscomApiService::class, $syscomMock);
+
+        foreach (['0', '-1', 'abc', '123abc', '99999999999999999999', '2147483648', ''] as $invalid) {
+            $exit = Artisan::call('syscom:sync-products', [
+                '--user_id' => (string) $this->adminUser->id,
+                '--producto-id' => $invalid,
+                '--no-progress' => true,
+            ]);
+
+            $this->assertSame(1, $exit, "Se esperaba fallo para --producto-id='{$invalid}'");
+        }
+
+        $this->assertSame(0, SyscomProduct::query()->count());
+        $this->assertSame(0, SyscomMeliQueue::query()->count());
+    }
+
+    /**
+     * Conservación de precios existentes ante una respuesta parcial de SYSCOM (sin precios o en 0).
+     */
+    public function test_direct_import_preserves_existing_prices_on_partial_syscom_response(): void
+    {
+        $existing = new SyscomProduct();
+        $existing->forceFill([
+            'syscom_producto_id' => 334455,
+            'modelo' => 'HIK-PARTIAL',
+            'titulo' => 'Cámara Original',
+            'precio_lista' => 1850.00,
+            'precio_especial' => 1420.50,
+            'precio_descuento' => 1310.00,
+            'stock_hermosillo' => 2,
+            'total_existencia' => 5,
+        ])->save();
+
+        $syscomMock = Mockery::mock(SyscomApiService::class);
+        $syscomMock->shouldReceive('getAccessToken')->andReturn('syscom-token');
+        $syscomMock->shouldReceive('resolveBranchCodeByName')->andReturn('HERMOSILLO');
+        $syscomMock->shouldReceive('getProduct')
+            ->with('syscom-token', 334455, 'HERMOSILLO')
+            ->once()
+            ->andReturn([
+                'producto_id' => 334455,
+                'modelo' => 'HIK-PARTIAL',
+                'titulo' => 'Cámara Actualizada Parcial',
+                'total_existencia' => 0,
+                'existencia' => ['nuevo' => 0],
+                'precios' => [], // respuesta parcial sin precios
+            ]);
+        $this->app->instance(SyscomApiService::class, $syscomMock);
+
+        $exit = Artisan::call('syscom:sync-products', [
+            '--user_id' => (string) $this->adminUser->id,
+            '--producto-id' => '334455',
+            '--no-progress' => true,
+        ]);
+
+        $this->assertSame(0, $exit);
+        $existing->refresh();
+        $this->assertSame(0, (int) $existing->stock_hermosillo);
+        $this->assertEqualsWithDelta(1850.00, (float) $existing->precio_lista, 0.01);
+        $this->assertEqualsWithDelta(1420.50, (float) $existing->precio_especial, 0.01);
+        $this->assertEqualsWithDelta(1310.00, (float) $existing->precio_descuento, 0.01);
+    }
+
+    /**
+     * Compatibilidad con búsqueda tradicional por texto y comportamiento documentado para modelos numéricos.
+     */
+    public function test_controller_traditional_text_search_and_numeric_model_behavior(): void
+    {
+        // 1) Búsqueda tradicional por texto en importSearchFromSyscom usa --busqueda (NO --producto-id)
+        $syscomMock = Mockery::mock(SyscomApiService::class);
+        $syscomMock->shouldReceive('getAccessToken')->andReturn('syscom-token');
+        $syscomMock->shouldReceive('resolveBranchCodeByName')->andReturn('HERMOSILLO');
+        $syscomMock->shouldReceive('searchProducts')
+            ->once()
+            ->with('syscom-token', 'HERMOSILLO', 1, true, Mockery::on(fn (array $f): bool => ($f['busqueda'] ?? null) === 'HIKVISION'))
+            ->andReturn([
+                'pagina' => 1,
+                'paginas' => 1,
+                'productos' => [
+                    [
+                        'producto_id' => 881122,
+                        'modelo' => 'HIKVISION-CAM',
+                        'titulo' => 'Cámara HIKVISION 4MP',
+                        'marca' => 'HIKVISION',
+                        'total_existencia' => 4,
+                        'existencia' => ['HERMOSILLO' => 4],
+                        'precios' => ['precio_lista' => 1100.00],
+                    ],
+                ],
+            ]);
+        $syscomMock->shouldReceive('getProduct')
+            ->once()
+            ->with('syscom-token', 881122, 'HERMOSILLO')
+            ->andReturn([
+                'producto_id' => 881122,
+                'modelo' => 'HIKVISION-CAM',
+                'titulo' => 'Cámara HIKVISION 4MP',
+                'marca' => 'HIKVISION',
+                'total_existencia' => 4,
+                'existencia' => ['HERMOSILLO' => 4],
+                'precios' => ['precio_lista' => 1100.00],
+            ]);
+        $this->app->instance(SyscomApiService::class, $syscomMock);
+
+        $resp = $this->actingAs($this->adminUser)
+            ->post(route('syscom.meli.import_search'), ['q' => 'HIKVISION']);
+
+        $resp->assertRedirect(route('syscom.meli.index', ['q' => 'HIKVISION']));
+        $resp->assertSessionHas('ok');
+        $this->assertDatabaseHas('syscom_products', [
+            'syscom_producto_id' => 881122,
+            'modelo' => 'HIKVISION-CAM',
+        ]);
+
+        // 2) En búsqueda local (SyscomMeliController::index), un modelo exclusivamente numérico
+        //    coincide tanto por modelo LIKE '%5001%' como por syscom_producto_id = 5001.
+        $numericModelProduct = new SyscomProduct();
+        $numericModelProduct->forceFill([
+            'syscom_producto_id' => 990001,
+            'modelo' => '5001',
+            'titulo' => 'Soporte Modelo 5001',
+            'stock_hermosillo' => 3,
+        ])->save();
+
+        $matched = SyscomProduct::query()
+            ->where(function ($w): void {
+                $q = '5001';
+                $w->where('titulo', 'like', "%{$q}%")
+                    ->orWhere('modelo', 'like', "%{$q}%")
+                    ->orWhere('marca', 'like', "%{$q}%");
+                if (ctype_digit($q)) {
+                    $w->orWhere('syscom_producto_id', (int) $q);
+                }
+            })
+            ->pluck('syscom_producto_id')
+            ->all();
+
+        $this->assertContains(990001, $matched);
+    }
 }

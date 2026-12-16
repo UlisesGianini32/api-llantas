@@ -33,6 +33,36 @@ class SyscomSyncProductsCommand extends Command
 
     public function handle(SyscomApiService $syscom): int
     {
+        $rawProductIdOption = $this->option('producto-id');
+        $directProductId = 0;
+
+        if ($rawProductIdOption !== null) {
+            $trimmedProductId = trim((string) $rawProductIdOption);
+            if (
+                $trimmedProductId === ''
+                || ! preg_match('/^[1-9]\d{0,9}$/', $trimmedProductId)
+                || (int) $trimmedProductId <= 0
+                || (int) $trimmedProductId > 2147483647
+            ) {
+                $this->error("Valor inválido para --producto-id: '{$trimmedProductId}'. Debe ser un entero positivo válido.");
+
+                return self::FAILURE;
+            }
+
+            if (
+                $this->option('sweep')
+                || trim((string) $this->option('busqueda')) !== ''
+                || trim((string) $this->option('marca')) !== ''
+                || trim((string) $this->option('categoria')) !== ''
+            ) {
+                $this->error('Con --producto-id no uses --busqueda, --marca, --categoria ni --sweep.');
+
+                return self::FAILURE;
+            }
+
+            $directProductId = (int) $trimmedProductId;
+        }
+
         $user = $this->resolveUser();
         if (! $user) {
             $this->error('No se encontro usuario con cuenta de ML. Usa --user_id= o --email=');
@@ -60,20 +90,7 @@ class SyscomSyncProductsCommand extends Command
 
         $this->info("Sucursal SYSCOM detectada: {$branchCode}");
 
-        $directProductId = (int) $this->option('producto-id');
-
         if ($directProductId > 0) {
-            if (
-                $this->option('sweep')
-                || trim((string) $this->option('busqueda')) !== ''
-                || trim((string) $this->option('marca')) !== ''
-                || trim((string) $this->option('categoria')) !== ''
-            ) {
-                $this->error('Con --producto-id no uses --busqueda, --marca, --categoria ni --sweep.');
-
-                return self::FAILURE;
-            }
-
             $r = $this->importDirectProductById(
                 $syscom,
                 $token,
