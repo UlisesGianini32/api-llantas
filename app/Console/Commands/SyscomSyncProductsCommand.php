@@ -23,6 +23,7 @@ class SyscomSyncProductsCommand extends Command
                             {--max-pages=0 : Maximo de paginas (0 = todas)}
                             {--with-detail : Consulta detalle por producto}
                             {--busqueda= : Filtro busqueda (API requiere busqueda, marca o categoria)}
+                            {--producto-id= : Importa un producto directo por ID SYSCOM, incluso con stock 0}
                             {--marca= : Filtro por marca}
                             {--categoria= : Filtro por categoria SYSCOM}
                             {--sweep : Recorre SYSCOM_BUSQUEDA_SWEEP (letras ñ; evita 0-9 suelto) — más productos}
@@ -58,6 +59,40 @@ class SyscomSyncProductsCommand extends Command
         }
 
         $this->info("Sucursal SYSCOM detectada: {$branchCode}");
+
+        $directProductId = (int) $this->option('producto-id');
+
+        if ($directProductId > 0) {
+            if (
+                $this->option('sweep')
+                || trim((string) $this->option('busqueda')) !== ''
+                || trim((string) $this->option('marca')) !== ''
+                || trim((string) $this->option('categoria')) !== ''
+            ) {
+                $this->error('Con --producto-id no uses --busqueda, --marca, --categoria ni --sweep.');
+
+                return self::FAILURE;
+            }
+
+            $r = $this->importDirectProductById(
+                $syscom,
+                $token,
+                $user,
+                $branchCode,
+                $branchInput,
+                $directProductId
+            );
+
+            $this->info('Sincronizacion SYSCOM finalizada.');
+            $this->line("Operaciones update en productos: {$r['touched']}");
+            $this->line("Operaciones en cola ML: {$r['cola_ops']}");
+            $this->line("Errores no fatales: {$r['errors']}");
+
+            return $r['touched'] > 0
+                ? self::SUCCESS
+                : self::FAILURE;
+        }
+
 
         $filter = [];
         if ($b = trim((string) $this->option('busqueda'))) {
@@ -158,6 +193,116 @@ class SyscomSyncProductsCommand extends Command
         $this->line("Errores no fatales: {$errors}");
 
         return self::SUCCESS;
+    }
+
+    /**
+     * Importa una ficha directamente por producto_id de SYSCOM.
+     * Permite guardar productos agotados con stock 0.
+     *
+     * @return array{touched:int, cola_ops:int, errors:int}
+     */
+    protected function importDirectProductById(
+        SyscomApiService $syscom,
+        string $token,
+        User $user,
+        string $branchCode,
+        string $branchInput,
+        int $productoId
+    ): array {
+        try {
+            $detail = $syscom->getProduct(
+                $token,
+                $productoId,
+                $branchCode
+            );
+
+            $this->apiPause();
+        } catch (\Throwable $e) {
+            Log::warning('SYSCOM direct product import failed', [
+                'producto_id' => $productoId,
+                'error' => $e->getMessage(),
+            ]);
+
+            $this->error(
+                "No se pudo obtener el producto SYSCOM {$productoId}: "
+                .$e->getMessage()
+            );
+
+            return [
+                'touched' => 0,
+                'cola_ops' => 0,
+                'errors' => 1,
+            ];
+        }
+
+        $returnedId = (int) ($detail['producto_id'] ?? 0);
+
+        if ($returnedId !== $productoId) {
+            $this->error(
+                "SYSCOM no devolvió una ficha válida para producto_id={$productoId}."
+            );
+
+            return [
+                'touched' => 0,
+                'cola_ops' => 0,
+                'errors' => 1,
+            ];
+        }
+
+        $existing = SyscomProduct::query()
+            ->where('syscom_producto_id', $productoId)
+            ->first();
+
+        // false: una consulta directa por ID NO garantiza stock en Hermosillo.
+        $productData = $this->buildProductData(
+            $detail,
+            $detail,
+            $branchCode,
+            $branchInput,
+            $existing,
+            false
+        );
+
+        // Si no existe inventario nacional, Hermosillo necesariamente es 0.
+        if ((int) ($detail['total_existencia'] ?? 0) <= 0) {
+            $productData['stock_hermosillo'] = 0;
+        }
+
+        $product = SyscomProduct::updateOrCreate(
+            ['syscom_producto_id' => $productoId],
+            $productData
+        );
+
+        $queue = SyscomMeliQueue::query()->firstOrNew([
+            'user_id' => $user->id,
+            'syscom_producto_id' => $productoId,
+        ]);
+
+        $isNew = ! $queue->exists;
+
+        $queue->syscom_product_id = $product->id;
+        $queue->branch_code = $branchCode;
+
+        if ($isNew && ! $queue->mlm) {
+            $queue->status = 'pending_price';
+        }
+
+        $queue->save();
+
+        $this->info(sprintf(
+            'Importado directo %d — %s (stock %s: %d, total SYSCOM: %d)',
+            $productoId,
+            (string) ($product->modelo ?: $product->titulo),
+            $branchInput,
+            (int) ($product->stock_hermosillo ?? 0),
+            (int) ($product->total_existencia ?? 0)
+        ));
+
+        return [
+            'touched' => 1,
+            'cola_ops' => 1,
+            'errors' => 0,
+        ];
     }
 
     protected function apiPause(): void
@@ -432,7 +577,8 @@ class SyscomSyncProductsCommand extends Command
         array $detail,
         string $branchCode,
         string $branchNameLabel,
-        ?SyscomProduct $existing = null
+        ?SyscomProduct $existing = null,
+        bool $assumeInStockFromSearch = true
     ): array {
         $prices = SyscomProductPriceHydrator::mergeWithExistingProduct(
             SyscomPrecioExtractor::extractSyscomPrecios($item, $detail),
@@ -442,7 +588,7 @@ class SyscomSyncProductsCommand extends Command
         $imagenes = [];
         if (is_array($detail['imagenes'] ?? null)) {
             foreach ($detail['imagenes'] as $img) {
-                $url = trim((string) ($img['url'] ?? ''));
+                $url = trim((string) ($img['url'] ?? $img['imagen'] ?? ''));
                 if ($url !== '') {
                     $imagenes[] = ['url' => $url];
                 }
@@ -470,7 +616,7 @@ class SyscomSyncProductsCommand extends Command
         if ($hermosillo <= 0) {
             $hermosillo = SyscomHermosilloStock::forBranch($detailExistencia, $branchCode, $branchNameLabel);
         }
-        if ($hermosillo <= 0) {
+        if ($hermosillo <= 0 && $assumeInStockFromSearch) {
             $hermosillo = 1;
         }
 
