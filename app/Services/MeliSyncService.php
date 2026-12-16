@@ -338,16 +338,30 @@ class MeliSyncService
             'skipped_invalid_price' => 0,
         ];
 
-        // Exclusión explícita entre escritores SYSCOM (V02): si el reconciliador nuevo tiene escritura ML
-        // habilitada o el escritor legacy está deshabilitado, no competir sobre las mismas publicaciones.
-        if (
-            ! (bool) config('syscom.publications.legacy_queue_sync_enabled', true)
-            || (bool) config('syscom.publications.reconcile_apply_meli_enabled', false)
-        ) {
-            Log::info('MELI SYNC: [SYSCOM] escritor legacy omitido por exclusión explícita con reconciliador R4.5.3');
+        // Exclusión explícita entre escritores SYSCOM (V02):
+        // - Si legacy_queue_sync_enabled=false -> apagar escritor legacy globalmente.
+        // - Si reconcile_apply_meli_enabled=true SIN pilot_mlms -> cutover completo, apagar escritor legacy globalmente.
+        // - Si reconcile_apply_meli_enabled=true CON pilot_mlms -> modo piloto: omitir SOLO los MLMs del piloto
+        //   para no dejar el resto del catálogo sin sincronización.
+        $reconcileEnabled = (bool) config('syscom.publications.reconcile_apply_meli_enabled', false);
+        $pilotMlms = array_values(array_unique(array_filter(array_map(
+            static fn ($m): string => strtoupper(trim((string) $m)),
+            (array) config('syscom.publications.reconcile_pilot_mlms', []),
+        ))));
+
+        if (! (bool) config('syscom.publications.legacy_queue_sync_enabled', true)) {
+            Log::info('MELI SYNC: [SYSCOM] escritor legacy deshabilitado explícitamente (SYSCOM_LEGACY_QUEUE_SYNC_ENABLED=false)');
 
             return $stats;
         }
+
+        if ($reconcileEnabled && $pilotMlms === []) {
+            Log::info('MELI SYNC: [SYSCOM] escritor legacy omitido por cutover completo a reconciliador R4.5.3');
+
+            return $stats;
+        }
+
+        $pilotMlmSet = ($reconcileEnabled && $pilotMlms !== []) ? array_fill_keys($pilotMlms, true) : [];
 
         $pendingScope = static function ($query) use ($onlyPending): void {
             if ($onlyPending) {
@@ -431,6 +445,7 @@ class MeliSyncService
                 $chunkSize,
                 $pendingScope,
                 $forcePut,
+                $pilotMlmSet,
                 &$stats,
             ): void {
                 $queueQuery = SyscomMeliQueue::query()
@@ -458,6 +473,7 @@ class MeliSyncService
                     $publisher,
                     $pauseAtOrBelow,
                     $forcePut,
+                    $pilotMlmSet,
                     &$stats,
                     &$batchNumber,
                 ): void {
@@ -551,6 +567,11 @@ class MeliSyncService
                             }
 
                             $mlm = (string) $q->mlm;
+                            if ($pilotMlmSet !== [] && isset($pilotMlmSet[strtoupper(trim($mlm))])) {
+                                Log::info("MELI SYNC: [SYSCOM] MLM {$mlm} asignado a piloto reconciliador R4.5.3 -> omitido en escritor legacy");
+
+                                continue;
+                            }
                             $row = [
                                 'sku' => $sku,
                                 'mlm' => $mlm,

@@ -398,6 +398,36 @@ class SyscomMeliPublishService
         $sku = $this->makeSku((int) $product->syscom_producto_id);
         $priceRounded = round($price, 2);
 
+        // Respetar política de inventario compartido (split) también desde el escritor manual
+        // para que nunca sobreexponga inventario al tener múltiples publicaciones activas del mismo SKU.
+        if ($stock > 0 && strtolower(trim((string) config('syscom.publications.shared_sku_stock_policy', 'disabled'))) === 'split') {
+            $siblings = MeliPublication::query()
+                ->select(['id', 'mlm', 'status', 'sub_status'])
+                ->where('sku', $sku)
+                ->where(static function ($q): void {
+                    $q->where('is_current', true)->orWhereNull('is_current');
+                })
+                ->whereNotNull('mlm')
+                ->where('mlm', '!=', '')
+                ->get()
+                ->filter(static fn (MeliPublication $p): bool => ! MeliPublication::esEstadoRestringido($p->status, $p->sub_status))
+                ->map(static fn (MeliPublication $p): array => [
+                    'id' => (int) $p->id,
+                    'mlm' => strtoupper(trim((string) $p->mlm)),
+                    'remote_status' => strtolower(trim((string) ($p->status ?? 'active'))),
+                ])
+                ->values()
+                ->all();
+
+            $mlmUpper = strtoupper($mlm);
+            if (count($siblings) > 1) {
+                $allocated = SyscomPublicationSyncService::allocateSharedSkuStock($stock, $siblings, 'split');
+                if (array_key_exists($mlmUpper, $allocated) && $allocated[$mlmUpper] !== null) {
+                    $stock = (int) $allocated[$mlmUpper];
+                }
+            }
+        }
+
         $item = $this->meli->getItem($user, $mlm);
         $this->meli->upsertPublication($user, $sku, $item);
 

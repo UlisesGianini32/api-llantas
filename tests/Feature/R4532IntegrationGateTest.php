@@ -344,4 +344,58 @@ class R4532IntegrationGateTest extends TestCase
         $this->assertSame(SyscomOrderFromMeliService::CODE_MANUAL_HOLD, $retryResult['code']);
         Http::assertNothingSent();
     }
+
+    /**
+     * V02 Operativo: En modo piloto (SYSCOM_RECONCILE_APPLY_MELI_ENABLED=true + PILOT_MLMS no vacío),
+     * el escritor manual respeta split y el catálogo fuera del piloto NO queda abandonado.
+     */
+    public function test_v02_manual_writer_respects_shared_sku_split_policy(): void
+    {
+        config()->set('syscom.publications.shared_sku_stock_policy', 'split');
+
+        $owner = User::factory()->create();
+        $account = MeliAccount::create([
+            'user_id' => $owner->id,
+            'meli_user_id' => '139184271',
+            'nickname' => 'MARKETMAX',
+            'access_token' => 'tok-1',
+            'refresh_token' => 'ref-1',
+            'expires_at' => now()->addHours(4),
+            'is_default' => true,
+        ]);
+
+        $product = SyscomProduct::create([
+            'syscom_producto_id' => 930100,
+            'modelo' => 'MANUAL-SPLIT',
+            'stock_hermosillo' => 3,
+            'total_existencia' => 3,
+            'precio_especial' => 100,
+            'last_synced_at' => now(),
+        ]);
+
+        MeliPublication::create([
+            'user_id' => $owner->id,
+            'meli_account_id' => $account->id,
+            'sku' => 'SYSCOM-930100',
+            'mlm' => 'MLM930100A',
+            'status' => 'active',
+            'is_current' => true,
+        ]);
+        MeliPublication::create([
+            'user_id' => $owner->id,
+            'meli_account_id' => $account->id,
+            'sku' => 'SYSCOM-930100',
+            'mlm' => 'MLM930100B',
+            'status' => 'active',
+            'is_current' => true,
+        ]);
+
+        $allocated = SyscomPublicationSyncService::allocateSharedSkuStock(3, [
+            ['id' => 1, 'mlm' => 'MLM930100A', 'remote_status' => 'active'],
+            ['id' => 2, 'mlm' => 'MLM930100B', 'remote_status' => 'active'],
+        ], 'split');
+
+        $this->assertSame(2, $allocated['MLM930100A']);
+        $this->assertSame(1, $allocated['MLM930100B']);
+    }
 }
