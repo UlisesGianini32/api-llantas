@@ -447,14 +447,18 @@ class SyscomSyncStockFastCommand extends Command
 
         if ($syscomProductoId !== null && $syscomProductoId > 0 && SyscomPublicationSyncService::hasPendingColumn()) {
             $sku = strtoupper((string) config('syscom.sku_prefix', 'SYSCOM')).'-'.$syscomProductoId;
+            $pubUpdate = [
+                'syscom_sync_pending_at' => $now,
+                'updated_at' => $now,
+            ];
+            if (SyscomPublicationSyncService::hasSyncVersionColumn()) {
+                $pubUpdate['syscom_sync_version'] = DB::raw('COALESCE(syscom_sync_version, 0) + 1');
+            }
             DB::table('meli_publications')
                 ->where('sku', $sku)
                 ->whereNotNull('mlm')
                 ->where('mlm', '!=', '')
-                ->update([
-                    'syscom_sync_pending_at' => $now,
-                    'updated_at' => $now,
-                ]);
+                ->update($pubUpdate);
         }
     }
 

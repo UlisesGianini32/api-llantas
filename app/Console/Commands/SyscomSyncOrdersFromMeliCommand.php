@@ -77,6 +77,7 @@ class SyscomSyncOrdersFromMeliCommand extends Command
                 $q->whereNull('syscom_order_error')
                     ->orWhere(function ($nested): void {
                         $nested->where('syscom_order_error', 'not like', SyscomOrderFromMeliService::AMBIGUOUS_ERROR_PREFIX . '%')
+                            ->where('syscom_order_error', 'not like', SyscomOrderFromMeliService::MANUAL_HOLD_ERROR_PREFIX . '%')
                             ->where('syscom_order_error', 'not like', SyscomOrderFromMeliService::SKIP_NO_ITEMS_PREFIX . '%');
                     });
             });
@@ -86,6 +87,7 @@ class SyscomSyncOrdersFromMeliCommand extends Command
                 $q->whereNull('syscom_order_error_code')
                     ->orWhereNotIn('syscom_order_error_code', [
                         SyscomOrderFromMeliService::CODE_AMBIGUOUS,
+                        SyscomOrderFromMeliService::CODE_MANUAL_HOLD,
                         SyscomOrderFromMeliService::CODE_SKIP_NO_ITEMS,
                     ]);
             })->where(function ($q) use ($maxAutoAttempts): void {
@@ -153,9 +155,9 @@ class SyscomSyncOrdersFromMeliCommand extends Command
                 continue;
             }
 
-            if ($service->hasAmbiguousError($order)) {
+            if ($service->hasAmbiguousError($order) || $service->hasManualHold($order)) {
                 $filtered++;
-                $this->warn("HOLD ML {$order->order_id}: requiere verificación manual previa en SYSCOM");
+                $this->warn("HOLD ML {$order->order_id}: requiere verificación manual previa en SYSCOM o está en MANUAL_HOLD");
 
                 continue;
             }

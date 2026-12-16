@@ -30,12 +30,28 @@ class SyscomPublicationSyncService
         private readonly InventoryMeliStockOwnershipService $stockOwnership,
     ) {}
 
+    public static function publicationWriteLockKey(string $mlm): string
+    {
+        return 'syscom:meli:pub-write:'.strtoupper(trim($mlm));
+    }
+
     public static function hasPendingColumn(?string $connection = null): bool
     {
         $conn = $connection ?: (string) config('database.default', 'mysql');
 
         try {
             return Schema::connection($conn)->hasColumn('meli_publications', 'syscom_sync_pending_at');
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    public static function hasSyncVersionColumn(?string $connection = null): bool
+    {
+        $conn = $connection ?: (string) config('database.default', 'mysql');
+
+        try {
+            return Schema::connection($conn)->hasColumn('meli_publications', 'syscom_sync_version');
         } catch (Throwable) {
             return false;
         }
@@ -463,6 +479,7 @@ class SyscomPublicationSyncService
                 foreach ($batchPubs as $pub) {
                     $stats['evaluated']++;
                     $capturedPendingAt = $pub->syscom_sync_pending_at;
+                    $capturedSyncVersion = (int) ($pub->syscom_sync_version ?? 0);
                     $mlm = strtoupper(trim((string) $pub->mlm));
                     $sku = strtoupper(trim((string) $pub->sku));
                     $syscomProductoId = self::extractSyscomProductoIdFromSku($sku);
@@ -585,6 +602,14 @@ class SyscomPublicationSyncService
                         $flags[] = 'moderated';
                     }
 
+                    // Detectar publicación previamente moderada/restringida que volvió a estar activa en ML:
+                    // debe re-entrar en reconciliación antes de exponer o incrementar stock.
+                    $recoveredFromRestricted = MeliPublication::esEstadoRestringido($localStatus) && $remoteStatus === 'active';
+                    if ($recoveredFromRestricted) {
+                        $stats['recovered_from_restricted']++;
+                        $flags[] = 'recovered_from_restricted';
+                    }
+
                     $isFull = strtolower(trim((string) data_get($remoteItem, 'shipping.logistic_type', ''))) === 'fulfillment';
                     $isCatalog = (bool) ($remoteItem['catalog_listing'] ?? false);
                     $hasVariations = is_array($remoteItem['variations'] ?? null) && $remoteItem['variations'] !== [];
@@ -625,7 +650,7 @@ class SyscomPublicationSyncService
                     }
 
                     $needsAccountBackfill = $pub->meli_account_id === null && $matchedAccount !== null;
-                    $needsLocalReconcile = ! $sellerMismatch && ($statusDrift || $qtyDrift || $isStale || $needsAccountBackfill);
+                    $needsLocalReconcile = ! $sellerMismatch && ($statusDrift || $qtyDrift || $isStale || $needsAccountBackfill || $recoveredFromRestricted);
                     if ($needsLocalReconcile) {
                         $stats['local_reconcile_candidates']++;
                     }
@@ -644,8 +669,15 @@ class SyscomPublicationSyncService
                                 remoteSubStatus: $remoteSubStatus,
                                 verifiedAccount: $needsAccountBackfill ? $matchedAccount : null,
                                 markStockApplied: false,
+                                clearPendingVersion: $isModerated ? $capturedSyncVersion : null,
                                 clearPendingIfNotNewerThan: $isModerated ? $capturedPendingAt : false,
                             );
+                            if ($recoveredFromRestricted) {
+                                $this->markPublicationsPending([$pub], true);
+                                $pub->refresh();
+                                $capturedPendingAt = $pub->syscom_sync_pending_at;
+                                $capturedSyncVersion = (int) ($pub->syscom_sync_version ?? 0);
+                            }
                             $stats['local_updated']++;
                             $localAction = 'updated_local';
                         } else {
@@ -656,6 +688,7 @@ class SyscomPublicationSyncService
                     $evaluatedEntries[] = [
                         'pub' => $pub,
                         'captured_pending_at' => $capturedPendingAt,
+                        'captured_sync_version' => $capturedSyncVersion,
                         'mlm' => $mlm,
                         'sku' => $sku,
                         'product' => $product,
@@ -828,9 +861,9 @@ class SyscomPublicationSyncService
                     $stats['meli_skipped_noop']++;
                     $meliActionsByIdx[$idx] = 'noop';
                     // Solo limpiar pending en --apply-meli (confirmación de que el estado deseado ya coincide),
-                    // usando CAS para no borrar un cambio concurrente más nuevo.
+                    // usando CAS por versión monotónica para no borrar un cambio concurrente más nuevo.
                     if ($applyMeli) {
-                        $this->clearPendingCompareAndSwap($pub, $entry['captured_pending_at'], true);
+                        $this->clearPendingCompareAndSwap($pub, $entry['captured_sync_version'], $entry['captured_pending_at'], true);
                     }
 
                     continue;
@@ -849,6 +882,7 @@ class SyscomPublicationSyncService
                     'account' => $targetAccount,
                     'pub' => $pub,
                     'captured_pending_at' => $entry['captured_pending_at'],
+                    'captured_sync_version' => $entry['captured_sync_version'],
                     'mlm' => $mlm,
                     'payload' => $payload,
                 ];
@@ -890,6 +924,7 @@ class SyscomPublicationSyncService
                     $action = $this->applyMeliPutWithLock(
                         account: $work['account'],
                         pub: $work['pub'],
+                        capturedSyncVersion: $work['captured_sync_version'],
                         capturedPendingAt: $work['captured_pending_at'],
                         mlm: $work['mlm'],
                         payload: $work['payload'],
@@ -932,6 +967,7 @@ class SyscomPublicationSyncService
                     $meliActionsByIdx[$work['idx']] = $this->applyMeliPutWithLock(
                         account: $work['account'],
                         pub: $work['pub'],
+                        capturedSyncVersion: $work['captured_sync_version'],
                         capturedPendingAt: $work['captured_pending_at'],
                         mlm: $work['mlm'],
                         payload: $work['payload'],
@@ -993,6 +1029,7 @@ class SyscomPublicationSyncService
             'seller_mismatch' => 0,
             'owner_unmatched' => 0,
             'moderated' => 0,
+            'recovered_from_restricted' => 0,
             'active_zero_stock' => 0,
             'status_drift' => 0,
             'qty_drift' => 0,
@@ -1114,6 +1151,7 @@ class SyscomPublicationSyncService
         array $remoteSubStatus,
         ?MeliAccount $verifiedAccount,
         bool $markStockApplied,
+        ?int $clearPendingVersion,
         CarbonInterface|null|false $clearPendingIfNotNewerThan,
     ): void {
         $oldRaw = is_array($pub->raw) ? $pub->raw : [];
@@ -1151,21 +1189,23 @@ class SyscomPublicationSyncService
         $pub->forceFill($updates)->save();
 
         if ($clearPendingIfNotNewerThan !== false) {
-            $this->clearPendingCompareAndSwap($pub, $clearPendingIfNotNewerThan, false);
+            $this->clearPendingCompareAndSwap($pub, $clearPendingVersion, $clearPendingIfNotNewerThan, false);
         }
     }
 
     /**
-     * Limpia `syscom_sync_pending_at` usando Compare-And-Swap temporal para nunca borrar
-     * una marca pendiente creada posteriormente por otro proceso concurrente.
+     * Limpia `syscom_sync_pending_at` usando Compare-And-Swap por generación monotónica (`syscom_sync_version`)
+     * para garantizar seguridad incluso cuando dos actualizaciones ocurren dentro del mismo segundo.
      */
     private function clearPendingCompareAndSwap(
         MeliPublication $pub,
+        ?int $capturedSyncVersion,
         ?CarbonInterface $capturedPendingAt,
         bool $alsoMarkStockApplied,
     ): void {
         $conn = $pub->getConnectionName();
         $hasPending = self::hasPendingColumn($conn);
+        $hasVersion = self::hasSyncVersionColumn($conn);
         $hasApplied = $alsoMarkStockApplied && self::hasStockAppliedColumn($conn);
 
         if (! $hasPending && ! $hasApplied) {
@@ -1184,15 +1224,22 @@ class SyscomPublicationSyncService
             }
 
             $q = DB::connection($conn)->table('meli_publications')->where('id', $pub->id);
+            if ($hasVersion && $capturedSyncVersion !== null) {
+                $q->whereRaw('COALESCE(syscom_sync_version, 0) = ?', [$capturedSyncVersion]);
+            }
             if ($capturedPendingAt === null) {
                 $q->whereNull('syscom_sync_pending_at');
             } else {
-                $q->where('syscom_sync_pending_at', '<=', $capturedPendingAt);
+                $q->where(static function ($nested) use ($capturedPendingAt): void {
+                    $nested->whereNull('syscom_sync_pending_at')
+                        ->orWhere('syscom_sync_pending_at', '<=', $capturedPendingAt);
+                });
             }
             $affected = $q->update($update);
 
             if ($affected === 0 && $hasApplied) {
-                // Hubo una marca pendiente más reciente: conservar `syscom_sync_pending_at` y solo registrar `syscom_stock_applied_at`.
+                // Hubo una generación pendiente más reciente (incluso en el mismo segundo):
+                // conservar `syscom_sync_pending_at` y solo registrar `syscom_stock_applied_at`.
                 DB::connection($conn)->table('meli_publications')
                     ->where('id', $pub->id)
                     ->update(['syscom_stock_applied_at' => $now]);
@@ -1291,6 +1338,7 @@ class SyscomPublicationSyncService
     private function applyMeliPutWithLock(
         MeliAccount $account,
         MeliPublication $pub,
+        int $capturedSyncVersion,
         ?CarbonInterface $capturedPendingAt,
         string $mlm,
         array $payload,
@@ -1300,7 +1348,7 @@ class SyscomPublicationSyncService
         array &$stats,
         array &$issues,
     ): string {
-        $lock = Cache::lock(sprintf('syscom:meli:pub:%d:%s', $account->id, $mlm), 60);
+        $lock = Cache::lock(self::publicationWriteLockKey($mlm), 60);
         if (! $lock->get()) {
             return 'skipped_locked';
         }
@@ -1336,10 +1384,11 @@ class SyscomPublicationSyncService
                     remoteSubStatus: $newSubStatus,
                     verifiedAccount: $pub->meli_account_id === null ? $account : null,
                     markStockApplied: true,
+                    clearPendingVersion: $capturedSyncVersion,
                     clearPendingIfNotNewerThan: $capturedPendingAt,
                 );
             } else {
-                $this->clearPendingCompareAndSwap($pub, $capturedPendingAt, true);
+                $this->clearPendingCompareAndSwap($pub, $capturedSyncVersion, $capturedPendingAt, true);
             }
 
             DB::table('syscom_meli_queues')
@@ -1402,12 +1451,17 @@ class SyscomPublicationSyncService
         }
 
         $ids = array_map(static fn (MeliPublication $p): int => (int) $p->id, $pubs);
+        $update = [
+            'syscom_sync_pending_at' => now(),
+            'updated_at' => now(),
+        ];
+        if (self::hasSyncVersionColumn()) {
+            $update['syscom_sync_version'] = DB::raw('COALESCE(syscom_sync_version, 0) + 1');
+        }
+
         DB::table('meli_publications')
             ->whereIn('id', $ids)
-            ->update([
-                'syscom_sync_pending_at' => now(),
-                'updated_at' => now(),
-            ]);
+            ->update($update);
     }
 
     private function modeLabel(bool $applyLocal, bool $applyMeli): string

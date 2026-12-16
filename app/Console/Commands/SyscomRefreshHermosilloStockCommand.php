@@ -190,14 +190,18 @@ class SyscomRefreshHermosilloStockCommand extends Command
 
                         if (SyscomPublicationSyncService::hasPendingColumn()) {
                             $sku = strtoupper((string) config('syscom.sku_prefix', 'SYSCOM')).'-'.((int) $p->syscom_producto_id);
+                            $pubUpdate = [
+                                'syscom_sync_pending_at' => $nowTs,
+                                'updated_at' => $nowTs,
+                            ];
+                            if (SyscomPublicationSyncService::hasSyncVersionColumn()) {
+                                $pubUpdate['syscom_sync_version'] = DB::raw('COALESCE(syscom_sync_version, 0) + 1');
+                            }
                             DB::table('meli_publications')
                                 ->where('sku', $sku)
                                 ->whereNotNull('mlm')
                                 ->where('mlm', '!=', '')
-                                ->update([
-                                    'syscom_sync_pending_at' => $nowTs,
-                                    'updated_at' => $nowTs,
-                                ]);
+                                ->update($pubUpdate);
                         }
                     }
                 });

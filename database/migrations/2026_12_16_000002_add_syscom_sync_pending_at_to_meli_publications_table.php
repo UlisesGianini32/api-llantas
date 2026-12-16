@@ -16,10 +16,16 @@ return new class extends Migration
                     ->index('meli_pub_syscom_sync_pending_idx');
             }
 
+            if (! Schema::hasColumn('meli_publications', 'syscom_sync_version')) {
+                $table->unsignedBigInteger('syscom_sync_version')
+                    ->default(0)
+                    ->after('syscom_sync_pending_at');
+            }
+
             if (! Schema::hasColumn('meli_publications', 'syscom_stock_applied_at')) {
                 $table->timestamp('syscom_stock_applied_at')
                     ->nullable()
-                    ->after('syscom_sync_pending_at');
+                    ->after('syscom_sync_version');
             }
         });
     }
@@ -29,6 +35,10 @@ return new class extends Migration
         Schema::table('meli_publications', function (Blueprint $table) {
             if (Schema::hasColumn('meli_publications', 'syscom_stock_applied_at')) {
                 $table->dropColumn('syscom_stock_applied_at');
+            }
+
+            if (Schema::hasColumn('meli_publications', 'syscom_sync_version')) {
+                $table->dropColumn('syscom_sync_version');
             }
 
             if (Schema::hasColumn('meli_publications', 'syscom_sync_pending_at')) {

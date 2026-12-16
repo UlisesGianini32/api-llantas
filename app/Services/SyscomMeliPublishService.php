@@ -6,7 +6,9 @@ use App\Models\MeliPublication;
 use App\Models\SyscomMeliQueue;
 use App\Models\SyscomProduct;
 use App\Models\User;
+use App\Services\Syscom\SyscomPublicationSyncService;
 use App\Support\SyscomHermosilloStock;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 
@@ -362,6 +364,29 @@ class SyscomMeliPublishService
         if ($mlm === '') {
             throw new \RuntimeException('Sin MLM; no se puede sincronizar con Mercado Libre.');
         }
+
+        $lock = Cache::lock(SyscomPublicationSyncService::publicationWriteLockKey($mlm), 60);
+        if (! $lock->get()) {
+            throw new \RuntimeException("La publicación {$mlm} está siendo sincronizada por otro proceso; intenta nuevamente en unos segundos.");
+        }
+
+        try {
+            return $this->syncPublishedItemFromProductLocked($user, $product, $mlm, $priceScope, $queue);
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * @return array{mlm: string, price: float, stock: int, sku: string}
+     */
+    private function syncPublishedItemFromProductLocked(
+        User $user,
+        SyscomProduct $product,
+        string $mlm,
+        ?string $priceScope = null,
+        ?SyscomMeliQueue $queue = null
+    ): array {
 
         $scope = (string) ($priceScope ?? $queue?->price_scope ?? 'llanta');
         $price = $this->pricing->priceFor($product, $scope, $queue);

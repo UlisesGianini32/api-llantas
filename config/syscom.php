@@ -592,6 +592,7 @@ return [
         'stale_sync_days' => max(1, (int) env('SYSCOM_PUBLICATIONS_STALE_DAYS', 7)),
         'max_stock_age_hours' => max(1, (int) env('SYSCOM_PUBLICATIONS_MAX_STOCK_AGE_HOURS', 24)),
         'reconcile_apply_meli_enabled' => filter_var(env('SYSCOM_RECONCILE_APPLY_MELI_ENABLED', false), FILTER_VALIDATE_BOOL),
+        'legacy_queue_sync_enabled' => filter_var(env('SYSCOM_LEGACY_QUEUE_SYNC_ENABLED', true), FILTER_VALIDATE_BOOL),
         'reconcile_pilot_mlms' => array_values(array_filter(array_map(
             static fn (string $m): string => strtoupper(trim($m)),
             explode(',', (string) env('SYSCOM_RECONCILE_PILOT_MLMS', ''))

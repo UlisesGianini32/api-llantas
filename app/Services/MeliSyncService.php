@@ -8,11 +8,13 @@ use App\Models\ProductoCompuesto;
 use App\Models\SyscomMeliQueue;
 use App\Models\SyscomProduct;
 use App\Models\User;
+use App\Services\Syscom\SyscomPublicationSyncService;
 use Carbon\Carbon;
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\TransferException;
 use GuzzleHttp\Pool;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -336,6 +338,17 @@ class MeliSyncService
             'skipped_invalid_price' => 0,
         ];
 
+        // Exclusión explícita entre escritores SYSCOM (V02): si el reconciliador nuevo tiene escritura ML
+        // habilitada o el escritor legacy está deshabilitado, no competir sobre las mismas publicaciones.
+        if (
+            ! (bool) config('syscom.publications.legacy_queue_sync_enabled', true)
+            || (bool) config('syscom.publications.reconcile_apply_meli_enabled', false)
+        ) {
+            Log::info('MELI SYNC: [SYSCOM] escritor legacy omitido por exclusión explícita con reconciliador R4.5.3');
+
+            return $stats;
+        }
+
         $pendingScope = static function ($query) use ($onlyPending): void {
             if ($onlyPending) {
                 $query->where(function ($q): void {
@@ -573,7 +586,29 @@ class MeliSyncService
 
                     $stats['evaluated'] += count($rows);
 
-                    $batchResult = $this->applyItemUpdatesConcurrent($rows, $pubsByMlm, $forcePut);
+                    // Adquirir lock compartido por MLM (V02) para evitar carreras contra otros escritores SYSCOM.
+                    $acquiredLocks = [];
+                    $unlockedRows = [];
+                    foreach ($rows as $row) {
+                        $mlmKey = (string) $row['mlm'];
+                        $lock = Cache::lock(SyscomPublicationSyncService::publicationWriteLockKey($mlmKey), 60);
+                        if ($lock->get()) {
+                            $acquiredLocks[$mlmKey] = $lock;
+                            $unlockedRows[] = $row;
+                        } else {
+                            $rowBuildFailedMlms[] = $mlmKey;
+                            $stats['failed']++;
+                            Log::info('MELI SYNC: [SYSCOM] publicación bloqueada por otro escritor concurrente', ['mlm' => $mlmKey]);
+                        }
+                    }
+
+                    try {
+                        $batchResult = $this->applyItemUpdatesConcurrent($unlockedRows, $pubsByMlm, $forcePut);
+                    } finally {
+                        foreach ($acquiredLocks as $lock) {
+                            $lock->release();
+                        }
+                    }
                     $confirmedMlms = $batchResult['confirmed_mlms'];
                     $failedMlms = array_values(array_unique(array_merge(
                         $rowBuildFailedMlms,

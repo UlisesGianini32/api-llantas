@@ -32,6 +32,7 @@ class MeliPublication extends Model
         'permalink',
         'last_sync_at',
         'syscom_sync_pending_at',
+        'syscom_sync_version',
         'syscom_stock_applied_at',
         'raw',
     ];
@@ -42,6 +43,7 @@ class MeliPublication extends Model
         'pictures' => 'array',
         'last_sync_at' => 'datetime',
         'syscom_sync_pending_at' => 'datetime',
+        'syscom_sync_version' => 'integer',
         'syscom_stock_applied_at' => 'datetime',
         'is_current' => 'boolean',
     ];

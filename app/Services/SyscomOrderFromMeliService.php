@@ -32,6 +32,8 @@ class SyscomOrderFromMeliService
 
     public const SKIP_NO_ITEMS_PREFIX = 'SKIP_NO_SYSCOM_ITEMS:';
 
+    public const MANUAL_HOLD_ERROR_PREFIX = 'MANUAL_HOLD:';
+
     public const CODE_AMBIGUOUS = 'AMBIGUOUS_MANUAL_VERIFY';
 
     public const CODE_OUT_OF_STOCK = 'SYSCOM_OUT_OF_STOCK';
@@ -43,6 +45,8 @@ class SyscomOrderFromMeliService
     public const CODE_PAYLOAD_ERROR = 'SYSCOM_PAYLOAD_ERROR';
 
     public const CODE_SKIP_NO_ITEMS = 'SKIP_NO_SYSCOM_ITEMS';
+
+    public const CODE_MANUAL_HOLD = 'MANUAL_HOLD';
 
     private const MAX_ATTEMPT_HISTORY = 20;
 
@@ -67,6 +71,48 @@ class SyscomOrderFromMeliService
         return str_starts_with(trim((string) ($order->syscom_order_error ?? '')), self::OUT_OF_STOCK_ERROR_PREFIX);
     }
 
+    public function hasManualHold(MeliOrder $order): bool
+    {
+        if (trim((string) ($order->syscom_order_error_code ?? '')) === self::CODE_MANUAL_HOLD) {
+            return true;
+        }
+
+        return str_starts_with(trim((string) ($order->syscom_order_error ?? '')), self::MANUAL_HOLD_ERROR_PREFIX);
+    }
+
+    /**
+     * Aplica un bloqueo manual explícito (MANUAL_HOLD) sin falsificar contadores de intentos
+     * y preservando `syscom_order_raw` y el historial real de intentos.
+     */
+    public function applyManualHold(MeliOrder $order, string $reason, ?int $actingUserId = null): void
+    {
+        $now = now();
+        $cleanReason = trim($reason) !== '' ? trim($reason) : 'Retención manual operativa.';
+        $order->syscom_order_error = self::MANUAL_HOLD_ERROR_PREFIX.' '.$cleanReason;
+        if ($this->hasReliabilityColumns($order)) {
+            $order->syscom_order_error_code = self::CODE_MANUAL_HOLD;
+            $order->syscom_order_next_retry_at = null;
+            $history = is_array($order->syscom_order_attempts) ? $order->syscom_order_attempts : [];
+            $history[] = [
+                'attempt' => (int) ($order->syscom_order_attempt_count ?? 0),
+                'at' => $now->toIso8601String(),
+                'trigger' => 'manual_hold',
+                'outcome' => 'manual_hold',
+                'error_code' => self::CODE_MANUAL_HOLD,
+                'http_status' => null,
+                'folio' => null,
+                'acting_user_id' => $actingUserId,
+                'message' => mb_substr($cleanReason, 0, 600),
+                'raw' => null,
+            ];
+            if (count($history) > self::MAX_ATTEMPT_HISTORY) {
+                $history = array_slice($history, -self::MAX_ATTEMPT_HISTORY);
+            }
+            $order->syscom_order_attempts = $history;
+        }
+        $order->save();
+    }
+
     public function hasConfirmedPurchase(MeliOrder $order): bool
     {
         if (trim((string) ($order->syscom_order_folio ?? '')) !== '') {
@@ -84,7 +130,7 @@ class SyscomOrderFromMeliService
             return false;
         }
 
-        if ($this->hasAmbiguousError($order)) {
+        if ($this->hasAmbiguousError($order) || $this->hasManualHold($order)) {
             return false;
         }
 
@@ -114,7 +160,7 @@ class SyscomOrderFromMeliService
             return false;
         }
 
-        if ($this->hasAmbiguousError($order)) {
+        if ($this->hasAmbiguousError($order) || $this->hasManualHold($order)) {
             return false;
         }
 
@@ -946,10 +992,11 @@ class SyscomOrderFromMeliService
             return;
         }
 
-        if ($this->hasAmbiguousError($order)) {
-            Log::warning('ML->SYSCOM: orden bloqueada por respuesta ambigua previa; requiere verificación manual antes de reintentar', [
+        if ($this->hasAmbiguousError($order) || $this->hasManualHold($order)) {
+            Log::warning('ML->SYSCOM: orden bloqueada por verificación manual o retención explícita', [
                 'meli_order_id' => $orderIdKey,
                 'meli_account_id' => $order->meli_account_id,
+                'manual_hold' => $this->hasManualHold($order),
             ]);
 
             return;
@@ -1018,7 +1065,7 @@ class SyscomOrderFromMeliService
                 return;
             }
 
-            if ($this->hasAmbiguousError($order)) {
+            if ($this->hasAmbiguousError($order) || $this->hasManualHold($order)) {
                 return;
             }
 
@@ -1237,6 +1284,16 @@ class SyscomOrderFromMeliService
                     'http_status' => 409,
                     'code' => self::CODE_AMBIGUOUS,
                     'message' => 'La orden está protegida por AMBIGUOUS_MANUAL_VERIFY. Verifica primero en el portal SYSCOM si existe ML-'.$fresh->order_id.' antes de asignar folio manualmente.',
+                    'raw' => $fresh->syscom_order_raw,
+                ];
+            }
+
+            if ($this->hasManualHold($fresh)) {
+                return [
+                    'ok' => false,
+                    'http_status' => 409,
+                    'code' => self::CODE_MANUAL_HOLD,
+                    'message' => 'La orden está en retención manual explícita (MANUAL_HOLD). Confirma disponibilidad y libera la retención antes de reintentar.',
                     'raw' => $fresh->syscom_order_raw,
                 ];
             }
