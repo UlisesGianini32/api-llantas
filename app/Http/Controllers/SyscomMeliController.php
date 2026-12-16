@@ -48,6 +48,10 @@ class SyscomMeliController extends Controller
                 $w->where('titulo', 'like', "%{$q}%")
                     ->orWhere('modelo', 'like', "%{$q}%")
                     ->orWhere('marca', 'like', "%{$q}%");
+
+                if (ctype_digit($q)) {
+                    $w->orWhere('syscom_producto_id', (int) $q);
+                }
             });
         }
 
@@ -947,13 +951,20 @@ class SyscomMeliController extends Controller
         $maxPages = (int) config('syscom.on_demand_import_max_pages', 50);
 
         try {
-            $exit = Artisan::call('syscom:sync-products', [
+            $args = [
                 '--user_id' => (string) $user->id,
-                '--busqueda' => $q,
                 '--with-detail' => true,
                 '--max-pages' => (string) $maxPages,
                 '--no-progress' => true,
-            ]);
+            ];
+
+            if (ctype_digit($q)) {
+                $args['--producto-id'] = $q;
+            } else {
+                $args['--busqueda'] = $q;
+            }
+
+            $exit = Artisan::call('syscom:sync-products', $args);
         } catch (\Throwable $e) {
             Log::error('syscom.meli.import_search failed', ['q' => $q, 'err' => $e->getMessage()]);
 
@@ -965,12 +976,18 @@ class SyscomMeliController extends Controller
             return back()->with('error', $output !== '' ? $output : 'Importación SYSCOM falló.');
         }
 
-        $imported = SyscomProduct::query()
-            ->where(function ($w) use ($q) {
-                $w->where('modelo', 'like', "%{$q}%")
-                    ->orWhere('titulo', 'like', "%{$q}%");
-            })
-            ->count();
+        if (ctype_digit($q)) {
+            $imported = SyscomProduct::query()
+                ->where('syscom_producto_id', (int) $q)
+                ->count();
+        } else {
+            $imported = SyscomProduct::query()
+                ->where(function ($w) use ($q) {
+                    $w->where('modelo', 'like', "%{$q}%")
+                        ->orWhere('titulo', 'like', "%{$q}%");
+                })
+                ->count();
+        }
 
         $params = ['q' => $q];
         if (! empty($validated['cola'])) {
