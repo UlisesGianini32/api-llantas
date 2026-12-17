@@ -65,7 +65,7 @@ class LlantasMeliSyncCommand extends Command
         }
 
         $modeLabel = $apply ? 'APPLY' : 'DRY-RUN';
-        $this->info(sprintf('llantas:meli-sync [%s]', $modeLabel));
+        $this->info(sprintf('llantas:meli-sync [%s | outcome=%s]', $modeLabel, (string) ($result['outcome'] ?? 'success')));
 
         if (! empty($result['stopped_reason'])) {
             $this->warn('Corrida parcial detenida por: '.$result['stopped_reason']);
@@ -90,6 +90,7 @@ class LlantasMeliSyncCommand extends Command
                 ['Stock protegido (FULL)', $stats['full_stock_protected']],
                 ['Stock protegido (multialmacén)', $stats['multi_warehouse_protected']],
                 ['Stock protegido (Inventory ownership)', $stats['inventory_owned_stock_protected']],
+                ['Fallbacks endpoint obsoleto', $stats['deprecated_endpoint_fallbacks'] ?? 0],
                 ['HTTP 429 (rate limit)', $stats['rate_limited']],
                 ['Errores auth (401/403)', $stats['auth_errors']],
                 ['Errores servidor (5xx)', $stats['server_errors']],
@@ -117,11 +118,12 @@ class LlantasMeliSyncCommand extends Command
             $this->warn(sprintf('Hallazgos (%d muestra):', count($result['issues'])));
             foreach (array_slice($result['issues'], 0, 15) as $issue) {
                 $this->line(sprintf(
-                    '  [%s] account=%s mlm=%s sku=%s -> %s',
+                    '  [%s] account=%s mlm=%s sku=%s endpoint=%s -> %s',
                     (string) $issue['type'],
                     (string) $issue['account_id'],
                     (string) ($issue['mlm'] ?? '-'),
                     (string) ($issue['sku'] ?? '-'),
+                    (string) ($issue['endpoint'] ?? '-'),
                     (string) $issue['message'],
                 ));
             }

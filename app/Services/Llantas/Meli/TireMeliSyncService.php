@@ -24,10 +24,15 @@ class TireMeliSyncService
 
     public const LOCK_KEY = 'llantas:meli:sync:lock';
 
+    private readonly TireMeliItemReader $itemReader;
+
     public function __construct(
         private readonly MeliAccountApiClient $api,
         private readonly TireMeliCatalogService $catalog,
-    ) {}
+        ?TireMeliItemReader $itemReader = null,
+    ) {
+        $this->itemReader = $itemReader ?? new TireMeliItemReader($this->api);
+    }
 
     public static function publicationLockKey(int $accountId, string $mlm): string
     {
@@ -94,8 +99,11 @@ class TireMeliSyncService
         if ($resetCheckpoint && ! $apply && ! $confirmReset) {
             return [
                 'ok' => false,
+                'outcome' => 'invalid_options',
                 'locked' => false,
                 'apply' => false,
+                'stopped_reason' => null,
+                'partial_run' => false,
                 'message' => 'En modo dry-run no se reinician checkpoints operativos. Use --apply o --confirm-reset-checkpoint para confirmar explícitamente.',
                 'stats' => $this->emptyStats(),
                 'actions' => [],
@@ -107,8 +115,11 @@ class TireMeliSyncService
         if (! $lock->get()) {
             return [
                 'ok' => false,
+                'outcome' => 'locked',
                 'locked' => true,
                 'apply' => $apply,
+                'stopped_reason' => null,
+                'partial_run' => false,
                 'message' => 'Ya existe una ejecución activa de llantas:meli-sync.',
                 'stats' => $this->emptyStats(),
                 'actions' => [],
@@ -127,8 +138,11 @@ class TireMeliSyncService
             if ($accounts->isEmpty()) {
                 return [
                     'ok' => false,
+                    'outcome' => 'invalid_options',
                     'locked' => false,
                     'apply' => $apply,
+                    'stopped_reason' => null,
+                    'partial_run' => false,
                     'message' => 'No se encontraron cuentas de Mercado Libre con credenciales activas.',
                     'stats' => $stats,
                     'actions' => [],
@@ -148,10 +162,12 @@ class TireMeliSyncService
             if ($tireSkus === []) {
                 return [
                     'ok' => true,
+                    'outcome' => 'no_matches',
                     'locked' => false,
                     'apply' => $apply,
                     'stopped_reason' => null,
                     'partial_run' => false,
+                    'message' => null,
                     'stats' => $stats,
                     'actions' => [],
                     'issues' => [],
@@ -171,6 +187,7 @@ class TireMeliSyncService
                 'evaluated' => 0,
                 'max_items' => $maxItems,
                 'stopped_reason' => null,
+                'critical_failure_kind' => null,
             ];
 
             // Estado independiente por cuenta para round-robin justo (evita inanición de cuenta secundaria).
@@ -306,23 +323,36 @@ class TireMeliSyncService
                                 $entryBatch,
                             )));
 
-                            $remoteByMlm = $this->fetchFreshRemoteItems($account, $mlms, $maxAttempts, $budget, $stats, $issues, $accountStates[$accId]);
-                            if ($accountStates[$accId]['blocked'] || $budget['stopped_reason'] !== null) {
-                                // Error global/auth/429/budget/conexión en GET: NO marcar como resuelto ningún pendiente del batch.
-                                $stoppedMidChunk = true;
-                                break;
-                            }
+                            $fetch = $this->fetchFreshRemoteItems($account, $mlms, $apply, $maxAttempts, $budget, $stats, $issues, $accountStates[$accId]);
+                            $remoteByMlm = $fetch['items'];
+                            $definitiveErrorSet = array_flip($fetch['definitive_error_ids']);
+                            $unprocessedSet = array_flip($fetch['unprocessed_ids']);
 
-                            if ($remoteByMlm === [] && $mlms !== []) {
-                                // Error transitorio en GET (p.ej. 5xx/conexión): conservar pendientes sin avanzar sobre ellos.
+                            if ($remoteByMlm === [] && $definitiveErrorSet === [] && ($accountStates[$accId]['blocked'] || $budget['stopped_reason'] !== null || $fetch['failure_kind'] !== null)) {
+                                // Error global/auth/429/budget/transitorio en GET sin ningún ítem resuelto: NO avanzar cursor.
                                 $stoppedMidChunk = true;
                                 break;
                             }
 
                             foreach ($entryBatch as $entry) {
-                                if ($this->budgetExhausted($budget) || $accountStates[$accId]['blocked']) {
+                                /** @var MeliPublication $pub */
+                                $pub = $entry['publication'];
+                                $pubId = (int) $pub->id;
+                                $entity = $entry['entity'];
+                                $mlm = strtoupper(trim((string) $pub->mlm));
+
+                                if (isset($unprocessedSet[$mlm])) {
+                                    // Ítem no consultado por 429/auth/5xx/presupuesto: detener aquí sin avanzar cursor.
                                     $stoppedMidChunk = true;
                                     break 2;
+                                }
+
+                                if ($this->budgetExhausted($budget) || $accountStates[$accId]['blocked']) {
+                                    // Si el ítem ya fue leído en memoria (GET exitoso), evaluar si solo falta dry-run o si el budget ya se agotó antes de PUT.
+                                    if (! isset($remoteByMlm[$mlm]) && ! isset($definitiveErrorSet[$mlm])) {
+                                        $stoppedMidChunk = true;
+                                        break 2;
+                                    }
                                 }
 
                                 if ($budget['max_items'] > 0 && $budget['evaluated'] >= $budget['max_items']) {
@@ -331,22 +361,24 @@ class TireMeliSyncService
                                     break 2;
                                 }
 
-                                /** @var MeliPublication $pub */
-                                $pub = $entry['publication'];
-                                $pubId = (int) $pub->id;
-                                $entity = $entry['entity'];
-                                $mlm = strtoupper(trim((string) $pub->mlm));
-
-                                $budget['evaluated']++;
-                                $stats['evaluated']++;
-
-                                $remoteItem = $remoteByMlm[$mlm] ?? null;
-                                if (! is_array($remoteItem)) {
-                                    $stats['errors']++;
-                                    $this->recordIssue($issues, 'remote_fetch_missing', $account, $mlm, $entity['sku'], 'No se obtuvo detalle remoto actualizado para el ítem.');
+                                if (isset($definitiveErrorSet[$mlm])) {
+                                    // Error definitivo (404/400): avanzar sobre este ítem para evitar bucle infinito.
+                                    $budget['evaluated']++;
+                                    $stats['evaluated']++;
                                     $resolvedInChunk[$pubId] = true;
                                     continue;
                                 }
+
+                                $remoteItem = $remoteByMlm[$mlm] ?? null;
+                                if (! is_array($remoteItem)) {
+                                    // Sin detalle remoto y sin error definitivo -> conservar pendiente y pausar esta cuenta en la corrida actual.
+                                    $accountStates[$accId]['blocked'] = true;
+                                    $stoppedMidChunk = true;
+                                    break 2;
+                                }
+
+                                $budget['evaluated']++;
+                                $stats['evaluated']++;
 
                                 $shouldMarkResolved = $this->evaluateAndSyncItem(
                                     $account,
@@ -368,6 +400,11 @@ class TireMeliSyncService
                                     $stoppedMidChunk = true;
                                     break 2;
                                 }
+                            }
+
+                            if ($fetch['failure_kind'] !== null || $accountStates[$accId]['blocked'] || $budget['stopped_reason'] !== null) {
+                                $stoppedMidChunk = true;
+                                break;
                             }
                         }
                     }
@@ -418,19 +455,25 @@ class TireMeliSyncService
             $stats['oauth_refreshes'] = $budget['oauth_refreshes'];
             $stats['elapsed_seconds'] = round(microtime(true) - $startedAt, 2);
 
+            $resolution = $this->resolveRunOutcome($budget, $stats);
+
             Log::info('LLANTAS MELI SYNC: resumen', [
                 'apply' => $apply,
                 'only_changed' => $onlyChanged,
-                'stopped_reason' => $budget['stopped_reason'],
+                'ok' => $resolution['ok'],
+                'outcome' => $resolution['outcome'],
+                'stopped_reason' => $resolution['stopped_reason'],
                 'stats' => $stats,
             ]);
 
             return [
-                'ok' => true,
+                'ok' => $resolution['ok'],
+                'outcome' => $resolution['outcome'],
                 'locked' => false,
                 'apply' => $apply,
-                'stopped_reason' => $budget['stopped_reason'],
-                'partial_run' => $budget['stopped_reason'] !== null,
+                'stopped_reason' => $resolution['stopped_reason'],
+                'partial_run' => $resolution['partial_run'],
+                'message' => $resolution['message'],
                 'stats' => $stats,
                 'actions' => $actions,
                 'issues' => $issues,
@@ -719,7 +762,7 @@ class TireMeliSyncService
                 return false;
             }
 
-            $this->handleApiException($e, $account, $mlm, $sku, $budget, $stats, $issues, $accountState);
+            $this->handleApiException($e, $account, $mlm, $sku, $budget, $stats, $issues, $accountState, '/items/'.rawurlencode($mlm));
 
             // Marcar retry_pending para errores transitorios (429 / 5xx) sin perder evidencia.
             if ($e->httpStatus() === 429 || $e->httpStatus() >= 500 || $e->httpStatus() === 0) {
@@ -808,63 +851,59 @@ class TireMeliSyncService
     }
 
     /**
+     * Lee estado remoto fresco mediante TireMeliItemReader (GET /items/{MLM} o multiget con fallback controlado).
+     *
      * @param  list<string>  $mlms
      * @param  array<string, mixed>  $budget
      * @param  array<string, int|float>  $stats
      * @param  list<array<string, mixed>>  $issues
      * @param  array<string, mixed>  $accountState
-     * @return array<string, array<string, mixed>>
+     * @return array{
+     *     items: array<string, array<string, mixed>>,
+     *     resolved_ids: list<string>,
+     *     unprocessed_ids: list<string>,
+     *     definitive_error_ids: list<string>,
+     *     used_individual_read: bool,
+     *     deprecated_fallback_triggered: bool,
+     *     failure_kind: ?string,
+     *     account_blocked: bool
+     * }
      */
     private function fetchFreshRemoteItems(
         MeliAccount $account,
         array $mlms,
+        bool $apply,
         int $maxAttempts,
         array &$budget,
         array &$stats,
         array &$issues,
         array &$accountState,
     ): array {
-        if ($mlms === []) {
-            return [];
+        $result = $this->itemReader->fetchItems(
+            $account,
+            $mlms,
+            $maxAttempts,
+            $apply,
+            function (string $path, array $query, int $attempts) use ($account, &$budget) {
+                return $this->requestWithBudget($account, 'get', $path, $query, $attempts, $budget);
+            },
+            function () use (&$budget): bool {
+                return $this->budgetExhausted($budget);
+            },
+            $budget,
+            $stats,
+            $issues,
+        );
+
+        if ($result['account_blocked'] || $result['failure_kind'] === 'transient_error') {
+            $accountState['blocked'] = true;
         }
 
-        try {
-            $response = $this->requestWithBudget(
-                $account,
-                'get',
-                '/items',
-                ['ids' => implode(',', $mlms)],
-                $maxAttempts,
-                $budget,
-            );
-        } catch (MeliApiRequestException $e) {
-            if (in_array($budget['stopped_reason'], ['max_requests_reached', 'max_seconds_reached', 'memory_limit_reached'], true)) {
-                return [];
-            }
-
-            $this->handleApiException($e, $account, implode(',', $mlms), null, $budget, $stats, $issues, $accountState);
-
-            return [];
+        if ($result['failure_kind'] !== null && in_array($result['failure_kind'], ['auth_error', 'deprecated_endpoint', 'transient_error'], true)) {
+            $budget['critical_failure_kind'] ??= $result['failure_kind'];
         }
 
-        $entries = $response->json();
-        if (! is_array($entries)) {
-            $stats['errors']++;
-
-            return [];
-        }
-
-        $items = [];
-        foreach ($entries as $entry) {
-            $code = (int) ($entry['code'] ?? 0);
-            $body = $entry['body'] ?? null;
-            if ($code === 200 && is_array($body) && ! empty($body['id'])) {
-                $id = strtoupper(trim((string) $body['id']));
-                $items[$id] = $body;
-            }
-        }
-
-        return $items;
+        return $result;
     }
 
     /**
@@ -937,12 +976,14 @@ class TireMeliSyncService
                 return false;
             }
             $stats['auth_errors']++;
-            $this->recordIssue($issues, 'auth_error', $account, null, null, $this->api->sanitizeMessage($e->getMessage()));
+            $budget['critical_failure_kind'] ??= 'auth_error';
+            $this->recordIssue($issues, 'auth_error', $account, null, null, $this->api->sanitizeMessage($e->getMessage()), '/oauth/token', $e->httpStatus());
 
             return false;
         } catch (Throwable $e) {
             $stats['auth_errors']++;
-            $this->recordIssue($issues, 'auth_error', $account, null, null, $this->api->sanitizeMessage($e->getMessage()));
+            $budget['critical_failure_kind'] ??= 'auth_error';
+            $this->recordIssue($issues, 'auth_error', $account, null, null, $this->api->sanitizeMessage($e->getMessage()), '/oauth/token');
 
             return false;
         }
@@ -1143,13 +1184,24 @@ class TireMeliSyncService
         array &$stats,
         array &$issues,
         array &$accountState,
+        ?string $endpoint = null,
     ): void {
         $httpStatus = $e->httpStatus();
+        $msg = $this->api->sanitizeMessage($e->getMessage());
 
         if ($httpStatus === 429) {
             $stats['rate_limited']++;
             $budget['stopped_reason'] = 'rate_limited_429';
-            $this->recordIssue($issues, 'http_429', $account, $mlm, $sku, $e->getMessage());
+            $this->recordIssue($issues, 'http_429', $account, $mlm, $sku, $msg, $endpoint, 429);
+
+            return;
+        }
+
+        if ($e->isDeprecatedResourceError()) {
+            $stats['deprecated_endpoint_fallbacks']++;
+            $accountState['blocked'] = true;
+            $budget['critical_failure_kind'] ??= 'deprecated_endpoint';
+            $this->recordIssue($issues, 'deprecated_endpoint', $account, $mlm, $sku, $msg, $endpoint, 403);
 
             return;
         }
@@ -1157,20 +1209,100 @@ class TireMeliSyncService
         if (in_array($httpStatus, [401, 403], true)) {
             $stats['auth_errors']++;
             $accountState['blocked'] = true;
-            $this->recordIssue($issues, "http_{$httpStatus}", $account, $mlm, $sku, $e->getMessage());
+            $budget['critical_failure_kind'] ??= 'auth_error';
+            $this->recordIssue($issues, "http_{$httpStatus}", $account, $mlm, $sku, $msg, $endpoint, $httpStatus);
 
             return;
         }
 
         if ($httpStatus >= 500 || $httpStatus === 0) {
             $stats['server_errors']++;
-            $this->recordIssue($issues, "http_{$httpStatus}", $account, $mlm, $sku, $e->getMessage());
+            $budget['critical_failure_kind'] ??= 'transient_error';
+            $this->recordIssue($issues, "http_{$httpStatus}", $account, $mlm, $sku, $msg, $endpoint, $httpStatus);
 
             return;
         }
 
         $stats['failed']++;
-        $this->recordIssue($issues, "http_{$httpStatus}", $account, $mlm, $sku, $e->getMessage());
+        $this->recordIssue($issues, "http_{$httpStatus}", $account, $mlm, $sku, $msg, $endpoint, $httpStatus);
+    }
+
+    /**
+     * P0-02: Resuelve el estado confiable de sincronización diferenciando éxito, parcial,
+     * sin coincidencias legítimas, auth_error, deprecated_endpoint, rate_limited, budget_exhausted y transient_error.
+     *
+     * @param  array<string, mixed>  $budget
+     * @param  array<string, int|float>  $stats
+     * @return array{ok: bool, outcome: string, partial_run: bool, stopped_reason: ?string, message: ?string}
+     */
+    private function resolveRunOutcome(array $budget, array $stats): array
+    {
+        $stoppedReason = is_string($budget['stopped_reason'] ?? null) ? $budget['stopped_reason'] : null;
+        $criticalFailure = is_string($budget['critical_failure_kind'] ?? null) ? $budget['critical_failure_kind'] : null;
+        $evaluated = (int) ($stats['evaluated'] ?? 0);
+        $authErrors = (int) ($stats['auth_errors'] ?? 0);
+        $serverErrors = (int) ($stats['server_errors'] ?? 0);
+
+        if ($evaluated === 0 && ($authErrors > 0 || $serverErrors > 0 || $criticalFailure !== null)) {
+            $kind = $criticalFailure ?? ($authErrors > 0 ? 'auth_error' : 'transient_error');
+            $effectiveReason = $stoppedReason ?? $kind;
+
+            return [
+                'ok' => false,
+                'outcome' => $kind,
+                'partial_run' => true,
+                'stopped_reason' => $effectiveReason,
+                'message' => sprintf('Sincronización interrumpida sin publicaciones evaluadas (%s).', $kind),
+            ];
+        }
+
+        if ($stoppedReason === 'rate_limited_429') {
+            return [
+                'ok' => true,
+                'outcome' => 'rate_limited',
+                'partial_run' => true,
+                'stopped_reason' => $stoppedReason,
+                'message' => null,
+            ];
+        }
+
+        if (in_array($stoppedReason, ['max_requests_reached', 'max_seconds_reached', 'memory_limit_reached'], true)) {
+            return [
+                'ok' => true,
+                'outcome' => 'budget_exhausted',
+                'partial_run' => true,
+                'stopped_reason' => $stoppedReason,
+                'message' => null,
+            ];
+        }
+
+        if ($stoppedReason !== null || $authErrors > 0 || $serverErrors > 0) {
+            return [
+                'ok' => true,
+                'outcome' => 'partial',
+                'partial_run' => true,
+                'stopped_reason' => $stoppedReason ?? ($authErrors > 0 ? 'auth_error' : 'transient_error'),
+                'message' => null,
+            ];
+        }
+
+        if ($evaluated === 0) {
+            return [
+                'ok' => true,
+                'outcome' => 'no_matches',
+                'partial_run' => false,
+                'stopped_reason' => null,
+                'message' => null,
+            ];
+        }
+
+        return [
+            'ok' => true,
+            'outcome' => 'success',
+            'partial_run' => false,
+            'stopped_reason' => null,
+            'message' => null,
+        ];
     }
 
     /**
@@ -1196,6 +1328,8 @@ class TireMeliSyncService
         ?string $mlm,
         ?string $sku,
         string $message,
+        ?string $endpoint = null,
+        ?int $httpStatus = null,
     ): void {
         if (count($issues) >= self::SAMPLE_LIMIT) {
             return;
@@ -1207,7 +1341,9 @@ class TireMeliSyncService
             'seller_id' => (string) $account->meli_user_id,
             'mlm' => $mlm,
             'sku' => $sku,
-            'message' => $message,
+            'endpoint' => $endpoint,
+            'http_status' => $httpStatus,
+            'message' => $this->api->sanitizeMessage($message),
         ];
     }
 
@@ -1236,6 +1372,7 @@ class TireMeliSyncService
             'full_stock_protected' => 0,
             'multi_warehouse_protected' => 0,
             'inventory_owned_stock_protected' => 0,
+            'deprecated_endpoint_fallbacks' => 0,
             'rate_limited' => 0,
             'auth_errors' => 0,
             'server_errors' => 0,

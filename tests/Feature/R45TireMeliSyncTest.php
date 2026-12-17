@@ -230,8 +230,8 @@ class R45TireMeliSyncTest extends TestCase
                 return Http::response(['results' => []], 200);
             }
 
-            if ($request->method() === 'GET' && str_contains($url, '/items?ids=MLM6755620016')) {
-                return Http::response([['code' => 200, 'body' => $remoteItem]], 200);
+            if ($request->method() === 'GET' && (str_contains($url, '/items/MLM6755620016') || str_contains($url, '/items?ids=MLM6755620016'))) {
+                return Http::response(str_contains($url, '/items?ids=') ? [['code' => 200, 'body' => $remoteItem]] : $remoteItem, 200);
             }
 
             if ($request->method() === 'PUT' && str_contains($url, '/items/MLM6755620016')) {
@@ -310,32 +310,30 @@ class R45TireMeliSyncTest extends TestCase
                 return Http::response(['results' => []], 200);
             }
 
-            if (str_contains($url, '/items?ids=MLM100001')) {
-                return Http::response([[
-                    'code' => 200,
-                    'body' => [
-                        'id' => 'MLM100001',
-                        'seller_id' => 139184271,
-                        'status' => 'active',
-                        'available_quantity' => 5,
-                        'price' => 1500.00,
-                        'seller_custom_field' => 'TIRE-MAIN-01',
-                    ],
-                ]], 200);
+            if ($request->method() === 'GET' && (str_contains($url, '/items/MLM100001') || str_contains($url, '/items?ids=MLM100001'))) {
+                $body = [
+                    'id' => 'MLM100001',
+                    'seller_id' => 139184271,
+                    'status' => 'active',
+                    'available_quantity' => 5,
+                    'price' => 1500.00,
+                    'seller_custom_field' => 'TIRE-MAIN-01',
+                ];
+
+                return Http::response(str_contains($url, '/items?ids=') ? [['code' => 200, 'body' => $body]] : $body, 200);
             }
 
-            if (str_contains($url, '/items?ids=MLM200002')) {
-                return Http::response([[
-                    'code' => 200,
-                    'body' => [
-                        'id' => 'MLM200002',
-                        'seller_id' => 3546871162,
-                        'status' => 'active',
-                        'available_quantity' => 2,
-                        'price' => 2000.00,
-                        'attributes' => [['id' => 'SELLER_SKU', 'value_name' => 'TIRE-SEC-02']],
-                    ],
-                ]], 200);
+            if ($request->method() === 'GET' && (str_contains($url, '/items/MLM200002') || str_contains($url, '/items?ids=MLM200002'))) {
+                $body = [
+                    'id' => 'MLM200002',
+                    'seller_id' => 3546871162,
+                    'status' => 'active',
+                    'available_quantity' => 2,
+                    'price' => 2000.00,
+                    'attributes' => [['id' => 'SELLER_SKU', 'value_name' => 'TIRE-SEC-02']],
+                ];
+
+                return Http::response(str_contains($url, '/items?ids=') ? [['code' => 200, 'body' => $body]] : $body, 200);
             }
 
             if ($request->method() === 'PUT' && str_contains($url, '/items/MLM200002')) {
@@ -402,10 +400,10 @@ class R45TireMeliSyncTest extends TestCase
                     ['code' => 200, 'body' => ['id' => 'MLM300002', 'seller_id' => 139184271, 'status' => 'active', 'seller_custom_field' => 'TIRE-MULTI-01']],
                 ], 200);
             }
-            if (str_contains($url, '/items?ids=MLM300003')) {
-                return Http::response([
-                    ['code' => 200, 'body' => ['id' => 'MLM300003', 'seller_id' => 3546871162, 'status' => 'active', 'seller_custom_field' => 'TIRE-MULTI-01']],
-                ], 200);
+            if ($request->method() === 'GET' && (str_contains($url, '/items/MLM300003') || str_contains($url, '/items?ids=MLM300003'))) {
+                $body = ['id' => 'MLM300003', 'seller_id' => 3546871162, 'status' => 'active', 'seller_custom_field' => 'TIRE-MULTI-01'];
+
+                return Http::response(str_contains($url, '/items?ids=') ? [['code' => 200, 'body' => $body]] : $body, 200);
             }
 
             return Http::response([], 200);
@@ -467,12 +465,17 @@ class R45TireMeliSyncTest extends TestCase
                 return Http::response(['results' => []], 200);
             }
 
-            if ($request->method() === 'GET' && str_contains($url, '/items?ids=')) {
+            if ($request->method() === 'GET' && (preg_match('#/items/(MLM[0-9]+)$#', (string) parse_url($url, PHP_URL_PATH), $m) || str_contains($url, '/items?ids='))) {
                 $map = [
                     'MLM400001' => ['id' => 'MLM400001', 'seller_id' => 139184271, 'status' => 'active', 'available_quantity' => 5, 'price' => 1200.00, 'seller_custom_field' => '2055516TEST'],
                     'MLM400002' => ['id' => 'MLM400002', 'seller_id' => 139184271, 'status' => 'active', 'available_quantity' => 2, 'price' => 2350.00, 'seller_custom_field' => '2055516TEST-2'],
                     'MLM400004' => ['id' => 'MLM400004', 'seller_id' => 139184271, 'status' => 'active', 'available_quantity' => 1, 'price' => 4500.00, 'seller_custom_field' => '2055516TEST-4'],
                 ];
+                if (! str_contains($url, '/items?ids=')) {
+                    $id = $m[1];
+
+                    return isset($map[$id]) ? Http::response($map[$id], 200) : Http::response(['message' => 'Not Found'], 404);
+                }
                 parse_str((string) parse_url($url, PHP_URL_QUERY), $q);
                 $ids = explode(',', (string) ($q['ids'] ?? ''));
                 $out = [];
@@ -712,8 +715,8 @@ class R45TireMeliSyncTest extends TestCase
             if (str_contains($request->url(), '/users/3546871162/items/search')) {
                 return Http::response(['results' => []], 200);
             }
-            if (str_contains($request->url(), '/items?ids=MLM800001')) {
-                return Http::response([['code' => 200, 'body' => $remoteItem]], 200);
+            if (str_contains($request->url(), '/items/MLM800001') || str_contains($request->url(), '/items?ids=MLM800001')) {
+                return Http::response(str_contains($request->url(), '/items?ids=') ? [['code' => 200, 'body' => $remoteItem]] : $remoteItem, 200);
             }
 
             return Http::response([], 200);
@@ -747,18 +750,17 @@ class R45TireMeliSyncTest extends TestCase
             if (str_contains($request->url(), '/users/3546871162/items/search')) {
                 return Http::response(['results' => []], 200);
             }
-            if (str_contains($request->url(), '/items?ids=MLM900001')) {
-                return Http::response([[
-                    'code' => 200,
-                    'body' => [
-                        'id' => 'MLM900001',
-                        'seller_id' => 139184271,
-                        'status' => 'active',
-                        'available_quantity' => 3,
-                        'price' => 1800.00,
-                        'seller_custom_field' => 'TIRE-DRY-01',
-                    ],
-                ]], 200);
+            if (str_contains($request->url(), '/items/MLM900001') || str_contains($request->url(), '/items?ids=MLM900001')) {
+                $body = [
+                    'id' => 'MLM900001',
+                    'seller_id' => 139184271,
+                    'status' => 'active',
+                    'available_quantity' => 3,
+                    'price' => 1800.00,
+                    'seller_custom_field' => 'TIRE-DRY-01',
+                ];
+
+                return Http::response(str_contains($request->url(), '/items?ids=') ? [['code' => 200, 'body' => $body]] : $body, 200);
             }
 
             return Http::response([], 200);
@@ -872,10 +874,10 @@ class R45TireMeliSyncTest extends TestCase
             if (str_contains($request->url(), '/users/3546871162/items/search')) {
                 return Http::response(['results' => []], 200);
             }
-            if (str_contains($request->url(), '/items?ids=MLMPART001')) {
-                return Http::response([
-                    ['code' => 200, 'body' => ['id' => 'MLMPART001', 'seller_id' => 139184271, 'status' => 'active', 'seller_custom_field' => 'TIRE-PART-1']],
-                ], 200);
+            if (str_contains($request->url(), '/items/MLMPART001') || str_contains($request->url(), '/items?ids=MLMPART001')) {
+                $body = ['id' => 'MLMPART001', 'seller_id' => 139184271, 'status' => 'active', 'seller_custom_field' => 'TIRE-PART-1'];
+
+                return Http::response(str_contains($request->url(), '/items?ids=') ? [['code' => 200, 'body' => $body]] : $body, 200);
             }
 
             return Http::response([], 200);
@@ -919,6 +921,14 @@ class R45TireMeliSyncTest extends TestCase
 
         // 2) Lock a nivel publicación impide PUT concurrente
         Http::fake([
+            'https://api.mercadolibre.com/items/MLMLOCK001' => Http::response([
+                'id' => 'MLMLOCK001',
+                'seller_id' => 139184271,
+                'status' => 'active',
+                'available_quantity' => 2,
+                'price' => 1200.00,
+                'seller_custom_field' => 'TIRE-LOCK-01',
+            ], 200),
             'https://api.mercadolibre.com/items*' => Http::response([[
                 'code' => 200,
                 'body' => [

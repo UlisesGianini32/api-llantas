@@ -31,4 +31,21 @@ class MeliApiRequestException extends RuntimeException
     {
         return $this->retryAfterSeconds;
     }
+
+    /**
+     * Distingue un HTTP 403 específico por recurso obsoleto/deprecado (p.ej. multiget GET /items?ids=...)
+     * de un HTTP 403 real de autorización o permisos.
+     */
+    public function isDeprecatedResourceError(): bool
+    {
+        if ($this->httpStatus !== 403) {
+            return false;
+        }
+
+        $haystack = strtolower($this->getMessage().' '.($this->responseBody ?? ''));
+
+        return str_contains($haystack, 'resource deprecated')
+            || str_contains($haystack, 'no longer allowed to consume this resource')
+            || str_contains($haystack, 'resource_deprecated');
+    }
 }
