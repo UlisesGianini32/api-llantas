@@ -62,6 +62,9 @@ class SyscomSyncOrdersFromMeliCommand extends Command
         ));
         $requireAccount = (bool) config('syscom.orders_from_meli.require_meli_account', true);
 
+        $hasReliabilityColumns = $service->hasReliabilityColumns();
+        $maxAutoAttempts = max(1, (int) config('syscom.orders_from_meli.max_auto_attempts', 3));
+
         $query = MeliOrder::query()
             ->with(['items', 'meliAccount.user'])
             ->whereRaw("LOWER(COALESCE(status, '')) = 'paid'")
@@ -74,9 +77,27 @@ class SyscomSyncOrdersFromMeliCommand extends Command
                 $q->whereNull('syscom_order_error')
                     ->orWhere(function ($nested): void {
                         $nested->where('syscom_order_error', 'not like', SyscomOrderFromMeliService::AMBIGUOUS_ERROR_PREFIX . '%')
-                            ->where('syscom_order_error', 'not like', 'SKIP_NO_SYSCOM_ITEMS:%');
+                            ->where('syscom_order_error', 'not like', SyscomOrderFromMeliService::MANUAL_HOLD_ERROR_PREFIX . '%')
+                            ->where('syscom_order_error', 'not like', SyscomOrderFromMeliService::SKIP_NO_ITEMS_PREFIX . '%');
                     });
             });
+
+        if ($hasReliabilityColumns && $onlyOrderId === '') {
+            $query->where(function ($q): void {
+                $q->whereNull('syscom_order_error_code')
+                    ->orWhereNotIn('syscom_order_error_code', [
+                        SyscomOrderFromMeliService::CODE_AMBIGUOUS,
+                        SyscomOrderFromMeliService::CODE_MANUAL_HOLD,
+                        SyscomOrderFromMeliService::CODE_SKIP_NO_ITEMS,
+                    ]);
+            })->where(function ($q) use ($maxAutoAttempts): void {
+                $q->whereNull('syscom_order_attempt_count')
+                    ->orWhere('syscom_order_attempt_count', '<', $maxAutoAttempts);
+            })->where(function ($q): void {
+                $q->whereNull('syscom_order_next_retry_at')
+                    ->orWhere('syscom_order_next_retry_at', '<=', now());
+            });
+        }
 
         if ($requireAccount) {
             $query->whereNotNull('meli_account_id')
@@ -134,9 +155,16 @@ class SyscomSyncOrdersFromMeliCommand extends Command
                 continue;
             }
 
-            if ($service->hasAmbiguousError($order)) {
+            if ($service->hasAmbiguousError($order) || $service->hasManualHold($order)) {
                 $filtered++;
-                $this->warn("HOLD ML {$order->order_id}: requiere verificación manual previa en SYSCOM");
+                $this->warn("HOLD ML {$order->order_id}: requiere verificación manual previa en SYSCOM o está en MANUAL_HOLD");
+
+                continue;
+            }
+
+            if ($onlyOrderId === '' && ! $service->canAutoRetry($order)) {
+                $filtered++;
+                $this->line("OMIT ML {$order->order_id}: en espera de backoff o límite de reintentos automáticos alcanzado");
 
                 continue;
             }
@@ -168,10 +196,10 @@ class SyscomSyncOrdersFromMeliCommand extends Command
             $service->syncIfEligible($resolvedUser, $order, bypassTemporalWindow: $onlyOrderId !== '');
             $order->refresh();
 
-            if ($order->syscom_order_synced_at && ! $service->hasAmbiguousError($order)) {
+            if ($service->hasConfirmedPurchase($order)) {
                 $ok++;
                 $this->line("OK  ML {$order->order_id} -> SYSCOM {$order->syscom_order_folio}");
-            } elseif (str_starts_with((string) $order->syscom_order_error, 'SKIP_NO_SYSCOM_ITEMS:')) {
+            } elseif (str_starts_with((string) $order->syscom_order_error, SyscomOrderFromMeliService::SKIP_NO_ITEMS_PREFIX)) {
                 $skip++;
                 $this->line("SKIP ML {$order->order_id}: no corresponde a publicación SYSCOM");
             } else {

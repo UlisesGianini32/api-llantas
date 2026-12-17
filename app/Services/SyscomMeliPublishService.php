@@ -6,7 +6,9 @@ use App\Models\MeliPublication;
 use App\Models\SyscomMeliQueue;
 use App\Models\SyscomProduct;
 use App\Models\User;
+use App\Services\Syscom\SyscomPublicationSyncService;
 use App\Support\SyscomHermosilloStock;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 
@@ -341,13 +343,16 @@ class SyscomMeliPublishService
         string $mlm,
         SyscomProduct $product,
         string $priceScope = 'llanta',
-        ?SyscomMeliQueue $queue = null
+        ?SyscomMeliQueue $queue = null,
+        bool $explicitReactivate = false
     ): void {
-        $this->syncPublishedItemFromProduct($user, $product, $mlm, $priceScope, $queue);
+        $this->syncPublishedItemFromProduct($user, $product, $mlm, $priceScope, $queue, $explicitReactivate);
     }
 
     /**
      * PUT precio + stock en ML para un ítem ya publicado (respeta precio MANUAL en cola).
+     * Distingue sincronizar inventario (`$explicitReactivate = false`) de solicitar explícitamente
+     * una reactivación (`$explicitReactivate = true`), respetando `SYSCOM_PUBLICATIONS_AUTO_REACTIVATE_PAUSED`.
      *
      * @return array{mlm: string, price: float, stock: int, sku: string}
      */
@@ -356,12 +361,37 @@ class SyscomMeliPublishService
         SyscomProduct $product,
         string $mlm,
         ?string $priceScope = null,
-        ?SyscomMeliQueue $queue = null
+        ?SyscomMeliQueue $queue = null,
+        bool $explicitReactivate = false
     ): array {
         $mlm = trim($mlm);
         if ($mlm === '') {
             throw new \RuntimeException('Sin MLM; no se puede sincronizar con Mercado Libre.');
         }
+
+        $lock = Cache::lock(SyscomPublicationSyncService::publicationWriteLockKey($mlm), 60);
+        if (! $lock->get()) {
+            throw new \RuntimeException("La publicación {$mlm} está siendo sincronizada por otro proceso; intenta nuevamente en unos segundos.");
+        }
+
+        try {
+            return $this->syncPublishedItemFromProductLocked($user, $product, $mlm, $priceScope, $queue, $explicitReactivate);
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * @return array{mlm: string, price: float, stock: int, sku: string}
+     */
+    private function syncPublishedItemFromProductLocked(
+        User $user,
+        SyscomProduct $product,
+        string $mlm,
+        ?string $priceScope = null,
+        ?SyscomMeliQueue $queue = null,
+        bool $explicitReactivate = false
+    ): array {
 
         $scope = (string) ($priceScope ?? $queue?->price_scope ?? 'llanta');
         $price = $this->pricing->priceFor($product, $scope, $queue);
@@ -373,15 +403,51 @@ class SyscomMeliPublishService
         $sku = $this->makeSku((int) $product->syscom_producto_id);
         $priceRounded = round($price, 2);
 
+        // Respetar política de inventario compartido (split) también desde el escritor manual
+        // para que nunca sobreexponga inventario al tener múltiples publicaciones activas del mismo SKU.
+        if ($stock > 0 && strtolower(trim((string) config('syscom.publications.shared_sku_stock_policy', 'disabled'))) === 'split') {
+            $siblings = MeliPublication::query()
+                ->select(['id', 'mlm', 'status', 'sub_status'])
+                ->where('sku', $sku)
+                ->where(static function ($q): void {
+                    $q->where('is_current', true)->orWhereNull('is_current');
+                })
+                ->whereNotNull('mlm')
+                ->where('mlm', '!=', '')
+                ->get()
+                ->filter(static fn (MeliPublication $p): bool => ! MeliPublication::esEstadoRestringido($p->status, $p->sub_status))
+                ->map(static fn (MeliPublication $p): array => [
+                    'id' => (int) $p->id,
+                    'mlm' => strtoupper(trim((string) $p->mlm)),
+                    'remote_status' => strtolower(trim((string) ($p->status ?? 'active'))),
+                ])
+                ->values()
+                ->all();
+
+            $mlmUpper = strtoupper($mlm);
+            if (count($siblings) > 1) {
+                $allocated = SyscomPublicationSyncService::allocateSharedSkuStock($stock, $siblings, 'split');
+                if (array_key_exists($mlmUpper, $allocated) && $allocated[$mlmUpper] !== null) {
+                    $stock = (int) $allocated[$mlmUpper];
+                }
+            }
+        }
+
         $item = $this->meli->getItem($user, $mlm);
         $this->meli->upsertPublication($user, $sku, $item);
 
         $mlStatus = strtolower(trim((string) ($item['status'] ?? '')));
-        if (! MeliPublication::permiteActualizarPrecioStock($mlStatus)) {
+        $remoteSubStatus = is_array($item['sub_status'] ?? null)
+            ? array_values(array_map(static fn ($s): string => strtolower(trim((string) $s)), $item['sub_status']))
+            : (is_string($item['sub_status'] ?? null) && trim($item['sub_status']) !== ''
+                ? [strtolower(trim($item['sub_status']))]
+                : []);
+
+        if (! MeliPublication::permiteActualizarPrecioStock($mlStatus) || MeliPublication::esEstadoRestringido($mlStatus, $remoteSubStatus)) {
             $etiqueta = MeliPublication::etiquetaEstadoPublicacion($mlStatus) ?? strtoupper($mlStatus);
 
             throw new \RuntimeException(
-                "La publicación {$mlm} está {$etiqueta} en Mercado Libre y no acepta cambios de precio ni stock. "
+                "La publicación {$mlm} está {$etiqueta} o restringida en Mercado Libre y no acepta cambios de precio ni stock. "
                 .'Usá «Republicar» en esta fila para crear una publicación nueva con el precio actual.'
             );
         }
@@ -391,10 +457,22 @@ class SyscomMeliPublishService
             'price' => $priceRounded,
         ];
         $pauseAtOrBelow = (int) config('services.meli.pause_syscom_when_stock_at_or_below', 0);
+        $autoReactivatePaused = (bool) config('syscom.publications.auto_reactivate_paused', false);
+        $isOutOfStockPause = in_array('out_of_stock', $remoteSubStatus, true);
+
         if ($pauseAtOrBelow >= 0 && $stock <= $pauseAtOrBelow) {
             $payload['status'] = 'paused';
-        } elseif ($mlStatus === 'paused' && $stock > 0) {
-            $payload['status'] = 'active';
+        } elseif ($mlStatus === 'paused' && $stock > $pauseAtOrBelow) {
+            if ($explicitReactivate || ($autoReactivatePaused && $isOutOfStockPause)) {
+                $payload['status'] = 'active';
+            } else {
+                Log::info('SyscomMeliPublish: publicación pausada sincronizada sin reactivar automáticamente', [
+                    'mlm' => $mlm,
+                    'stock' => $stock,
+                    'auto_reactivate_paused' => $autoReactivatePaused,
+                    'out_of_stock_pause' => $isOutOfStockPause,
+                ]);
+            }
         }
 
         try {

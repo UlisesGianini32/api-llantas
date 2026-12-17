@@ -31,6 +31,9 @@ class MeliPublication extends Model
         'sub_status',
         'permalink',
         'last_sync_at',
+        'syscom_sync_pending_at',
+        'syscom_sync_version',
+        'syscom_stock_applied_at',
         'raw',
     ];
 
@@ -39,6 +42,9 @@ class MeliPublication extends Model
         'raw' => 'array',
         'pictures' => 'array',
         'last_sync_at' => 'datetime',
+        'syscom_sync_pending_at' => 'datetime',
+        'syscom_sync_version' => 'integer',
+        'syscom_stock_applied_at' => 'datetime',
         'is_current' => 'boolean',
     ];
 
@@ -180,6 +186,55 @@ class MeliPublication extends Model
             '' => null,
             default => 'BLOQUEADA',
         };
+    }
+
+    /**
+     * Estados restringidos o moderados en Mercado Libre donde nunca se debe intentar
+     * modificar stock/precio ni reactivar automáticamente.
+     *
+     * @var list<string>
+     */
+    public const RESTRICTED_STATUSES = [
+        'under_review',
+        'closed',
+        'inactive',
+        'blocked',
+        'suspended',
+    ];
+
+    /**
+     * Sub-estados que impiden reactivación automática incluso si status === 'paused'.
+     *
+     * @var list<string>
+     */
+    public const RESTRICTED_SUB_STATUSES = [
+        'held',
+        'forbidden',
+        'suspended',
+        'deleted',
+        'waiting_for_patch',
+        'picture_download_pending',
+        'warning',
+    ];
+
+    public static function esEstadoRestringido(?string $mlStatus, mixed $subStatus = null): bool
+    {
+        $s = strtolower(trim((string) $mlStatus));
+        if (in_array($s, self::RESTRICTED_STATUSES, true)) {
+            return true;
+        }
+
+        $subs = is_array($subStatus)
+            ? $subStatus
+            : (is_string($subStatus) && trim($subStatus) !== '' ? [trim($subStatus)] : []);
+
+        foreach ($subs as $sub) {
+            if (in_array(strtolower(trim((string) $sub)), self::RESTRICTED_SUB_STATUSES, true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

@@ -58,6 +58,68 @@ class SyscomHermosilloStock
     ];
 
     /**
+     * Resuelve disponibilidad de sucursal distinguiendo con certeza:
+     * - confirmed_positive: la sucursal aparece explícitamente con existencia > 0
+     * - confirmed_zero: la sucursal aparece explícitamente con 0, o total_existencia nacional es 0
+     * - unknown: el bloque `existencia` no incluye desglose de la sucursal solicitada mientras
+     *   total_existencia > 0 (o es nulo); nunca sustituye existencia nacional por existencia local.
+     *
+     * @return array{status: 'confirmed_positive'|'confirmed_zero'|'unknown', stock: ?int}
+     */
+    public static function resolveBranchStockWithConfidence(
+        mixed $existencia,
+        string $branchCode,
+        string $branchNameLabel = '',
+        ?int $totalExistencia = null,
+    ): array {
+        $data = self::unwrapExistencia($existencia);
+
+        if ($data !== null) {
+            if (self::isListArray($data)) {
+                $listSum = self::fromRowList($data, $branchCode, $branchNameLabel);
+                if ($listSum !== null) {
+                    $qty = max(0, $listSum);
+
+                    return [
+                        'status' => $qty > 0 ? 'confirmed_positive' : 'confirmed_zero',
+                        'stock' => $qty,
+                    ];
+                }
+            }
+
+            $needles = array_values(array_unique(array_filter([
+                mb_strtolower(trim($branchCode)),
+                mb_strtolower(trim($branchNameLabel)),
+            ], static fn (string $n): bool => $n !== '')));
+
+            if ($needles !== []) {
+                $found = false;
+                $sum = self::sumByBranchKey($data, $needles, $found);
+                if ($found) {
+                    $qty = max(0, $sum);
+
+                    return [
+                        'status' => $qty > 0 ? 'confirmed_positive' : 'confirmed_zero',
+                        'stock' => $qty,
+                    ];
+                }
+            }
+        }
+
+        if ($totalExistencia !== null && $totalExistencia <= 0) {
+            return [
+                'status' => 'confirmed_zero',
+                'stock' => 0,
+            ];
+        }
+
+        return [
+            'status' => 'unknown',
+            'stock' => null,
+        ];
+    }
+
+    /**
      * Resuelve cantidad para la sucursal (código + nombre como respaldo).
      */
     public static function forBranch(

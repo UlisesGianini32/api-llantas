@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Models\SyscomProduct;
 use App\Services\MeliSyncService;
+use App\Services\Syscom\SyscomPublicationSyncService;
 use App\Services\SyscomApiService;
 use App\Support\SyscomHermosilloStock;
 use App\Support\SyscomPrecioExtractor;
@@ -201,24 +202,33 @@ class SyscomSyncStockFastCommand extends Command
 
                 $processed++;
 
-                $existencia = is_array($item['existencia'] ?? null)
-                    ? $item['existencia']
-                    : [];
-
-                $newBranchStock = max(
-                    0,
-                    SyscomHermosilloStock::forBranch(
-                        $existencia,
-                        (string) $branchCode,
-                        $branchName
-                    )
-                );
+                $hasExistenciaBlock = array_key_exists('existencia', $item) && is_array($item['existencia']);
+                $hasTotalExistencia = array_key_exists('total_existencia', $item) && is_numeric($item['total_existencia']);
+                $rawTotalExistencia = $hasTotalExistencia ? max(0, (int) $item['total_existencia']) : null;
 
                 $oldBranchStock = (int) ($product->stock_hermosillo ?? 0);
                 $oldTotalStock = (int) ($product->total_existencia ?? 0);
-                $newTotalStock = array_key_exists('total_existencia', $item)
-                    ? max(0, (int) $item['total_existencia'])
-                    : $oldTotalStock;
+
+                // Distinguir stock confirmado (positivo o cero) vs stock desconocido (sin desglose de Hermosillo).
+                $existencia = $hasExistenciaBlock ? $item['existencia'] : [];
+                $confidence = SyscomHermosilloStock::resolveBranchStockWithConfidence(
+                    $existencia,
+                    (string) $branchCode,
+                    $branchName,
+                    $rawTotalExistencia,
+                );
+
+                if ($confidence['status'] === 'unknown') {
+                    $newBranchStock = $oldBranchStock;
+                    Log::warning('syscom fast stock response lacks Hermosillo breakdown; preserving previous stock', [
+                        'syscom_producto_id' => $productId,
+                        'total_existencia' => $rawTotalExistencia,
+                    ]);
+                } else {
+                    $newBranchStock = max(0, (int) ($confidence['stock'] ?? 0));
+                }
+
+                $newTotalStock = $rawTotalExistencia ?? $oldTotalStock;
 
                 $prices = $this->extractPricesWithOnDemandRawListFallback($product, $item);
 
@@ -256,6 +266,7 @@ class SyscomSyncStockFastCommand extends Command
                     $stockFieldChanged,
                     $priceChanged,
                     $now,
+                    $productId,
                 );
 
                 if ($meaningfulChange) {
@@ -396,27 +407,29 @@ class SyscomSyncStockFastCommand extends Command
         bool $stockFieldChanged,
         bool $priceChanged,
         \DateTimeInterface $now,
+        ?int $syscomProductoId = null,
     ): void {
-        DB::transaction(function () use ($productId, $updateData, $stockFieldChanged, $priceChanged, $now): void {
+        DB::transaction(function () use ($productId, $updateData, $stockFieldChanged, $priceChanged, $now, $syscomProductoId): void {
             DB::table('syscom_products')
                 ->where('id', $productId)
                 ->update($updateData);
 
             if ($stockFieldChanged || $priceChanged) {
-                $this->markProductQueuesPendingMlSync($productId, $stockFieldChanged, $priceChanged, $now);
+                $this->markProductQueuesPendingMlSync($productId, $stockFieldChanged, $priceChanged, $now, $syscomProductoId);
             }
         });
     }
 
     /**
-     * Marca en BD TODAS las publicaciones vinculadas al producto (sin filtrar por --user_id)
-     * para evitar perder pendientes en cuentas secundarias cuando un producto es compartido.
+     * Marca en BD TODAS las publicaciones vinculadas al producto (en syscom_meli_queues y en
+     * meli_publications para todas las cuentas/réplicas) para garantizar trabajo durable.
      */
     protected function markProductQueuesPendingMlSync(
         int $productId,
         bool $stockFieldChanged,
         bool $priceChanged,
         \DateTimeInterface $now,
+        ?int $syscomProductoId = null,
     ): void {
         $payload = ['updated_at' => $now];
         if ($stockFieldChanged) {
@@ -431,6 +444,22 @@ class SyscomSyncStockFastCommand extends Command
             ->whereNotNull('mlm')
             ->where('mlm', '!=', '')
             ->update($payload);
+
+        if ($syscomProductoId !== null && $syscomProductoId > 0 && SyscomPublicationSyncService::hasPendingColumn()) {
+            $sku = strtoupper((string) config('syscom.sku_prefix', 'SYSCOM')).'-'.$syscomProductoId;
+            $pubUpdate = [
+                'syscom_sync_pending_at' => $now,
+                'updated_at' => $now,
+            ];
+            if (SyscomPublicationSyncService::hasSyncVersionColumn()) {
+                $pubUpdate['syscom_sync_version'] = DB::raw('COALESCE(syscom_sync_version, 0) + 1');
+            }
+            DB::table('meli_publications')
+                ->where('sku', $sku)
+                ->whereNotNull('mlm')
+                ->where('mlm', '!=', '')
+                ->update($pubUpdate);
+        }
     }
 
     private function runMercadoLibreSyncPhase(
@@ -516,15 +545,49 @@ class SyscomSyncStockFastCommand extends Command
             return $query;
         }
 
-        return $query->whereExists(function ($sub) use ($filterUserId): void {
-            $sub->select(DB::raw(1))
-                ->from('syscom_meli_queues')
-                ->whereColumn('syscom_meli_queues.syscom_product_id', 'syscom_products.id')
-                ->whereNotNull('syscom_meli_queues.mlm')
-                ->where('syscom_meli_queues.mlm', '!=', '');
+        $prefix = strtoupper((string) config('syscom.sku_prefix', 'SYSCOM'));
+        $extraProductoIds = [];
+        try {
+            $pubQuery = DB::table('meli_publications')
+                ->select('sku')
+                ->whereNotNull('mlm')
+                ->where('mlm', '!=', '')
+                ->where('sku', 'like', $prefix.'-%')
+                ->distinct();
 
             if ($filterUserId !== null && $filterUserId > 0) {
-                $sub->where('syscom_meli_queues.user_id', $filterUserId);
+                $pubQuery->where('user_id', $filterUserId);
+            }
+
+            foreach ($pubQuery->cursor() as $row) {
+                $pid = SyscomPublicationSyncService::extractSyscomProductoIdFromSku((string) ($row->sku ?? ''));
+                if ($pid !== null) {
+                    $extraProductoIds[$pid] = $pid;
+                }
+            }
+        } catch (\Throwable) {
+            $extraProductoIds = [];
+        }
+
+        $extraIdsList = array_values($extraProductoIds);
+
+        return $query->where(function (Builder $scope) use ($filterUserId, $extraIdsList): void {
+            $scope->whereExists(function ($sub) use ($filterUserId): void {
+                $sub->select(DB::raw(1))
+                    ->from('syscom_meli_queues')
+                    ->whereColumn('syscom_meli_queues.syscom_product_id', 'syscom_products.id')
+                    ->whereNotNull('syscom_meli_queues.mlm')
+                    ->where('syscom_meli_queues.mlm', '!=', '');
+
+                if ($filterUserId !== null && $filterUserId > 0) {
+                    $sub->where('syscom_meli_queues.user_id', $filterUserId);
+                }
+            });
+
+            if ($extraIdsList !== []) {
+                foreach (array_chunk($extraIdsList, 500) as $idChunk) {
+                    $scope->orWhereIn('syscom_products.syscom_producto_id', $idChunk);
+                }
             }
         });
     }

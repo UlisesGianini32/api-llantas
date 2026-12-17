@@ -8,11 +8,13 @@ use App\Models\ProductoCompuesto;
 use App\Models\SyscomMeliQueue;
 use App\Models\SyscomProduct;
 use App\Models\User;
+use App\Services\Syscom\SyscomPublicationSyncService;
 use Carbon\Carbon;
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\TransferException;
 use GuzzleHttp\Pool;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -336,6 +338,31 @@ class MeliSyncService
             'skipped_invalid_price' => 0,
         ];
 
+        // Exclusión explícita entre escritores SYSCOM (V02):
+        // - Si legacy_queue_sync_enabled=false -> apagar escritor legacy globalmente.
+        // - Si reconcile_apply_meli_enabled=true SIN pilot_mlms -> cutover completo, apagar escritor legacy globalmente.
+        // - Si reconcile_apply_meli_enabled=true CON pilot_mlms -> modo piloto: omitir SOLO los MLMs del piloto
+        //   para no dejar el resto del catálogo sin sincronización.
+        $reconcileEnabled = (bool) config('syscom.publications.reconcile_apply_meli_enabled', false);
+        $pilotMlms = array_values(array_unique(array_filter(array_map(
+            static fn ($m): string => strtoupper(trim((string) $m)),
+            (array) config('syscom.publications.reconcile_pilot_mlms', []),
+        ))));
+
+        if (! (bool) config('syscom.publications.legacy_queue_sync_enabled', true)) {
+            Log::info('MELI SYNC: [SYSCOM] escritor legacy deshabilitado explícitamente (SYSCOM_LEGACY_QUEUE_SYNC_ENABLED=false)');
+
+            return $stats;
+        }
+
+        if ($reconcileEnabled && $pilotMlms === []) {
+            Log::info('MELI SYNC: [SYSCOM] escritor legacy omitido por cutover completo a reconciliador R4.5.3');
+
+            return $stats;
+        }
+
+        $pilotMlmSet = ($reconcileEnabled && $pilotMlms !== []) ? array_fill_keys($pilotMlms, true) : [];
+
         $pendingScope = static function ($query) use ($onlyPending): void {
             if ($onlyPending) {
                 $query->where(function ($q): void {
@@ -418,6 +445,7 @@ class MeliSyncService
                 $chunkSize,
                 $pendingScope,
                 $forcePut,
+                $pilotMlmSet,
                 &$stats,
             ): void {
                 $queueQuery = SyscomMeliQueue::query()
@@ -445,6 +473,7 @@ class MeliSyncService
                     $publisher,
                     $pauseAtOrBelow,
                     $forcePut,
+                    $pilotMlmSet,
                     &$stats,
                     &$batchNumber,
                 ): void {
@@ -482,7 +511,7 @@ class MeliSyncService
                         ->all();
 
                     $pubsByMlm = MeliPublication::query()
-                        ->select(['id', 'user_id', 'mlm', 'sku', 'status', 'raw'])
+                        ->select(['id', 'user_id', 'mlm', 'sku', 'status', 'sub_status', 'raw'])
                         ->where('user_id', $mlUser->id)
                         ->whereIn('mlm', $mlms)
                         ->get()
@@ -538,6 +567,11 @@ class MeliSyncService
                             }
 
                             $mlm = (string) $q->mlm;
+                            if ($pilotMlmSet !== [] && isset($pilotMlmSet[strtoupper(trim($mlm))])) {
+                                Log::info("MELI SYNC: [SYSCOM] MLM {$mlm} asignado a piloto reconciliador R4.5.3 -> omitido en escritor legacy");
+
+                                continue;
+                            }
                             $row = [
                                 'sku' => $sku,
                                 'mlm' => $mlm,
@@ -548,12 +582,31 @@ class MeliSyncService
                             $pub = $pubsByMlm->get($mlm);
                             $mlStatus = mb_strtolower((string) ($pub->status ?? ''));
 
+                            // Proteger publicaciones moderadas o restringidas: nunca enviar PUT ni reactivar.
+                            if ($pub !== null && MeliPublication::esEstadoRestringido($pub->status, $pub->sub_status)) {
+                                Log::info("MELI SYNC: [SYSCOM] publicación protegida por estado restringido ({$mlStatus}) -> se omite PUT ({$mlm})");
+
+                                continue;
+                            }
+
+                            $autoReactivatePaused = (bool) config('syscom.publications.auto_reactivate_paused', false);
+                            $subStatuses = is_array($pub?->sub_status)
+                                ? array_map(static fn ($s): string => mb_strtolower(trim((string) $s)), $pub->sub_status)
+                                : [];
+                            $isOutOfStockPause = in_array('out_of_stock', $subStatuses, true);
+
                             if ($pauseAtOrBelow >= 0 && $stock <= $pauseAtOrBelow) {
                                 $row['status'] = 'paused';
                                 Log::info("MELI SYNC: [SYSCOM] stock={$stock} (Hermosillo) -> pausada en ML ({$mlm})");
                             } elseif ($mlStatus === 'paused' && $stock > $pauseAtOrBelow) {
-                                $row['status'] = 'active';
-                                Log::info("MELI SYNC: [SYSCOM] stock={$stock} (Hermosillo) -> reactivada en ML ({$mlm})");
+                                if ($autoReactivatePaused && $isOutOfStockPause) {
+                                    $row['status'] = 'active';
+                                    Log::info("MELI SYNC: [SYSCOM] stock={$stock} (Hermosillo) -> reactivada en ML ({$mlm}) [out_of_stock]");
+                                } else {
+                                    Log::info("MELI SYNC: [SYSCOM] pausa preservada en ML ({$mlm}); auto_reactivate_paused="
+                                        .($autoReactivatePaused ? 'true' : 'false')
+                                        .', out_of_stock='.($isOutOfStockPause ? 'true' : 'false'));
+                                }
                             }
 
                             $rows[] = $row;
@@ -566,7 +619,29 @@ class MeliSyncService
 
                     $stats['evaluated'] += count($rows);
 
-                    $batchResult = $this->applyItemUpdatesConcurrent($rows, $pubsByMlm, $forcePut);
+                    // Adquirir lock compartido por MLM (V02) para evitar carreras contra otros escritores SYSCOM.
+                    $acquiredLocks = [];
+                    $unlockedRows = [];
+                    foreach ($rows as $row) {
+                        $mlmKey = (string) $row['mlm'];
+                        $lock = Cache::lock(SyscomPublicationSyncService::publicationWriteLockKey($mlmKey), 60);
+                        if ($lock->get()) {
+                            $acquiredLocks[$mlmKey] = $lock;
+                            $unlockedRows[] = $row;
+                        } else {
+                            $rowBuildFailedMlms[] = $mlmKey;
+                            $stats['failed']++;
+                            Log::info('MELI SYNC: [SYSCOM] publicación bloqueada por otro escritor concurrente', ['mlm' => $mlmKey]);
+                        }
+                    }
+
+                    try {
+                        $batchResult = $this->applyItemUpdatesConcurrent($unlockedRows, $pubsByMlm, $forcePut);
+                    } finally {
+                        foreach ($acquiredLocks as $lock) {
+                            $lock->release();
+                        }
+                    }
                     $confirmedMlms = $batchResult['confirmed_mlms'];
                     $failedMlms = array_values(array_unique(array_merge(
                         $rowBuildFailedMlms,
@@ -718,19 +793,25 @@ class MeliSyncService
 
     protected function upsertPublicationFromItemPayload(string $sku, string $mlm, array $item): void
     {
+        $attributes = [
+            'sku' => $sku,
+            'status' => $item['status'] ?? null,
+            'sub_status' => $this->normalizeSubStatusForPublication($item),
+            'permalink' => $item['permalink'] ?? null,
+            'last_sync_at' => now(),
+            'raw' => $item,
+        ];
+
+        if (\App\Services\Syscom\SyscomPublicationSyncService::hasPendingColumn()) {
+            $attributes['syscom_sync_pending_at'] = null;
+        }
+
         MeliPublication::updateOrCreate(
             [
                 'user_id' => $this->user->id,
                 'mlm' => $mlm,
             ],
-            [
-                'sku' => $sku,
-                'status' => $item['status'] ?? null,
-                'sub_status' => $this->normalizeSubStatusForPublication($item),
-                'permalink' => $item['permalink'] ?? null,
-                'last_sync_at' => now(),
-                'raw' => $item,
-            ]
+            $attributes
         );
     }
 
