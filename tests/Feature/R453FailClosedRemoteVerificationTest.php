@@ -279,4 +279,103 @@ class R453FailClosedRemoteVerificationTest extends TestCase
         $this->assertSame('fresh-access-token', $account->fresh()->access_token);
         $this->assertSame('576-9090909/26-API', $order->fresh()->syscom_order_folio);
     }
+
+    /**
+     * Caso 7: Respuesta HTTP 200 con status=paid pero identidad remota incompleta o inconsistente
+     * (sin id remoto, sin seller.id remoto, o con id remoto distinto) bloquea manual y automático sin POST a SYSCOM.
+     */
+    public function test_http_200_paid_with_incomplete_or_mismatched_remote_identity_blocks_manual_and_auto_retry_without_post(): void
+    {
+        $owner = User::factory()->create();
+        $account = MeliAccount::create([
+            'user_id' => $owner->id,
+            'meli_user_id' => '139184271',
+            'nickname' => 'MARKETMAX',
+            'access_token' => 'valid-tok',
+            'refresh_token' => 'valid-ref',
+            'expires_at' => now()->addHours(2),
+            'is_default' => true,
+        ]);
+
+        $orderMissingId = $this->createRetryableOrder($account, '2000095000000007');
+        $orderMissingSeller = $this->createRetryableOrder($account, '2000095000000008');
+        $orderMismatchedId = $this->createRetryableOrder($account, '2000095000000009');
+
+        Http::fake([
+            'https://api.mercadolibre.com/orders/2000095000000007' => Http::response([
+                'status' => 'paid',
+                'seller' => ['id' => 139184271],
+            ], 200),
+            'https://api.mercadolibre.com/orders/2000095000000008' => Http::response([
+                'id' => 2000095000000008,
+                'status' => 'paid',
+            ], 200),
+            'https://api.mercadolibre.com/orders/2000095000000009' => Http::response([
+                'id' => 2000095000009999,
+                'status' => 'paid',
+                'seller' => ['id' => 139184271],
+            ], 200),
+        ]);
+
+        $service = app(SyscomOrderFromMeliService::class);
+
+        $service->syncIfEligible($owner, $orderMissingId);
+        $manualMissingId = $service->retryOrderSafely($owner, $orderMissingId);
+        $this->assertFalse($manualMissingId['ok']);
+        $this->assertSame(503, $manualMissingId['http_status']);
+        $this->assertSame('REMOTE_ORDER_ID_MISSING', $manualMissingId['code']);
+
+        $service->syncIfEligible($owner, $orderMissingSeller);
+        $manualMissingSeller = $service->retryOrderSafely($owner, $orderMissingSeller);
+        $this->assertFalse($manualMissingSeller['ok']);
+        $this->assertSame(503, $manualMissingSeller['http_status']);
+        $this->assertSame('REMOTE_SELLER_ID_MISSING', $manualMissingSeller['code']);
+
+        $service->syncIfEligible($owner, $orderMismatchedId);
+        $manualMismatchedId = $service->retryOrderSafely($owner, $orderMismatchedId);
+        $this->assertFalse($manualMismatchedId['ok']);
+        $this->assertSame(409, $manualMismatchedId['http_status']);
+        $this->assertSame('REMOTE_ORDER_ID_MISMATCH', $manualMismatchedId['code']);
+
+        Http::assertNotSent(static fn ($req): bool => str_contains((string) $req->url(), 'syscom'));
+    }
+
+    /**
+     * Caso 8: Cuenta local sin meli_user_id verificable bloquea manual y automático sin POST a SYSCOM,
+     * incluso si Mercado Libre devolviera HTTP 200 con status=paid.
+     */
+    public function test_account_without_verifiable_meli_user_id_blocks_manual_and_auto_retry_without_post(): void
+    {
+        $owner = User::factory()->create();
+        $account = MeliAccount::create([
+            'user_id' => $owner->id,
+            'meli_user_id' => '   ',
+            'nickname' => 'SIN-SELLER-ID',
+            'access_token' => 'valid-tok',
+            'refresh_token' => 'valid-ref',
+            'expires_at' => now()->addHours(2),
+            'is_default' => true,
+        ]);
+
+        $order = $this->createRetryableOrder($account, '2000095000000010');
+
+        Http::fake([
+            'https://api.mercadolibre.com/orders/2000095000000010' => Http::response([
+                'id' => 2000095000000010,
+                'status' => 'paid',
+                'seller' => ['id' => 139184271],
+            ], 200),
+        ]);
+
+        $service = app(SyscomOrderFromMeliService::class);
+
+        $service->syncIfEligible($owner, $order);
+        $manual = $service->retryOrderSafely($owner, $order);
+
+        $this->assertFalse($manual['ok']);
+        $this->assertSame(422, $manual['http_status']);
+        $this->assertSame('ACCOUNT_SELLER_UNVERIFIABLE', $manual['code']);
+
+        Http::assertNotSent(static fn ($req): bool => str_contains((string) $req->url(), 'syscom'));
+    }
 }

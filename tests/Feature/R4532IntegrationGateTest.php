@@ -636,8 +636,8 @@ class R4532IntegrationGateTest extends TestCase
         ]);
 
         Http::fake([
-            'https://api.mercadolibre.com/orders/2000094030000001' => Http::response(['id' => 2000094030000001, 'status' => 'cancelled'], 200),
-            'https://api.mercadolibre.com/orders/2000094030000002' => Http::response(['id' => 2000094030000002, 'status' => 'paid'], 200),
+            'https://api.mercadolibre.com/orders/2000094030000001' => Http::response(['id' => 2000094030000001, 'status' => 'cancelled', 'seller' => ['id' => 139184271]], 200),
+            'https://api.mercadolibre.com/orders/2000094030000002' => Http::response(['id' => 2000094030000002, 'status' => 'paid', 'seller' => ['id' => 139184271]], 200),
             'https://developers.syscom.mx/api/v1/productos/183737*' => Http::response([
                 'producto_id' => 183737,
                 'modelo' => 'DS-K1A8503EF-B',

@@ -324,6 +324,7 @@ class R453SyscomOrderReliabilityTest extends TestCase
             'https://api.mercadolibre.com/orders/2000020247398210' => Http::response([
                 'id' => 2000020247398210,
                 'status' => 'paid',
+                'seller' => ['id' => 139184271],
             ], 200),
             'https://developers.syscom.mx/api/v1/productos/183737*' => Http::sequence()
                 ->push([

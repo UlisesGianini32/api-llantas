@@ -1542,6 +1542,16 @@ class SyscomOrderFromMeliService
             ];
         }
 
+        $expectedSellerId = trim((string) ($account->meli_user_id ?? ''));
+        if ($expectedSellerId === '') {
+            return [
+                'ok' => false,
+                'http_status' => 422,
+                'code' => 'ACCOUNT_SELLER_UNVERIFIABLE',
+                'message' => 'La cuenta Mercado Libre propietaria no tiene meli_user_id verificable; reintento bloqueado (fail-closed).',
+            ];
+        }
+
         $api = app(MeliAccountApiClient::class);
 
         try {
@@ -1591,9 +1601,18 @@ class SyscomOrderFromMeliService
             ];
         }
 
-        $remoteOrderId = trim((string) ($data['id'] ?? ''));
+        $rawRemoteOrderId = $data['id'] ?? null;
+        $remoteOrderId = is_scalar($rawRemoteOrderId) ? trim((string) $rawRemoteOrderId) : '';
         $expectedOrderId = trim((string) $order->order_id);
-        if ($remoteOrderId !== '' && $remoteOrderId !== $expectedOrderId) {
+        if ($remoteOrderId === '' || $expectedOrderId === '') {
+            return [
+                'ok' => false,
+                'http_status' => 503,
+                'code' => 'REMOTE_ORDER_ID_MISSING',
+                'message' => 'La respuesta remota de Mercado Libre no incluyó un identificador de orden verificable; reintento bloqueado (fail-closed).',
+            ];
+        }
+        if ($remoteOrderId !== $expectedOrderId) {
             return [
                 'ok' => false,
                 'http_status' => 409,
@@ -1602,9 +1621,17 @@ class SyscomOrderFromMeliService
             ];
         }
 
-        $expectedSellerId = trim((string) ($account->meli_user_id ?? ''));
-        $remoteSellerId = trim((string) data_get($data, 'seller.id', ''));
-        if ($expectedSellerId !== '' && $remoteSellerId !== '' && $remoteSellerId !== $expectedSellerId) {
+        $rawRemoteSellerId = data_get($data, 'seller.id');
+        $remoteSellerId = is_scalar($rawRemoteSellerId) ? trim((string) $rawRemoteSellerId) : '';
+        if ($remoteSellerId === '') {
+            return [
+                'ok' => false,
+                'http_status' => 503,
+                'code' => 'REMOTE_SELLER_ID_MISSING',
+                'message' => 'La respuesta remota de Mercado Libre no incluyó un identificador de vendedor verificable; reintento bloqueado (fail-closed).',
+            ];
+        }
+        if ($remoteSellerId !== $expectedSellerId) {
             return [
                 'ok' => false,
                 'http_status' => 409,

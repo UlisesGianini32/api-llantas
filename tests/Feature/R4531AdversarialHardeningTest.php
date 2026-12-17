@@ -161,6 +161,7 @@ class R4531AdversarialHardeningTest extends TestCase
             'https://api.mercadolibre.com/orders/2000099900000004' => Http::response([
                 'id' => 2000099900000004,
                 'status' => 'cancelled',
+                'seller' => ['id' => 139184271],
             ], 200),
         ]);
 
@@ -191,6 +192,7 @@ class R4531AdversarialHardeningTest extends TestCase
             'https://api.mercadolibre.com/orders/2000099900000005' => Http::response([
                 'id' => 2000099900000005,
                 'status' => 'paid',
+                'seller' => ['id' => 139184271],
             ], 200),
             'https://developers.syscom.mx/api/v1/productos/183737*' => Http::response([
                 'producto_id' => 183737,
