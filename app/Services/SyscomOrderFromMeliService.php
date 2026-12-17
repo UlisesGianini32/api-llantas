@@ -1047,7 +1047,7 @@ class SyscomOrderFromMeliService
         }
 
         try {
-            $order = MeliOrder::query()->with(['items'])->find($order->id);
+            $order = MeliOrder::query()->with(['items', 'meliAccount.user'])->find($order->id);
             if (! $order) {
                 return;
             }
@@ -1073,7 +1073,12 @@ class SyscomOrderFromMeliService
                 return;
             }
 
-            if (! $bypassTemporalWindow && (! $this->isAccountEligible($order) || ! $this->isWithinAutomaticWindow($order))) {
+            // Verificar siempre cuenta elegible (nunca omitir cuenta en reintentos).
+            if (! $this->isAccountEligible($order)) {
+                return;
+            }
+
+            if (! $bypassTemporalWindow && ! $this->isWithinAutomaticWindow($order)) {
                 return;
             }
 
@@ -1091,16 +1096,76 @@ class SyscomOrderFromMeliService
                 return;
             }
 
+            // P0-03: Si es un reintento automático de una compra previamente rechazada, aplicar las mismas
+            // verificaciones previas que un reintento manual: vigencia remota `paid` en ML y existencia
+            // confirmada en Hermosillo antes de emitir POST /carrito/generar.
+            $isAutoRetry = $this->isRetryAttempt($order);
+            if ($isAutoRetry) {
+                $verifyRemoteMeli = (bool) config('syscom.orders_from_meli.verify_remote_meli_order_before_retry', true);
+                if ($verifyRemoteMeli && $order->meliAccount && filled($order->meliAccount->access_token)) {
+                    $remoteCheck = $this->verifyRemoteMeliOrderPaid($order);
+                    if (! $remoteCheck['ok']) {
+                        Log::warning('ML->SYSCOM auto-retry abortado por verificación remota de orden ML', [
+                            'meli_order_id' => $order->order_id,
+                            'code' => $remoteCheck['code'],
+                            'message' => $remoteCheck['message'],
+                        ]);
+
+                        return;
+                    }
+                }
+
+                $verifyStock = (bool) config('syscom.orders_from_meli.verify_stock_before_retry', true);
+                if ($verifyStock) {
+                    $stockCheck = $this->verifyHermosilloStockBeforeRetry($productos);
+                    if (! $stockCheck['ok']) {
+                        $code = $stockCheck['code'];
+                        $errMsg = $stockCheck['message'];
+                        $this->persistAttemptOutcome(
+                            order: $order,
+                            trigger: 'auto_retry_stock_check',
+                            outcome: $code === self::CODE_OUT_OF_STOCK ? 'out_of_stock' : 'stock_check_failed',
+                            errorCode: $code,
+                            errorMessage: $errMsg,
+                            folio: null,
+                            httpStatus: $stockCheck['http_status'] ?? null,
+                            rawResponse: $stockCheck['raw'] ?? null,
+                            markSynced: false,
+                            scheduleNextRetry: true,
+                            actingUserId: (int) $user->id,
+                            accountOwnerUserId: (int) $ownerUser->id,
+                            incrementAttemptCount: true,
+                        );
+
+                        Log::info('ML->SYSCOM auto-retry detenido por pre-check de stock Hermosillo', [
+                            'meli_order_id' => $order->order_id,
+                            'code' => $code,
+                        ]);
+
+                        return;
+                    }
+                }
+            }
+
             $this->executeSyscomOrderPost(
                 user: $ownerUser,
                 order: $order,
                 productos: $productos,
-                trigger: $bypassTemporalWindow ? 'targeted_sync' : 'auto_sync',
+                trigger: $isAutoRetry ? 'auto_retry' : ($bypassTemporalWindow ? 'targeted_sync' : 'auto_sync'),
                 actingUserId: (int) $user->id,
             );
         } finally {
             $lock?->release();
         }
+    }
+
+    private function isRetryAttempt(MeliOrder $order): bool
+    {
+        if ((int) ($order->syscom_order_attempt_count ?? 0) > 0) {
+            return true;
+        }
+
+        return trim((string) ($order->syscom_order_error ?? '')) !== '';
     }
 
     /**

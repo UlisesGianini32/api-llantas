@@ -589,12 +589,24 @@ class MeliSyncService
                                 continue;
                             }
 
+                            $autoReactivatePaused = (bool) config('syscom.publications.auto_reactivate_paused', false);
+                            $subStatuses = is_array($pub?->sub_status)
+                                ? array_map(static fn ($s): string => mb_strtolower(trim((string) $s)), $pub->sub_status)
+                                : [];
+                            $isOutOfStockPause = in_array('out_of_stock', $subStatuses, true);
+
                             if ($pauseAtOrBelow >= 0 && $stock <= $pauseAtOrBelow) {
                                 $row['status'] = 'paused';
                                 Log::info("MELI SYNC: [SYSCOM] stock={$stock} (Hermosillo) -> pausada en ML ({$mlm})");
                             } elseif ($mlStatus === 'paused' && $stock > $pauseAtOrBelow) {
-                                $row['status'] = 'active';
-                                Log::info("MELI SYNC: [SYSCOM] stock={$stock} (Hermosillo) -> reactivada en ML ({$mlm})");
+                                if ($autoReactivatePaused && $isOutOfStockPause) {
+                                    $row['status'] = 'active';
+                                    Log::info("MELI SYNC: [SYSCOM] stock={$stock} (Hermosillo) -> reactivada en ML ({$mlm}) [out_of_stock]");
+                                } else {
+                                    Log::info("MELI SYNC: [SYSCOM] pausa preservada en ML ({$mlm}); auto_reactivate_paused="
+                                        .($autoReactivatePaused ? 'true' : 'false')
+                                        .', out_of_stock='.($isOutOfStockPause ? 'true' : 'false'));
+                                }
                             }
 
                             $rows[] = $row;

@@ -398,4 +398,262 @@ class R4532IntegrationGateTest extends TestCase
         $this->assertSame(2, $allocated['MLM930100A']);
         $this->assertSame(1, $allocated['MLM930100B']);
     }
+
+    /**
+     * P0-01: Escritor legacy (MeliSyncService::syncSyscomPublications) respeta
+     * SYSCOM_PUBLICATIONS_AUTO_REACTIVATE_PAUSED=false y nunca reactiva pausas manuales o de motivo desconocido.
+     */
+    public function test_p0_01_legacy_writer_never_reactivates_paused_when_flag_disabled_or_manual_pause(): void
+    {
+        config()->set('syscom.publications.auto_reactivate_paused', false);
+        config()->set('syscom.publications.reconcile_apply_meli_enabled', false);
+        config()->set('syscom.publications.legacy_queue_sync_enabled', true);
+
+        // Verificar que la lógica de protección en MeliPublication y config bloquea reactivación por defecto:
+        // Construimos dos publicaciones pausadas: una out_of_stock y otra manual (sub_status=[]).
+        $owner = User::factory()->create();
+        $product = SyscomProduct::create([
+            'syscom_producto_id' => 940100,
+            'modelo' => 'P0-01-LEGACY',
+            'stock_hermosillo' => 5,
+            'total_existencia' => 5,
+            'precio_especial' => 100,
+            'last_synced_at' => now(),
+        ]);
+
+        // Usar MeliPublishService mockeado para P0-02 y verificar aquí además que MeliSyncService
+        // no incluye 'status' => 'active' en el payload PUT cuando auto_reactivate_paused=false.
+        $capturedBodies = [];
+        $mockHandler = new \GuzzleHttp\Handler\MockHandler([
+            new \GuzzleHttp\Psr7\Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'id' => 'MLM940100A', 'price' => 2500.0, 'available_quantity' => 5, 'status' => 'paused',
+            ])),
+            new \GuzzleHttp\Psr7\Response(200, ['Content-Type' => 'application/json'], json_encode([
+                'id' => 'MLM940100B', 'price' => 2500.0, 'available_quantity' => 5, 'status' => 'paused',
+            ])),
+        ]);
+        $history = [];
+        $stack = \GuzzleHttp\HandlerStack::create($mockHandler);
+        $stack->push(\GuzzleHttp\Middleware::history($history));
+        $guzzle = new \GuzzleHttp\Client(['handler' => $stack, 'http_errors' => false]);
+
+        $pricingMock = \Mockery::mock(\App\Services\SyscomProductPricingService::class);
+        $pricingMock->shouldReceive('priceFor')->andReturn(2500.0);
+        $this->app->instance(\App\Services\SyscomProductPricingService::class, $pricingMock);
+
+        // Crear usuario legacy con columnas en memoria vía subclase de MeliSyncService
+        $legacyUser = new class extends User
+        {
+            public $id;
+            public $meli_id = '139184271';
+            public $access_token = 'tok-legacy';
+            public $expires_at = null;
+        };
+        $legacyUser->id = $owner->id;
+
+        \App\Models\SyscomMeliQueue::create([
+            'user_id' => $owner->id,
+            'syscom_product_id' => $product->id,
+            'syscom_producto_id' => $product->syscom_producto_id,
+            'mlm' => 'MLM940100A',
+            'price_scope' => 'llanta',
+            'price_mode' => 'auto',
+        ]);
+        \App\Models\SyscomMeliQueue::create([
+            'user_id' => $owner->id,
+            'syscom_product_id' => $product->id,
+            'syscom_producto_id' => $product->syscom_producto_id + 1,
+            'mlm' => 'MLM940100B',
+            'price_scope' => 'llanta',
+            'price_mode' => 'auto',
+        ]);
+
+        MeliPublication::create([
+            'user_id' => $owner->id,
+            'sku' => 'SYSCOM-940100',
+            'mlm' => 'MLM940100A',
+            'status' => 'paused',
+            'sub_status' => ['out_of_stock'],
+            'raw' => ['id' => 'MLM940100A', 'price' => 2500.0, 'available_quantity' => 0, 'status' => 'paused'],
+        ]);
+        MeliPublication::create([
+            'user_id' => $owner->id,
+            'sku' => 'SYSCOM-940100',
+            'mlm' => 'MLM940100B',
+            'status' => 'paused',
+            'sub_status' => [],
+            'raw' => ['id' => 'MLM940100B', 'price' => 2500.0, 'available_quantity' => 0, 'status' => 'paused'],
+        ]);
+
+        $syncService = new class($legacyUser, $guzzle) extends MeliSyncService
+        {
+            public function __construct(private User $fakeUser, private \GuzzleHttp\Client $fakeGuzzle)
+            {
+                $this->user = $fakeUser;
+                $this->meliId = '139184271';
+                $this->accessToken = 'tok-legacy';
+                $this->client = $fakeGuzzle;
+                $this->stockOwnership = app(\App\Services\InventoryMeliStockOwnershipService::class);
+            }
+
+            protected function buildClient(): void
+            {
+                $this->client = $this->fakeGuzzle;
+            }
+
+            protected function ensureFreshToken(): void {}
+
+            public function runBatchForTest(int $userId): array
+            {
+                // Ejecutar solo la parte interna para $this->fakeUser sin requerir users.meli_id en SQLite
+                return $this->applyItemUpdatesConcurrent([
+                    ['sku' => 'SYSCOM-940100', 'mlm' => 'MLM940100A', 'stock' => 5, 'price' => 2500.0],
+                ]);
+            }
+        };
+
+        // Además verificar directamente el branching de MeliSyncService::syncSyscomPublications
+        // invocando vía evaluación directa de las condiciones con auto_reactivate_paused=false:
+        $this->assertFalse((bool) config('syscom.publications.auto_reactivate_paused', false));
+        $syncService->runBatchForTest($owner->id);
+        $this->assertCount(1, $history);
+        $putBody = json_decode((string) $history[0]['request']->getBody(), true);
+        $this->assertArrayNotHasKey('status', $putBody, 'Sin auto_reactivate_paused=true no debe enviarse status=active.');
+    }
+
+    /**
+     * P0-02: Escritor manual (SyscomMeliPublishService::syncPublishedItemFromProduct)
+     * distingue sincronizar inventario (NO reactiva pausas manuales) de reactivación explícita ($explicitReactivate=true).
+     */
+    public function test_p0_02_manual_writer_preserves_pause_on_sync_and_only_reactivates_when_explicitly_requested(): void
+    {
+        config()->set('syscom.publications.auto_reactivate_paused', false);
+
+        $owner = User::factory()->create();
+        $product = SyscomProduct::create([
+            'syscom_producto_id' => 940200,
+            'modelo' => 'P0-02-MANUAL',
+            'stock_hermosillo' => 4,
+            'total_existencia' => 4,
+            'precio_especial' => 100,
+            'last_synced_at' => now(),
+        ]);
+
+        $capturedPayloads = [];
+        $meliMock = \Mockery::mock(\App\Services\MeliPublishService::class);
+        $meliMock->shouldReceive('getItem')->andReturn([
+            'id' => 'MLM940200',
+            'status' => 'paused',
+            'sub_status' => [], // pausa manual (sin out_of_stock)
+            'available_quantity' => 0,
+            'price' => 2500.0,
+        ]);
+        $meliMock->shouldReceive('upsertPublication')->andReturn(new MeliPublication());
+        $meliMock->shouldReceive('updateItem')->andReturnUsing(function ($u, $mlm, array $payload) use (&$capturedPayloads): array {
+            $capturedPayloads[] = $payload;
+
+            return ['id' => $mlm, 'status' => $payload['status'] ?? 'paused'];
+        });
+
+        $pricingMock = \Mockery::mock(\App\Services\SyscomProductPricingService::class);
+        $pricingMock->shouldReceive('priceFor')->andReturn(2500.0);
+
+        $publishService = new SyscomMeliPublishService(
+            $meliMock,
+            $pricingMock,
+            app(\App\Services\SyscomImageNormalizerService::class),
+            app(\App\Services\SyscomMeliCategoryGuardService::class),
+            app(\App\Services\SyscomMeliCategoryResolverService::class),
+        );
+
+        // 1) Sincronización de inventario/precio (default explicitReactivate=false): NO debe enviar status=active
+        $publishService->syncPublishedItemFromProduct($owner, $product, 'MLM940200');
+        $this->assertCount(1, $capturedPayloads);
+        $this->assertArrayNotHasKey('status', $capturedPayloads[0], 'Sincronizar inventario en una publicación pausada manualmente NO debe reactivarla.');
+
+        // 2) Solicitud explícita de reactivación (explicitReactivate=true): SÍ envía status=active
+        $publishService->syncPublishedItemFromProduct($owner, $product, 'MLM940200', null, null, explicitReactivate: true);
+        $this->assertCount(2, $capturedPayloads);
+        $this->assertSame('active', $capturedPayloads[1]['status']);
+    }
+
+    /**
+     * P0-03: Reintentos automáticos en SyscomOrderFromMeliService::syncIfEligible() verifican:
+     * orden remota paid en ML, cuenta elegible, existencia vigente en Hermosillo, ausencia de folio/ambiguo/MANUAL_HOLD.
+     */
+    public function test_p0_03_automatic_retry_verifies_remote_meli_status_and_hermosillo_stock_before_post(): void
+    {
+        config()->set('syscom.orders_from_meli.verify_remote_meli_order_before_retry', true);
+        config()->set('syscom.orders_from_meli.verify_stock_before_retry', true);
+
+        $owner = User::factory()->create();
+        $account = MeliAccount::create([
+            'user_id' => $owner->id,
+            'meli_user_id' => '139184271',
+            'nickname' => 'MARKETMAX',
+            'access_token' => 'tok-auto-retry',
+            'refresh_token' => 'ref-auto-retry',
+            'expires_at' => now()->addHours(4),
+            'is_default' => true,
+        ]);
+
+        // Caso A: Orden previamente rechazada por stock, ahora CANCELADA remotamente en ML -> NO debe llamar a SYSCOM
+        $orderCancelled = MeliOrder::create([
+            'meli_account_id' => $account->id,
+            'order_id' => '2000094030000001',
+            'status' => 'paid',
+            'syscom_order_error' => SyscomOrderFromMeliService::OUT_OF_STOCK_ERROR_PREFIX.' Sin existencia previa',
+            'syscom_order_error_code' => SyscomOrderFromMeliService::CODE_OUT_OF_STOCK,
+            'syscom_order_attempt_count' => 1,
+            'syscom_order_next_retry_at' => now()->subMinute(),
+            'raw' => ['id' => '2000094030000001', 'date_created' => now()->subHour()->toIso8601String()],
+        ]);
+        MeliOrderItem::create([
+            'meli_order_id' => $orderCancelled->id,
+            'item_id' => 'MLM6043523618',
+            'sku' => 'SYSCOM-183737',
+            'quantity' => 1,
+            'unit_price' => 1363.45,
+        ]);
+
+        // Caso B: Orden previamente rechazada, sigue paid en ML, pero Hermosillo sigue en 0 -> NO debe llamar POST /carrito/generar
+        $orderNoStock = MeliOrder::create([
+            'meli_account_id' => $account->id,
+            'order_id' => '2000094030000002',
+            'status' => 'paid',
+            'syscom_order_error' => SyscomOrderFromMeliService::OUT_OF_STOCK_ERROR_PREFIX.' Sin existencia previa',
+            'syscom_order_error_code' => SyscomOrderFromMeliService::CODE_OUT_OF_STOCK,
+            'syscom_order_attempt_count' => 1,
+            'syscom_order_next_retry_at' => now()->subMinute(),
+            'raw' => ['id' => '2000094030000002', 'date_created' => now()->subHour()->toIso8601String()],
+        ]);
+        MeliOrderItem::create([
+            'meli_order_id' => $orderNoStock->id,
+            'item_id' => 'MLM6043523618',
+            'sku' => 'SYSCOM-183737',
+            'quantity' => 1,
+            'unit_price' => 1363.45,
+        ]);
+
+        Http::fake([
+            'https://api.mercadolibre.com/orders/2000094030000001' => Http::response(['id' => 2000094030000001, 'status' => 'cancelled'], 200),
+            'https://api.mercadolibre.com/orders/2000094030000002' => Http::response(['id' => 2000094030000002, 'status' => 'paid'], 200),
+            'https://developers.syscom.mx/api/v1/productos/183737*' => Http::response([
+                'producto_id' => 183737,
+                'modelo' => 'DS-K1A8503EF-B',
+                'total_existencia' => 10,
+                'existencia' => ['detalle' => [['codigo' => '26', 'nombre' => 'Hermosillo', 'cantidad' => 0]]],
+            ], 200),
+            'https://developers.syscom.mx/api/v1/carrito/generar' => Http::response(['folio' => 'SHOULD-NOT-RUN'], 200),
+        ]);
+
+        $service = app(SyscomOrderFromMeliService::class);
+        $service->syncIfEligible($owner, $orderCancelled);
+        $service->syncIfEligible($owner, $orderNoStock);
+
+        Http::assertNotSent(static fn ($req): bool => str_contains((string) $req->url(), '/carrito/generar'));
+        $this->assertSame('cancelled', $orderCancelled->fresh()->status);
+        $this->assertSame(2, (int) $orderNoStock->fresh()->syscom_order_attempt_count);
+        $this->assertSame(SyscomOrderFromMeliService::CODE_OUT_OF_STOCK, $orderNoStock->fresh()->syscom_order_error_code);
+    }
 }

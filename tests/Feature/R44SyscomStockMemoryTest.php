@@ -173,11 +173,14 @@ class R44SyscomStockMemoryTest extends TestCase
             'last_price_synced_at' => now()->addMinute(),
         ]);
 
+        config()->set('syscom.publications.auto_reactivate_paused', true);
+
         MeliPublication::create([
             'user_id' => $user1->id,
             'mlm' => 'MLM-P3-REACTIVATE',
             'sku' => 'SYSCOM-100003',
             'status' => 'paused',
+            'sub_status' => ['out_of_stock'],
             'raw' => ['id' => 'MLM-P3-REACTIVATE', 'price' => 500.0, 'available_quantity' => 0, 'status' => 'paused'],
         ]);
 
