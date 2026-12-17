@@ -1083,6 +1083,15 @@ class SyscomOrderFromMeliService
             }
 
             $ownerUser = $this->resolveOwnerUserForOrder($order, $user);
+            if (! $ownerUser) {
+                Log::warning('ML->SYSCOM: orden omitida por ausencia de usuario propietario de la cuenta vendedora (sin fallback a otro usuario)', [
+                    'meli_order_id' => $order->order_id,
+                    'meli_account_id' => $order->meli_account_id,
+                ]);
+
+                return;
+            }
+
             $productos = $this->aggregateProductosForSyscom($ownerUser, $order);
 
             if ($productos === []) {
@@ -1096,17 +1105,18 @@ class SyscomOrderFromMeliService
                 return;
             }
 
-            // P0-03: Si es un reintento automático de una compra previamente rechazada, aplicar las mismas
-            // verificaciones previas que un reintento manual: vigencia remota `paid` en ML y existencia
-            // confirmada en Hermosillo antes de emitir POST /carrito/generar.
+            // P0-03 (Fail-Closed): Si es un reintento automático de una compra previamente rechazada,
+            // exigir verificación remota de vigencia `paid` en ML (sin omitirla si falta cuenta o token)
+            // y existencia confirmada en Hermosillo antes de emitir POST /carrito/generar.
             $isAutoRetry = $this->isRetryAttempt($order);
             if ($isAutoRetry) {
                 $verifyRemoteMeli = (bool) config('syscom.orders_from_meli.verify_remote_meli_order_before_retry', true);
-                if ($verifyRemoteMeli && $order->meliAccount && filled($order->meliAccount->access_token)) {
+                if ($verifyRemoteMeli) {
                     $remoteCheck = $this->verifyRemoteMeliOrderPaid($order);
                     if (! $remoteCheck['ok']) {
-                        Log::warning('ML->SYSCOM auto-retry abortado por verificación remota de orden ML', [
+                        Log::warning('ML->SYSCOM auto-retry abortado (fail-closed) por verificación remota de orden ML', [
                             'meli_order_id' => $order->order_id,
+                            'meli_account_id' => $order->meli_account_id,
                             'code' => $remoteCheck['code'],
                             'message' => $remoteCheck['message'],
                         ]);
@@ -1401,9 +1411,9 @@ class SyscomOrderFromMeliService
                 ];
             }
 
-            // Verificar vigencia remota de la orden en Mercado Libre (evita comprar órdenes ya canceladas remotamente).
+            // Verificar vigencia remota de la orden en Mercado Libre (fail-closed: nunca se omite por falta de cuenta o token).
             $verifyRemoteMeli = (bool) config('syscom.orders_from_meli.verify_remote_meli_order_before_retry', true);
-            if ($verifyRemoteMeli && $fresh->meliAccount && filled($fresh->meliAccount->access_token)) {
+            if ($verifyRemoteMeli) {
                 $remoteOrderCheck = $this->verifyRemoteMeliOrderPaid($fresh);
                 if (! $remoteOrderCheck['ok']) {
                     return [
@@ -1490,46 +1500,78 @@ class SyscomOrderFromMeliService
         }
     }
 
-    private function resolveOwnerUserForOrder(MeliOrder $order, User $fallbackUser): User
+    private function resolveOwnerUserForOrder(MeliOrder $order, User $fallbackUser): ?User
     {
         if ($order->meli_account_id) {
             $account = $order->relationLoaded('meliAccount')
                 ? $order->meliAccount
                 : MeliAccount::query()->with('user')->find($order->meli_account_id);
 
-            if ($account?->user) {
-                return $account->user;
-            }
+            // Nunca sustituir con el usuario de otra cuenta si la cuenta de la orden no existe o no tiene propietario.
+            return $account?->user;
         }
 
-        return $fallbackUser;
+        if (! (bool) config('syscom.orders_from_meli.require_meli_account', true)) {
+            return $fallbackUser;
+        }
+
+        return null;
     }
 
     /**
-     * Consulta de solo lectura a Mercado Libre para confirmar que la orden sigue `paid`
-     * y no fue cancelada remotamente antes de ejecutar un reintento manual en SYSCOM.
+     * Consulta de solo lectura (fail-closed) a Mercado Libre para confirmar:
+     * 1) Existencia y autenticación válida de la cuenta propietaria (con renovación vía MeliAccountApiClient).
+     * 2) Respuesta HTTP 2xx válida.
+     * 3) Coherencia de identidad de orden (`id`) y vendedor (`seller.id` vs `meli_account.meli_user_id`).
+     * 4) Estado remoto estrictamente `paid` (nunca cancelada ni pendiente).
      *
      * @return array{ok: bool, http_status: int, code: ?string, message: string}
      */
     private function verifyRemoteMeliOrderPaid(MeliOrder $order): array
     {
-        $account = $order->meliAccount;
+        $account = $order->relationLoaded('meliAccount')
+            ? $order->meliAccount
+            : ($order->meli_account_id ? MeliAccount::query()->with('user')->find($order->meli_account_id) : null);
+
         if (! $account) {
             return [
                 'ok' => false,
                 'http_status' => 422,
-                'code' => 'ACCOUNT_NOT_ELIGIBLE',
-                'message' => 'La orden no tiene cuenta Mercado Libre asociada para verificar vigencia remota.',
+                'code' => 'ACCOUNT_NOT_FOUND',
+                'message' => 'La orden no tiene una cuenta Mercado Libre válida asociada para verificar su estado remoto; reintento bloqueado (fail-closed).',
+            ];
+        }
+
+        $api = app(MeliAccountApiClient::class);
+
+        try {
+            $api->ensureFreshAccessToken($account);
+        } catch (\Throwable $e) {
+            return [
+                'ok' => false,
+                'http_status' => 503,
+                'code' => 'ACCOUNT_AUTH_UNAVAILABLE',
+                'message' => 'No fue posible autenticar o renovar el token de la cuenta Mercado Libre propietaria; reintento bloqueado (fail-closed).',
+            ];
+        }
+
+        if (! filled($account->access_token)) {
+            return [
+                'ok' => false,
+                'http_status' => 503,
+                'code' => 'ACCOUNT_AUTH_UNAVAILABLE',
+                'message' => 'La cuenta Mercado Libre propietaria no dispone de access_token vigente tras intentar renovación; reintento bloqueado (fail-closed).',
             ];
         }
 
         try {
-            $resp = app(MeliAccountApiClient::class)->getReadOnly(
+            $resp = $api->request(
                 account: $account,
+                method: 'get',
                 path: '/orders/'.trim((string) $order->order_id),
+                refreshAfterUnauthorized: true,
                 maxAttempts: 2,
             );
-            $remoteStatus = mb_strtolower(trim((string) $resp->json('status', '')));
         } catch (\Throwable $e) {
             return [
                 'ok' => false,
@@ -1538,6 +1580,40 @@ class SyscomOrderFromMeliService
                 'message' => 'No se pudo verificar el estado remoto de la orden en Mercado Libre; reintento bloqueado por seguridad.',
             ];
         }
+
+        $data = $resp->json();
+        if (! $resp->successful() || ! is_array($data)) {
+            return [
+                'ok' => false,
+                'http_status' => 503,
+                'code' => 'REMOTE_ORDER_CHECK_UNAVAILABLE',
+                'message' => 'Mercado Libre no devolvió un payload de orden verificable; reintento bloqueado por seguridad.',
+            ];
+        }
+
+        $remoteOrderId = trim((string) ($data['id'] ?? ''));
+        $expectedOrderId = trim((string) $order->order_id);
+        if ($remoteOrderId !== '' && $remoteOrderId !== $expectedOrderId) {
+            return [
+                'ok' => false,
+                'http_status' => 409,
+                'code' => 'REMOTE_ORDER_ID_MISMATCH',
+                'message' => "La respuesta remota de Mercado Libre ({$remoteOrderId}) no coincide con la orden esperada ({$expectedOrderId}); reintento bloqueado.",
+            ];
+        }
+
+        $expectedSellerId = trim((string) ($account->meli_user_id ?? ''));
+        $remoteSellerId = trim((string) data_get($data, 'seller.id', ''));
+        if ($expectedSellerId !== '' && $remoteSellerId !== '' && $remoteSellerId !== $expectedSellerId) {
+            return [
+                'ok' => false,
+                'http_status' => 409,
+                'code' => 'REMOTE_SELLER_MISMATCH',
+                'message' => "El vendedor remoto ({$remoteSellerId}) no coincide con la cuenta propietaria ({$expectedSellerId}); reintento bloqueado.",
+            ];
+        }
+
+        $remoteStatus = mb_strtolower(trim((string) ($data['status'] ?? '')));
 
         if ($this->isMeliOrderCancelled($remoteStatus)) {
             $order->status = $remoteStatus;
