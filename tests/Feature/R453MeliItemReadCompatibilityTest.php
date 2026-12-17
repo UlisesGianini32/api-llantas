@@ -695,4 +695,442 @@ class R453MeliItemReadCompatibilityTest extends TestCase
         $this->assertNull(Cache::get($cpKey));
         $this->assertNull(Cache::get(TireMeliDiscoveryService::webhookHintKey(1)));
     }
+
+    /**
+     * R4.5.3.1 P0-01 (Caso 1): GET individual para MLM A devuelve body.id = MLM B.
+     * - Rechaza respuesta, registra remote_item_id_mismatch, conserva pendiente,
+     *   NO vincula ni emite PUT, y NO reporta éxito.
+     */
+    public function test_individual_get_rejects_mismatched_body_id_without_linking_or_putting(): void
+    {
+        Llanta::query()->create(['sku' => 'SKU-MISMATCH-A', 'stock' => 12, 'precio_ML' => 1500.00]);
+        Llanta::query()->create(['sku' => 'SKU-MISMATCH-B', 'stock' => 12, 'precio_ML' => 1500.00]);
+
+        $putCalls = 0;
+        Http::fake(function (Request $request) use (&$putCalls) {
+            $url = urldecode($request->url());
+            if ($request->method() === 'GET' && str_contains($url, '/items/search')) {
+                return Http::response(['results' => ['MLMA001']], 200);
+            }
+            if ($request->method() === 'GET' && str_contains($url, '/items/MLMA001')) {
+                // Respuesta corrupta: devuelve body.id=MLMB002 cuando se solicitó MLMA001
+                return Http::response([
+                    'id' => 'MLMB002',
+                    'seller_id' => 139184271,
+                    'status' => 'active',
+                    'available_quantity' => 1,
+                    'price' => 1500.00,
+                    'seller_custom_field' => 'SKU-MISMATCH-A',
+                ], 200);
+            }
+            if ($request->method() === 'PUT') {
+                $putCalls++;
+
+                return Http::response(['id' => 'MLMB002'], 200);
+            }
+
+            return Http::response([], 404);
+        });
+
+        $discover = app(TireMeliDiscoveryService::class)->discover([
+            'apply' => true,
+            'account' => '1',
+            'skus' => ['SKU-MISMATCH-A'],
+        ]);
+
+        $this->assertFalse($discover['ok']);
+        $this->assertSame('identity_mismatch', $discover['outcome']);
+        $this->assertTrue($discover['partial_run']);
+        $this->assertSame(0, $discover['stats']['items_inspected']);
+        $this->assertSame(1, $discover['stats']['identity_mismatches']);
+        $this->assertSame('remote_item_id_mismatch', $discover['issues'][0]['type'] ?? null);
+        $this->assertDatabaseMissing('meli_publications', ['mlm' => 'MLMA001']);
+        $this->assertDatabaseMissing('meli_publications', ['mlm' => 'MLMB002']);
+
+        // También en Sync: jamás emitir PUT si GET /items/MLMA001 devuelve body.id=MLMB002
+        MeliPublication::query()->create([
+            'user_id' => $this->user->id,
+            'meli_account_id' => 1,
+            'sku' => 'SKU-MISMATCH-A',
+            'mlm' => 'MLMA001',
+            'status' => 'active',
+            'is_current' => true,
+        ]);
+
+        $sync = app(TireMeliSyncService::class)->sync([
+            'apply' => true,
+            'account' => '1',
+            'mlms' => ['MLMA001'],
+        ]);
+
+        $this->assertFalse($sync['ok']);
+        $this->assertSame('identity_mismatch', $sync['outcome']);
+        $this->assertSame(0, $putCalls);
+        $this->assertSame(1, $sync['stats']['identity_mismatches']);
+    }
+
+    /**
+     * R4.5.3.1 P0-01 (Casos 2 y 3):
+     * - Multiget devuelve un MLM ajeno al lote solicitado.
+     * - Multiget devuelve IDs duplicados o contradictorios.
+     * Ambos se rechazan con remote_item_id_mismatch, conservan pendientes y no vinculan ni escriben.
+     */
+    public function test_multiget_rejects_foreign_duplicate_and_contradictory_ids(): void
+    {
+        Llanta::query()->create(['sku' => 'SKU-MG-1', 'stock' => 10, 'precio_ML' => 1400.00]);
+        Llanta::query()->create(['sku' => 'SKU-MG-2', 'stock' => 10, 'precio_ML' => 1400.00]);
+
+        $scenario = 'foreign';
+        Http::fake(function (Request $request) use (&$scenario) {
+            $url = urldecode($request->url());
+            if (str_contains($url, '/items/search')) {
+                return Http::response(['results' => ['MLMMG1', 'MLMMG2'], 'scroll_id' => null], 200);
+            }
+            if (str_contains($url, '/items?ids=')) {
+                if ($scenario === 'foreign') {
+                    // Devuelve MLMMG1 válido + MLMFOREIGN ajeno al lote (falta MLMMG2)
+                    return Http::response([
+                        ['code' => 200, 'body' => ['id' => 'MLMMG1', 'seller_id' => 139184271, 'status' => 'active', 'seller_custom_field' => 'SKU-MG-1']],
+                        ['code' => 200, 'body' => ['id' => 'MLMFOREIGN', 'seller_id' => 139184271, 'status' => 'active', 'seller_custom_field' => 'SKU-MG-2']],
+                    ], 200);
+                }
+
+                // Escenario duplicado / contradictorio: MLMMG2 aparece 2 veces (200 y 404)
+                return Http::response([
+                    ['code' => 200, 'body' => ['id' => 'MLMMG2', 'seller_id' => 139184271, 'status' => 'active', 'seller_custom_field' => 'SKU-MG-2']],
+                    ['code' => 404, 'body' => ['id' => 'MLMMG2', 'message' => 'Not found']],
+                ], 200);
+            }
+
+            return Http::response([], 404);
+        });
+
+        // 1) Multiget con ID ajeno: MLMMG1 se vincula, MLMFOREIGN se rechaza, MLMMG2 se conserva pendiente en checkpoint
+        $rForeign = app(TireMeliDiscoveryService::class)->discover([
+            'apply' => true,
+            'account' => '1',
+            'mode' => 'scan',
+        ]);
+        $this->assertTrue($rForeign['partial_run']);
+        $this->assertNotSame('success', $rForeign['outcome']);
+        $this->assertSame(1, $rForeign['stats']['identity_mismatches']);
+        $this->assertDatabaseHas('meli_publications', ['mlm' => 'MLMMG1']);
+        $this->assertDatabaseMissing('meli_publications', ['mlm' => 'MLMFOREIGN']);
+        $this->assertDatabaseMissing('meli_publications', ['mlm' => 'MLMMG2']);
+
+        $cpKey = TireMeliDiscoveryService::checkpointKey('scan', 1, substr(hash('sha256', '1|'), 0, 12));
+        $this->assertSame(['MLMMG2'], Cache::get($cpKey)['pending_ids'] ?? null);
+
+        // 2) Multiget con duplicado/contradictorio para MLMMG2: se invalida por completo, no se vincula y se conserva pendiente
+        $scenario = 'contradictory';
+        Cache::forget($cpKey);
+        MeliPublication::query()->where('mlm', 'MLMMG1')->delete();
+
+        $rDup = app(TireMeliDiscoveryService::class)->discover([
+            'apply' => true,
+            'account' => '1',
+            'mode' => 'scan',
+        ]);
+        $this->assertFalse($rDup['ok']);
+        $this->assertSame('identity_mismatch', $rDup['outcome']);
+        $this->assertTrue($rDup['partial_run']);
+        $this->assertGreaterThanOrEqual(1, $rDup['stats']['identity_mismatches']);
+        $this->assertDatabaseMissing('meli_publications', ['mlm' => 'MLMMG2']);
+        $this->assertContains('MLMMG2', Cache::get($cpKey)['pending_ids'] ?? []);
+    }
+
+    /**
+     * R4.5.3.1 P1-01 (Casos 4 y 5):
+     * - HTTP 400 y HTTP 404 no generan falso success ni no_matches legítimo.
+     * - PUT fallido (HTTP 400) o no verificado no genera éxito completo.
+     */
+    public function test_http_400_404_and_failed_or_unverified_puts_never_report_clean_success(): void
+    {
+        Llanta::query()->create(['sku' => 'SKU-ERR-404', 'stock' => 10, 'precio_ML' => 1600.00]);
+        Llanta::query()->create(['sku' => 'SKU-ERR-400', 'stock' => 10, 'precio_ML' => 1600.00]);
+        Llanta::query()->create(['sku' => 'SKU-PUT-FAIL', 'stock' => 10, 'precio_ML' => 1600.00]);
+        Llanta::query()->create(['sku' => 'SKU-PUT-UNVER', 'stock' => 10, 'precio_ML' => 1600.00]);
+
+        Http::fake(function (Request $request) {
+            $url = urldecode($request->url());
+            if ($request->method() === 'GET' && str_contains($url, '/items/MLMNOTFOUND')) {
+                return Http::response(['message' => 'Item not found'], 404);
+            }
+            if ($request->method() === 'GET' && str_contains($url, '/items/MLMBADREQ')) {
+                return Http::response(['message' => 'Invalid item id'], 400);
+            }
+            if ($request->method() === 'GET' && str_contains($url, '/items/MLMPUTFAIL')) {
+                return Http::response([
+                    'id' => 'MLMPUTFAIL',
+                    'seller_id' => 139184271,
+                    'status' => 'active',
+                    'available_quantity' => 2,
+                    'price' => 1600.00,
+                    'seller_custom_field' => 'SKU-PUT-FAIL',
+                ], 200);
+            }
+            if ($request->method() === 'PUT' && str_contains($url, '/items/MLMPUTFAIL')) {
+                return Http::response(['message' => 'Validation error on quantity'], 400);
+            }
+            if ($request->method() === 'GET' && str_contains($url, '/items/MLMPUTUNVER')) {
+                return Http::response([
+                    'id' => 'MLMPUTUNVER',
+                    'seller_id' => 139184271,
+                    'status' => 'active',
+                    'available_quantity' => 2,
+                    'price' => 1600.00,
+                    'seller_custom_field' => 'SKU-PUT-UNVER',
+                ], 200);
+            }
+            if ($request->method() === 'PUT' && str_contains($url, '/items/MLMPUTUNVER')) {
+                // Devuelve cantidad distinta (3 vs 10 enviados) -> unverified_puts=1
+                return Http::response([
+                    'id' => 'MLMPUTUNVER',
+                    'seller_id' => 139184271,
+                    'status' => 'active',
+                    'available_quantity' => 3,
+                    'price' => 1600.00,
+                ], 200);
+            }
+
+            return Http::response([], 404);
+        });
+
+        // 1) Discover HTTP 404 -> ok=false, outcome=not_found (jamás success ni no_matches), CLI exit code 1
+        $code404 = Artisan::call('llantas:meli-discover', [
+            '--account' => '1',
+            '--mlm' => 'MLMNOTFOUND',
+            '--json' => true,
+        ]);
+        $this->assertSame(1, $code404);
+        $json404 = json_decode(Artisan::output(), true);
+        $this->assertFalse($json404['ok']);
+        $this->assertSame('not_found', $json404['outcome']);
+        $this->assertSame(1, $json404['stats']['not_found_errors']);
+
+        // 2) Discover HTTP 400 -> ok=false, outcome=invalid_request, CLI exit code 1
+        $code400 = Artisan::call('llantas:meli-discover', [
+            '--account' => '1',
+            '--mlm' => 'MLMBADREQ',
+            '--json' => true,
+        ]);
+        $this->assertSame(1, $code400);
+        $json400 = json_decode(Artisan::output(), true);
+        $this->assertFalse($json400['ok']);
+        $this->assertSame('invalid_request', $json400['outcome']);
+        $this->assertSame(1, $json400['stats']['bad_request_errors']);
+
+        // 3) Sync PUT fallido (HTTP 400) -> ok=false, outcome=write_failed, partial_run=true
+        MeliPublication::query()->create([
+            'user_id' => $this->user->id,
+            'meli_account_id' => 1,
+            'sku' => 'SKU-PUT-FAIL',
+            'mlm' => 'MLMPUTFAIL',
+            'status' => 'active',
+            'is_current' => true,
+        ]);
+
+        $syncFail = app(TireMeliSyncService::class)->sync([
+            'apply' => true,
+            'account' => '1',
+            'mlms' => ['MLMPUTFAIL'],
+        ]);
+        $this->assertFalse($syncFail['ok']);
+        $this->assertSame('write_failed', $syncFail['outcome']);
+        $this->assertTrue($syncFail['partial_run']);
+        $this->assertSame(1, $syncFail['stats']['failed']);
+
+        // 4) Sync PUT no verificado -> ok=false, outcome=write_failed, partial_run=true
+        MeliPublication::query()->create([
+            'user_id' => $this->user->id,
+            'meli_account_id' => 1,
+            'sku' => 'SKU-PUT-UNVER',
+            'mlm' => 'MLMPUTUNVER',
+            'status' => 'active',
+            'is_current' => true,
+        ]);
+
+        $syncUnver = app(TireMeliSyncService::class)->sync([
+            'apply' => true,
+            'account' => '1',
+            'mlms' => ['MLMPUTUNVER'],
+        ]);
+        $this->assertFalse($syncUnver['ok']);
+        $this->assertSame('write_failed', $syncUnver['outcome']);
+        $this->assertTrue($syncUnver['partial_run']);
+        $this->assertSame(1, $syncUnver['stats']['unverified_puts']);
+    }
+
+    /**
+     * R4.5.3.1 P1-02 (Caso 6):
+     * - Lote parcialmente leído en lectura individual: ítem 1 devuelve 200, ítem 2 devuelve HTTP 403 real.
+     * - En --apply: CERO PUTs emitidos tras el bloqueo de cuenta (incluso para ítem 1 ya descargado)
+     *   y checkpoint conservado sin avanzar cursor.
+     * - En dry-run: puede mostrar la vista previa del ítem 1 ya leído, reportando claramente partial_run=true.
+     */
+    public function test_account_blocked_mid_batch_prevents_all_puts_in_apply_while_dry_run_previews_partial(): void
+    {
+        Llanta::query()->create(['sku' => 'SKU-BLK-1', 'stock' => 20, 'precio_ML' => 1800.00]);
+        Llanta::query()->create(['sku' => 'SKU-BLK-2', 'stock' => 20, 'precio_ML' => 1800.00]);
+
+        MeliPublication::query()->create([
+            'user_id' => $this->user->id,
+            'meli_account_id' => 1,
+            'sku' => 'SKU-BLK-1',
+            'mlm' => 'MLMBLK1',
+            'status' => 'active',
+            'is_current' => true,
+        ]);
+        MeliPublication::query()->create([
+            'user_id' => $this->user->id,
+            'meli_account_id' => 1,
+            'sku' => 'SKU-BLK-2',
+            'mlm' => 'MLMBLK2',
+            'status' => 'active',
+            'is_current' => true,
+        ]);
+
+        // Forzar lectura individual (multiget ya deprecado en cuenta 1)
+        Cache::put(TireMeliItemReader::multigetDeprecatedCacheKey(1), true, now()->addHours(24));
+
+        $putCalls = [];
+        Http::fake(function (Request $request) use (&$putCalls) {
+            $url = urldecode($request->url());
+            if ($request->method() === 'GET' && str_contains($url, '/items/MLMBLK1')) {
+                return Http::response([
+                    'id' => 'MLMBLK1',
+                    'seller_id' => 139184271,
+                    'status' => 'active',
+                    'available_quantity' => 5,
+                    'price' => 1800.00,
+                    'seller_custom_field' => 'SKU-BLK-1',
+                ], 200);
+            }
+            if ($request->method() === 'GET' && str_contains($url, '/items/MLMBLK2')) {
+                return Http::response(['message' => 'Caller unauthorized', 'error' => 'forbidden'], 403);
+            }
+            if ($request->method() === 'PUT') {
+                $putCalls[] = $url;
+
+                return Http::response(['id' => 'MLMBLK1', 'available_quantity' => 20], 200);
+            }
+
+            return Http::response([], 404);
+        });
+
+        // 1) En --apply: CERO PUTs (ni siquiera para MLMBLK1 ya descargado) y cursor no avanza
+        $applySync = app(TireMeliSyncService::class)->sync([
+            'apply' => true,
+            'account' => '1',
+            'resume' => true,
+        ]);
+
+        $this->assertFalse($applySync['ok']);
+        $this->assertSame('auth_error', $applySync['outcome']);
+        $this->assertTrue($applySync['partial_run']);
+        $this->assertSame([], $putCalls, 'No debe emitir ningún PUT tras bloqueo de cuenta por 403 en el lote');
+        $this->assertSame(0, $applySync['stats']['updated']);
+        $this->assertSame(1, $applySync['stats']['auth_errors']);
+
+        // 2) En dry-run: puede mostrar acción planificada para MLMBLK1 ya descargado, marcando corrida parcial
+        $drySync = app(TireMeliSyncService::class)->sync([
+            'apply' => false,
+            'account' => '1',
+        ]);
+        $this->assertTrue($drySync['partial_run']);
+        $this->assertSame('partial', $drySync['outcome']);
+        $this->assertSame(1, $drySync['stats']['would_update']);
+        $this->assertSame(1, $drySync['stats']['auth_errors']);
+        $this->assertSame([], $putCalls);
+    }
+
+    /**
+     * R4.5.3.1 P1-03 (Casos 7 y 8):
+     * - Si falla la actualización de llantas.MLM (segunda escritura), DB::transaction revierte
+     *   la creación en meli_publications sin dejar registros huérfanos.
+     * - Reintento posterior idempotente vincula limpiamente sin duplicados.
+     */
+    public function test_local_linking_is_atomic_and_rolls_back_publication_on_legacy_mlm_failure(): void
+    {
+        $llanta = Llanta::query()->create([
+            'sku' => 'SKU-ATOMIC-01',
+            'MLM' => null,
+            'stock' => 14,
+            'costo' => 950.00,
+            'precio_ML' => 1700.00,
+            'price_mode' => 'manual',
+        ]);
+
+        Http::fake(function (Request $request) {
+            $url = urldecode($request->url());
+            if (str_contains($url, '/items/search')) {
+                return Http::response(['results' => ['MLMATOMIC1']], 200);
+            }
+            if (str_contains($url, '/items/MLMATOMIC1')) {
+                return Http::response([
+                    'id' => 'MLMATOMIC1',
+                    'seller_id' => 139184271,
+                    'status' => 'active',
+                    'available_quantity' => 5,
+                    'price' => 1700.00,
+                    'seller_custom_field' => 'SKU-ATOMIC-01',
+                ], 200);
+            }
+
+            return Http::response([], 404);
+        });
+
+        // Inyectar fallo controlado en la segunda escritura (Llanta::saving) una sola vez
+        $shouldFailLlantaSave = true;
+        Llanta::saving(function (Llanta $model) use (&$shouldFailLlantaSave): void {
+            if ($shouldFailLlantaSave && $model->sku === 'SKU-ATOMIC-01' && $model->MLM === 'MLMATOMIC1') {
+                $shouldFailLlantaSave = false;
+                throw new \RuntimeException('Simulated failure updating legacy llantas.MLM');
+            }
+        });
+
+        // 1) Primer intento: falla segunda escritura -> rollback completo de meli_publications
+        $rFail = app(TireMeliDiscoveryService::class)->discover([
+            'apply' => true,
+            'account' => '1',
+            'skus' => ['SKU-ATOMIC-01'],
+            'mlms' => ['MLMATOMIC1'],
+        ]);
+
+        $this->assertFalse($rFail['ok']);
+        $this->assertSame(0, $rFail['stats']['linked_new']);
+        $this->assertSame(1, $rFail['stats']['errors']);
+        $this->assertSame('local_link_transaction_failed', $rFail['issues'][0]['type'] ?? null);
+        $this->assertDatabaseMissing('meli_publications', ['mlm' => 'MLMATOMIC1']);
+        $this->assertNull($llanta->fresh()->MLM);
+
+        // 2) Reintento idempotente (dos veces seguidas): vincula limpiamente y sin duplicados
+        $rOk1 = app(TireMeliDiscoveryService::class)->discover([
+            'apply' => true,
+            'account' => '1',
+            'skus' => ['SKU-ATOMIC-01'],
+            'mlms' => ['MLMATOMIC1'],
+        ]);
+        $rOk2 = app(TireMeliDiscoveryService::class)->discover([
+            'apply' => true,
+            'account' => '1',
+            'skus' => ['SKU-ATOMIC-01'],
+            'mlms' => ['MLMATOMIC1'],
+        ]);
+
+        $this->assertTrue($rOk1['ok']);
+        $this->assertSame('success', $rOk1['outcome']);
+        $this->assertSame(1, $rOk1['stats']['linked_new']);
+        $this->assertSame(1, $rOk1['stats']['legacy_mlm_populated']);
+
+        $this->assertTrue($rOk2['ok']);
+        $this->assertSame('success', $rOk2['outcome']);
+        $this->assertSame(0, $rOk2['stats']['linked_new']);
+        $this->assertSame(1, $rOk2['stats']['linked_existing']);
+        $this->assertSame(1, MeliPublication::query()->where('mlm', 'MLMATOMIC1')->count());
+        $this->assertSame('MLMATOMIC1', $llanta->fresh()->MLM);
+        $this->assertSame(14, (int) $llanta->fresh()->stock);
+        $this->assertSame(950.00, (float) $llanta->fresh()->costo);
+        $this->assertSame('manual', $llanta->fresh()->price_mode);
+    }
 }

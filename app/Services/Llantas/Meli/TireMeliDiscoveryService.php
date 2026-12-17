@@ -12,6 +12,7 @@ use App\Services\MercadoLibre\MeliAccountApiClient;
 use App\Services\MercadoLibre\MeliApiRequestException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
@@ -522,7 +523,7 @@ class TireMeliDiscoveryService
                     $accountStates[$accId]['processed_ids'] = array_merge($accountStates[$accId]['processed_ids'], $sliceOutcome['processed_ids']);
                 }
 
-                if ($sliceOutcome['account_blocked'] || $sliceOutcome['failure_kind'] === 'transient_error') {
+                if ($sliceOutcome['account_blocked'] || in_array($sliceOutcome['failure_kind'], ['transient_error', 'identity_mismatch'], true)) {
                     $accountStates[$accId]['blocked'] = true;
                 }
 
@@ -1007,7 +1008,7 @@ class TireMeliDiscoveryService
             $issues,
         );
 
-        if ($fetch['failure_kind'] !== null && in_array($fetch['failure_kind'], ['auth_error', 'deprecated_endpoint', 'transient_error'], true)) {
+        if ($fetch['failure_kind'] !== null && in_array($fetch['failure_kind'], ['auth_error', 'deprecated_endpoint', 'identity_mismatch', 'transient_error', 'not_found', 'invalid_request'], true)) {
             $budget['critical_failure_kind'] ??= $fetch['failure_kind'];
         }
 
@@ -1267,7 +1268,143 @@ class TireMeliDiscoveryService
         /** @var MeliPublication|null $existing */
         $existing = $sameUserRows->first();
 
-        if ($existing === null) {
+        if (! $apply) {
+            if ($existing === null) {
+                $stats['linked_new']++;
+            } else {
+                $stats['linked_existing']++;
+            }
+
+            if ($entity['kind'] === TireMeliCatalogService::KIND_LLANTA) {
+                $stats['matched_llantas']++;
+            } else {
+                $stats['matched_compuestos']++;
+            }
+
+            return;
+        }
+
+        // 5) P1-03: Escritura local atómica (meli_publications + campo legacy MLM) en DB::transaction,
+        //           sin mantener ninguna transacción abierta durante llamadas HTTP y conservando eventos Eloquent.
+        $model = $entity['model'];
+        try {
+            $txResult = DB::transaction(function () use ($account, $item, $entity, $model, $mlm, $sku): array {
+                // Revalidar identidad, conflictos con otras cuentas y duplicados dentro de la transacción.
+                $lockedRows = MeliPublication::query()
+                    ->where('mlm', $mlm)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get();
+
+                $txConflict = $lockedRows->first(
+                    static fn (MeliPublication $row): bool => $row->meli_account_id !== null && (int) $row->meli_account_id !== (int) $account->id,
+                );
+                if ($txConflict !== null) {
+                    return [
+                        'status' => 'account_conflict',
+                        'message' => sprintf(
+                            'Conflicto concurrente: %s ya pertenece a meli_account_id=%d; se omite para cuenta #%d.',
+                            $mlm,
+                            (int) $txConflict->meli_account_id,
+                            (int) $account->id,
+                        ),
+                    ];
+                }
+
+                $txSameUser = $lockedRows->where('user_id', $account->user_id)->values();
+                if ($txSameUser->count() > 1) {
+                    return [
+                        'status' => 'duplicate_publication',
+                        'message' => sprintf('Conflicto concurrente: existen %d registros duplicados para %s en user_id=%d.', $txSameUser->count(), $mlm, (int) $account->user_id),
+                    ];
+                }
+
+                /** @var Llanta|ProductoCompuesto|null $freshModel */
+                $freshModel = $model->newQuery()
+                    ->whereKey($model->getKey())
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($freshModel === null || $this->catalog->canonicalSku((string) $freshModel->sku) !== $this->catalog->canonicalSku($entity['sku'])) {
+                    return [
+                        'status' => 'sku_mismatch',
+                        'message' => sprintf('El registro local para SKU %s cambió o fue eliminado antes de confirmar el vínculo.', $entity['sku']),
+                    ];
+                }
+
+                /** @var MeliPublication|null $txExisting */
+                $txExisting = $txSameUser->first();
+                $isNew = $txExisting === null;
+
+                // Separar observación remota de confirmación de stock/precio: NO tocar last_sync_at ni borrar tire_sync previo.
+                $publication = $txExisting ?? new MeliPublication();
+                $publication->forceFill([
+                    'user_id' => $account->user_id,
+                    'meli_account_id' => $account->id,
+                    'sku' => $entity['sku'],
+                    'mlm' => $mlm,
+                    'source_mlm' => $publication->source_mlm,
+                    'status' => strtolower(trim((string) ($item['status'] ?? ''))),
+                    'sub_status' => $this->catalog->normalizeSubStatus($item),
+                    'permalink' => $item['permalink'] ?? $publication->permalink,
+                    'raw' => $this->catalog->buildDiscoveryRaw($item, is_array($publication->raw) ? $publication->raw : null, 'llantas-meli-discover'),
+                    'category_id' => $item['category_id'] ?? $publication->category_id,
+                    'pictures' => $item['pictures'] ?? $publication->pictures,
+                    'is_current' => true,
+                ]);
+                $publication->save();
+
+                // Compatibilidad con campo legacy MLM sin sobrescribir si ya apunta a otro MLM ni alterar stock/costo/precio/price_mode.
+                $legacyPopulated = false;
+                if (blank($freshModel->MLM)) {
+                    $freshModel->MLM = $mlm;
+                    $freshModel->save();
+                    $legacyPopulated = true;
+                }
+
+                return [
+                    'status' => 'ok',
+                    'is_new' => $isNew,
+                    'legacy_populated' => $legacyPopulated,
+                ];
+            });
+        } catch (Throwable $e) {
+            $stats['errors']++;
+            $this->recordIssue(
+                $issues,
+                'local_link_transaction_failed',
+                $account,
+                $mlm,
+                $sku,
+                'Fallo atómico al vincular localmente (se revirtieron cambios locales): '.$this->api->sanitizeMessage($e->getMessage()),
+                $itemEndpoint,
+            );
+
+            return;
+        }
+
+        if ($txResult['status'] === 'account_conflict') {
+            $stats['account_conflicts']++;
+            $this->recordIssue($issues, 'account_conflict', $account, $mlm, $sku, (string) $txResult['message'], $itemEndpoint);
+
+            return;
+        }
+
+        if ($txResult['status'] === 'duplicate_publication') {
+            $stats['duplicate_publications']++;
+            $this->recordIssue($issues, 'duplicate_publication', $account, $mlm, $sku, (string) $txResult['message'], $itemEndpoint);
+
+            return;
+        }
+
+        if ($txResult['status'] !== 'ok') {
+            $stats['errors']++;
+            $this->recordIssue($issues, (string) $txResult['status'], $account, $mlm, $sku, (string) ($txResult['message'] ?? 'Conflicto de identidad local.'), $itemEndpoint);
+
+            return;
+        }
+
+        if ($txResult['is_new']) {
             $stats['linked_new']++;
         } else {
             $stats['linked_existing']++;
@@ -1279,34 +1416,7 @@ class TireMeliDiscoveryService
             $stats['matched_compuestos']++;
         }
 
-        if (! $apply) {
-            return;
-        }
-
-        // 5) P0-01: Upsert idempotente separando observación remota de confirmación de stock/precio.
-        // NO tocamos last_sync_at (conserva su valor previo o null si es nueva) para no ocultar cambios pendientes.
-        $publication = $existing ?? new MeliPublication();
-        $publication->forceFill([
-            'user_id' => $account->user_id,
-            'meli_account_id' => $account->id,
-            'sku' => $entity['sku'],
-            'mlm' => $mlm,
-            'source_mlm' => $publication->source_mlm,
-            'status' => strtolower(trim((string) ($item['status'] ?? ''))),
-            'sub_status' => $this->catalog->normalizeSubStatus($item),
-            'permalink' => $item['permalink'] ?? $publication->permalink,
-            'raw' => $this->catalog->buildDiscoveryRaw($item, is_array($publication->raw) ? $publication->raw : null, 'llantas-meli-discover'),
-            'category_id' => $item['category_id'] ?? $publication->category_id,
-            'pictures' => $item['pictures'] ?? $publication->pictures,
-            'is_current' => true,
-        ]);
-        $publication->save();
-
-        // 6) Compatibilidad con campo legacy MLM sin sobrescribir si ya apunta a otro MLM.
-        $model = $entity['model'];
-        if (blank($model->MLM)) {
-            $model->MLM = $mlm;
-            $model->save();
+        if ($txResult['legacy_populated']) {
             $stats['legacy_mlm_populated']++;
         }
     }
@@ -1631,13 +1741,36 @@ class TireMeliDiscoveryService
             return;
         }
 
+        if ($httpStatus === 404) {
+            $stats['not_found_errors']++;
+            $stats['errors']++;
+            $budget['critical_failure_kind'] ??= 'not_found';
+            $this->recordIssue($issues, 'http_404', $account, $mlm, $sku, $msg, $endpoint, 404);
+
+            return;
+        }
+
+        if ($httpStatus === 400) {
+            $stats['bad_request_errors']++;
+            $stats['errors']++;
+            $budget['critical_failure_kind'] ??= 'invalid_request';
+            $this->recordIssue($issues, 'http_400', $account, $mlm, $sku, $msg, $endpoint, 400);
+
+            return;
+        }
+
         $stats['errors']++;
         $this->recordIssue($issues, "http_{$httpStatus}", $account, $mlm, $sku, $msg, $endpoint, $httpStatus);
     }
 
     /**
-     * P0-02: Resuelve el estado confiable de la ejecución diferenciando éxito, parcial,
-     * sin coincidencias legítimas, auth_error, deprecated_endpoint, rate_limited, budget_exhausted y transient_error.
+     * P1-01 (R4.5.3.1): Resuelve el estado confiable de la ejecución diferenciando:
+     * - success: corrida completa sin errores críticos ni conflictos de vinculación.
+     * - no_matches: ausencia legítima de coincidencias sin errores.
+     * - partial: avance parcial con presupuesto/errores/conflictos junto a ítems inspeccionados.
+     * - rate_limited / budget_exhausted: corte operativo controlado con checkpoint preservado.
+     * - auth_error / deprecated_endpoint / identity_mismatch / not_found / invalid_request / transient_error / error:
+     *   fallo crítico (ok=false, partial_run=true, CLI exit code=1) cuando no se inspeccionó ningún ítem o falló el alcance.
      *
      * @param  array<string, mixed>  $budget
      * @param  array<string, int|float>  $stats
@@ -1650,17 +1783,36 @@ class TireMeliDiscoveryService
         $inspected = (int) ($stats['items_inspected'] ?? 0);
         $authErrors = (int) ($stats['auth_errors'] ?? 0);
         $serverErrors = (int) ($stats['server_errors'] ?? 0);
+        $notFoundErrors = (int) ($stats['not_found_errors'] ?? 0);
+        $badRequestErrors = (int) ($stats['bad_request_errors'] ?? 0);
+        $identityMismatches = (int) ($stats['identity_mismatches'] ?? 0);
+        $generalErrors = (int) ($stats['errors'] ?? 0);
 
-        // Nunca devolver éxito completo cuando una consulta crítica falla y no se inspeccionó ninguna publicación.
-        if ($inspected === 0 && ($authErrors > 0 || $serverErrors > 0 || $criticalFailure !== null)) {
-            $kind = $criticalFailure ?? ($authErrors > 0 ? 'auth_error' : 'transient_error');
-            $effectiveReason = $stoppedReason ?? $kind;
+        $hasAnyError = $authErrors > 0
+            || $serverErrors > 0
+            || $notFoundErrors > 0
+            || $badRequestErrors > 0
+            || $identityMismatches > 0
+            || $generalErrors > 0
+            || $criticalFailure !== null;
+
+        // Nunca devolver success ni no_matches legítimo cuando falló una consulta (400/404/401/403/5xx/mismatch/tx) sin inspeccionar ítems.
+        if ($inspected === 0 && $hasAnyError) {
+            $kind = match (true) {
+                $authErrors > 0 || $criticalFailure === 'auth_error' => 'auth_error',
+                $criticalFailure === 'deprecated_endpoint' => 'deprecated_endpoint',
+                $identityMismatches > 0 || $criticalFailure === 'identity_mismatch' => 'identity_mismatch',
+                $notFoundErrors > 0 || $criticalFailure === 'not_found' => 'not_found',
+                $badRequestErrors > 0 || $criticalFailure === 'invalid_request' => 'invalid_request',
+                $serverErrors > 0 || $criticalFailure === 'transient_error' => 'transient_error',
+                default => 'error',
+            };
 
             return [
                 'ok' => false,
                 'outcome' => $kind,
                 'partial_run' => true,
-                'stopped_reason' => $effectiveReason,
+                'stopped_reason' => $stoppedReason ?? $kind,
                 'message' => sprintf('Descubrimiento interrumpido sin publicaciones inspeccionadas (%s).', $kind),
             ];
         }
@@ -1685,13 +1837,26 @@ class TireMeliDiscoveryService
             ];
         }
 
-        if ($stoppedReason !== null || $authErrors > 0 || $serverErrors > 0) {
+        // Si hubo errores locales/remotos (p.ej. transacción fallida, 404/400 parcial, mismatch) nunca reportar success limpio.
+        if ($stoppedReason !== null || $hasAnyError) {
+            $reason = $stoppedReason ?? match (true) {
+                $authErrors > 0 => 'auth_error',
+                $identityMismatches > 0 => 'identity_mismatch',
+                $notFoundErrors > 0 => 'not_found',
+                $badRequestErrors > 0 => 'invalid_request',
+                $serverErrors > 0 => 'transient_error',
+                default => 'errors_detected',
+            };
+
+            $linkedTotal = (int) ($stats['linked_new'] ?? 0) + (int) ($stats['linked_existing'] ?? 0);
+            $failedAllWrites = $linkedTotal === 0 && ($identityMismatches > 0 || $generalErrors > 0 || $authErrors > 0 || $serverErrors > 0);
+
             return [
-                'ok' => true,
-                'outcome' => 'partial',
+                'ok' => ! $failedAllWrites,
+                'outcome' => $failedAllWrites ? ($identityMismatches > 0 ? 'identity_mismatch' : 'error') : 'partial',
                 'partial_run' => true,
-                'stopped_reason' => $stoppedReason ?? ($authErrors > 0 ? 'auth_error' : 'transient_error'),
-                'message' => null,
+                'stopped_reason' => $reason,
+                'message' => $failedAllWrites ? sprintf('Descubrimiento con fallos (%s).', $reason) : null,
             ];
         }
 
@@ -1768,6 +1933,9 @@ class TireMeliDiscoveryService
             'duplicate_publications' => 0,
             'scroll_expired_recoveries' => 0,
             'deprecated_endpoint_fallbacks' => 0,
+            'identity_mismatches' => 0,
+            'not_found_errors' => 0,
+            'bad_request_errors' => 0,
             'rate_limited' => 0,
             'auth_errors' => 0,
             'server_errors' => 0,

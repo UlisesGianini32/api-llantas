@@ -328,6 +328,18 @@ class TireMeliSyncService
                             $definitiveErrorSet = array_flip($fetch['definitive_error_ids']);
                             $unprocessedSet = array_flip($fetch['unprocessed_ids']);
 
+                            // P1-02: En --apply, si la cuenta quedó bloqueada por autorización o error crítico durante la lectura del lote,
+                            // NO emitir ningún PUT para esta cuenta (ni siquiera sobre ítems ya descargados) y conservar checkpoints.
+                            $criticalBatchBlock = $accountStates[$accId]['blocked']
+                                || $fetch['account_blocked']
+                                || in_array($fetch['failure_kind'], ['auth_error', 'deprecated_endpoint', 'identity_mismatch'], true);
+
+                            if ($apply && $criticalBatchBlock) {
+                                $accountStates[$accId]['blocked'] = true;
+                                $stoppedMidChunk = true;
+                                break;
+                            }
+
                             if ($remoteByMlm === [] && $definitiveErrorSet === [] && ($accountStates[$accId]['blocked'] || $budget['stopped_reason'] !== null || $fetch['failure_kind'] !== null)) {
                                 // Error global/auth/429/budget/transitorio en GET sin ningún ítem resuelto: NO avanzar cursor.
                                 $stoppedMidChunk = true;
@@ -342,13 +354,18 @@ class TireMeliSyncService
                                 $mlm = strtoupper(trim((string) $pub->mlm));
 
                                 if (isset($unprocessedSet[$mlm])) {
-                                    // Ítem no consultado por 429/auth/5xx/presupuesto: detener aquí sin avanzar cursor.
+                                    // Ítem no consultado por 429/auth/5xx/presupuesto/mismatch: detener aquí sin avanzar cursor.
                                     $stoppedMidChunk = true;
                                     break 2;
                                 }
 
-                                if ($this->budgetExhausted($budget) || $accountStates[$accId]['blocked']) {
-                                    // Si el ítem ya fue leído en memoria (GET exitoso), evaluar si solo falta dry-run o si el budget ya se agotó antes de PUT.
+                                if ($apply && ($this->budgetExhausted($budget) || $accountStates[$accId]['blocked'])) {
+                                    $stoppedMidChunk = true;
+                                    break 2;
+                                }
+
+                                if (! $apply && ($this->budgetExhausted($budget) || $accountStates[$accId]['blocked'])) {
+                                    // En dry-run permitimos previsualizar ítems ya descargados, pero jamás avanzar sobre no descargados.
                                     if (! isset($remoteByMlm[$mlm]) && ! isset($definitiveErrorSet[$mlm])) {
                                         $stoppedMidChunk = true;
                                         break 2;
@@ -517,6 +534,26 @@ class TireMeliSyncService
         $sku = $entity['sku'];
         /** @var Llanta|ProductoCompuesto $model */
         $model = $entity['model'];
+
+        // 0) P0-01 (defensa adicional): exigir igualdad exacta entre MLM local y body.id remoto antes de evaluar o escribir.
+        $remoteId = strtoupper(trim((string) ($remoteItem['id'] ?? '')));
+        if ($remoteId === '' || $remoteId !== $mlm) {
+            $stats['identity_mismatches']++;
+            $stats['errors']++;
+            $accountState['blocked'] = true;
+            $budget['critical_failure_kind'] ??= 'identity_mismatch';
+            $this->recordIssue(
+                $issues,
+                'remote_item_id_mismatch',
+                $account,
+                $mlm,
+                $sku,
+                sprintf('Identidad remota inconsistente en sync: esperado=%s recibido=%s; se aborta evaluación sin PUT.', $mlm, $remoteId !== '' ? $remoteId : 'null'),
+                '/items/'.rawurlencode($mlm),
+            );
+
+            return false;
+        }
 
         // 1) Validar duplicados activos en meli_publications para el mismo MLM (P1-05).
         $activeDuplicates = MeliPublication::query()
@@ -687,6 +724,11 @@ class TireMeliSyncService
             $this->recordAction($actions, $actionRecord);
 
             return true;
+        }
+
+        // P1-02 (defensa adicional): jamás emitir PUT si la cuenta fue bloqueada o el presupuesto se agotó.
+        if (($accountState['blocked'] ?? false) === true || $this->budgetExhausted($budget)) {
+            return false;
         }
 
         // 7) Lock por publicación con TTL suficiente para la duración del PUT (P1-03 / P1-05).
@@ -895,11 +937,11 @@ class TireMeliSyncService
             $issues,
         );
 
-        if ($result['account_blocked'] || $result['failure_kind'] === 'transient_error') {
+        if ($result['account_blocked'] || in_array($result['failure_kind'], ['transient_error', 'identity_mismatch'], true)) {
             $accountState['blocked'] = true;
         }
 
-        if ($result['failure_kind'] !== null && in_array($result['failure_kind'], ['auth_error', 'deprecated_endpoint', 'transient_error'], true)) {
+        if ($result['failure_kind'] !== null && in_array($result['failure_kind'], ['auth_error', 'deprecated_endpoint', 'identity_mismatch', 'transient_error', 'not_found', 'invalid_request'], true)) {
             $budget['critical_failure_kind'] ??= $result['failure_kind'];
         }
 
@@ -1223,13 +1265,24 @@ class TireMeliSyncService
             return;
         }
 
+        if ($httpStatus === 404) {
+            $stats['not_found_errors']++;
+        } elseif ($httpStatus === 400) {
+            $stats['bad_request_errors']++;
+        }
         $stats['failed']++;
         $this->recordIssue($issues, "http_{$httpStatus}", $account, $mlm, $sku, $msg, $endpoint, $httpStatus);
     }
 
     /**
-     * P0-02: Resuelve el estado confiable de sincronización diferenciando éxito, parcial,
-     * sin coincidencias legítimas, auth_error, deprecated_endpoint, rate_limited, budget_exhausted y transient_error.
+     * P1-01 (R4.5.3.1): Resuelve el estado confiable de sincronización diferenciando:
+     * - success: corrida completa sin errores de lectura, conflictos de identidad ni fallos/no-verificados de PUT.
+     * - no_matches: ausencia legítima de publicaciones elegibles sin errores.
+     * - write_failed: uno o más PUT fallaron o no pudieron verificarse (nunca se reporta como success).
+     * - partial: corrida con avance parcial junto a errores/cortes.
+     * - rate_limited / budget_exhausted: corte operativo controlado con checkpoint preservado.
+     * - auth_error / deprecated_endpoint / identity_mismatch / not_found / invalid_request / transient_error / error:
+     *   fallo crítico (ok=false, partial_run=true, CLI exit code=1).
      *
      * @param  array<string, mixed>  $budget
      * @param  array<string, int|float>  $stats
@@ -1240,18 +1293,42 @@ class TireMeliSyncService
         $stoppedReason = is_string($budget['stopped_reason'] ?? null) ? $budget['stopped_reason'] : null;
         $criticalFailure = is_string($budget['critical_failure_kind'] ?? null) ? $budget['critical_failure_kind'] : null;
         $evaluated = (int) ($stats['evaluated'] ?? 0);
+        $updated = (int) ($stats['updated'] ?? 0);
         $authErrors = (int) ($stats['auth_errors'] ?? 0);
         $serverErrors = (int) ($stats['server_errors'] ?? 0);
+        $notFoundErrors = (int) ($stats['not_found_errors'] ?? 0);
+        $badRequestErrors = (int) ($stats['bad_request_errors'] ?? 0);
+        $identityMismatches = (int) ($stats['identity_mismatches'] ?? 0);
+        $failedPuts = (int) ($stats['failed'] ?? 0);
+        $unverifiedPuts = (int) ($stats['unverified_puts'] ?? 0);
+        $generalErrors = (int) ($stats['errors'] ?? 0);
 
-        if ($evaluated === 0 && ($authErrors > 0 || $serverErrors > 0 || $criticalFailure !== null)) {
-            $kind = $criticalFailure ?? ($authErrors > 0 ? 'auth_error' : 'transient_error');
-            $effectiveReason = $stoppedReason ?? $kind;
+        $hasReadOrCriticalError = $authErrors > 0
+            || $serverErrors > 0
+            || $notFoundErrors > 0
+            || $badRequestErrors > 0
+            || $identityMismatches > 0
+            || $generalErrors > 0
+            || $criticalFailure !== null;
+
+        $hasWriteFailure = $failedPuts > 0 || $unverifiedPuts > 0;
+
+        if ($evaluated === 0 && $hasReadOrCriticalError) {
+            $kind = match (true) {
+                $authErrors > 0 || $criticalFailure === 'auth_error' => 'auth_error',
+                $criticalFailure === 'deprecated_endpoint' => 'deprecated_endpoint',
+                $identityMismatches > 0 || $criticalFailure === 'identity_mismatch' => 'identity_mismatch',
+                $notFoundErrors > 0 || $criticalFailure === 'not_found' => 'not_found',
+                $badRequestErrors > 0 || $criticalFailure === 'invalid_request' => 'invalid_request',
+                $serverErrors > 0 || $criticalFailure === 'transient_error' => 'transient_error',
+                default => 'error',
+            };
 
             return [
                 'ok' => false,
                 'outcome' => $kind,
                 'partial_run' => true,
-                'stopped_reason' => $effectiveReason,
+                'stopped_reason' => $stoppedReason ?? $kind,
                 'message' => sprintf('Sincronización interrumpida sin publicaciones evaluadas (%s).', $kind),
             ];
         }
@@ -1276,13 +1353,41 @@ class TireMeliSyncService
             ];
         }
 
-        if ($stoppedReason !== null || $authErrors > 0 || $serverErrors > 0) {
+        if ($hasWriteFailure) {
+            $allWritesFailed = $updated === 0;
+
             return [
-                'ok' => true,
-                'outcome' => 'partial',
+                'ok' => ! $allWritesFailed,
+                'outcome' => 'write_failed',
                 'partial_run' => true,
-                'stopped_reason' => $stoppedReason ?? ($authErrors > 0 ? 'auth_error' : 'transient_error'),
-                'message' => null,
+                'stopped_reason' => $stoppedReason ?? ($unverifiedPuts > 0 ? 'put_unverified' : 'put_failed'),
+                'message' => sprintf(
+                    'Sincronización con fallos de escritura (failed=%d, unverified_puts=%d).',
+                    $failedPuts,
+                    $unverifiedPuts,
+                ),
+            ];
+        }
+
+        if ($stoppedReason !== null || $hasReadOrCriticalError) {
+            $reason = $stoppedReason ?? match (true) {
+                $authErrors > 0 => 'auth_error',
+                $identityMismatches > 0 => 'identity_mismatch',
+                $notFoundErrors > 0 => 'not_found',
+                $badRequestErrors > 0 => 'invalid_request',
+                $serverErrors > 0 => 'transient_error',
+                default => 'errors_detected',
+            };
+
+            $hardFailure = $updated === 0 && ($stats['skipped_noop'] ?? 0) === 0 && ($stats['would_update'] ?? 0) === 0
+                && ($authErrors > 0 || $identityMismatches > 0 || $notFoundErrors > 0 || $badRequestErrors > 0 || $serverErrors > 0);
+
+            return [
+                'ok' => ! $hardFailure,
+                'outcome' => $hardFailure ? $reason : 'partial',
+                'partial_run' => true,
+                'stopped_reason' => $reason,
+                'message' => $hardFailure ? sprintf('Sincronización con error crítico (%s).', $reason) : null,
             ];
         }
 
@@ -1373,6 +1478,9 @@ class TireMeliSyncService
             'multi_warehouse_protected' => 0,
             'inventory_owned_stock_protected' => 0,
             'deprecated_endpoint_fallbacks' => 0,
+            'identity_mismatches' => 0,
+            'not_found_errors' => 0,
+            'bad_request_errors' => 0,
             'rate_limited' => 0,
             'auth_errors' => 0,
             'server_errors' => 0,
