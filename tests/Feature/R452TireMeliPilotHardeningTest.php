@@ -225,6 +225,30 @@ class R452TireMeliPilotHardeningTest extends TestCase
                 ], 200);
             }
 
+            if ($request->method() === 'GET' && preg_match('#/items/(MLM[A-Z0-9]+)$#', (string) parse_url($url, PHP_URL_PATH), $m)) {
+                $id = $m[1];
+                if ($id === $secondaryMlm) {
+                    return Http::response([
+                        'id' => $secondaryMlm,
+                        'seller_id' => 3546871162,
+                        'status' => 'active',
+                        'available_quantity' => 6,
+                        'price' => 2100.00,
+                        'seller_custom_field' => 'SEC-NEW-001',
+                    ], 200);
+                }
+                $num = (int) substr($id, -4);
+
+                return Http::response([
+                    'id' => $id,
+                    'seller_id' => 139184271,
+                    'status' => 'active',
+                    'available_quantity' => 10,
+                    'price' => 1500.00,
+                    'seller_custom_field' => sprintf('PRI-TIRE-%03d', $num),
+                ], 200);
+            }
+
             if (str_contains($url, '/items?ids=')) {
                 parse_str((string) parse_url($url, PHP_URL_QUERY), $q);
                 $ids = explode(',', (string) ($q['ids'] ?? ''));

@@ -214,22 +214,21 @@ class R451TireMeliReviewFixesTest extends TestCase
             if ($request->method() === 'GET' && str_contains($url, '/users/3546871162/items/search')) {
                 return Http::response(['results' => [], 'paging' => ['total' => 0]], 200);
             }
-            if ($request->method() === 'GET' && str_contains($url, '/items?ids=MLM6755620016')) {
-                return Http::response([[
-                    'code' => 200,
-                    'body' => [
-                        'id' => 'MLM6755620016',
-                        'seller_id' => 139184271,
-                        'status' => 'active',
-                        'sub_status' => [],
-                        'available_quantity' => $remoteQty,
-                        'price' => 1768.21,
-                        'seller_custom_field' => null,
-                        'attributes' => [['id' => 'SELLER_SKU', 'value_name' => '2255017MLSAFYM06']],
-                        'shipping' => ['logistic_type' => 'cross_docking'],
-                        'variations' => [],
-                    ],
-                ]], 200);
+            if ($request->method() === 'GET' && (str_contains($url, '/items/MLM6755620016') || str_contains($url, '/items?ids=MLM6755620016'))) {
+                $body = [
+                    'id' => 'MLM6755620016',
+                    'seller_id' => 139184271,
+                    'status' => 'active',
+                    'sub_status' => [],
+                    'available_quantity' => $remoteQty,
+                    'price' => 1768.21,
+                    'seller_custom_field' => null,
+                    'attributes' => [['id' => 'SELLER_SKU', 'value_name' => '2255017MLSAFYM06']],
+                    'shipping' => ['logistic_type' => 'cross_docking'],
+                    'variations' => [],
+                ];
+
+                return Http::response(str_contains($url, '/items?ids=') ? [['code' => 200, 'body' => $body]] : $body, 200);
             }
             if ($request->method() === 'PUT' && str_contains($url, '/items/MLM6755620016')) {
                 $putPayloads[] = $request->data();
@@ -340,6 +339,11 @@ class R451TireMeliReviewFixesTest extends TestCase
 
         Http::fake(function (Request $request) use (&$remoteByMlm, &$failA2Once, &$updatedMlms) {
             $url = urldecode($request->url());
+            if ($request->method() === 'GET' && preg_match('#/items/(MLM[A-Z0-9]+)$#', (string) parse_url($url, PHP_URL_PATH), $m)) {
+                $id = $m[1];
+
+                return isset($remoteByMlm[$id]) ? Http::response($remoteByMlm[$id], 200) : Http::response(['message' => 'Not Found'], 404);
+            }
             if ($request->method() === 'GET' && str_contains($url, '/items?ids=')) {
                 parse_str((string) parse_url($url, PHP_URL_QUERY), $q);
                 $ids = explode(',', (string) ($q['ids'] ?? ''));
@@ -452,13 +456,18 @@ class R451TireMeliReviewFixesTest extends TestCase
                 }
             }
 
-            if (str_contains($url, '/items?ids=')) {
+            if ($request->method() === 'GET' && (preg_match('#/items/(MLMS[0-9]+)$#', (string) parse_url($url, PHP_URL_PATH), $m) || str_contains($url, '/items?ids='))) {
                 $map = [
                     'MLMS1' => ['id' => 'MLMS1', 'seller_id' => 139184271, 'status' => 'active', 'seller_custom_field' => 'S-1'],
                     'MLMS2' => ['id' => 'MLMS2', 'seller_id' => 139184271, 'status' => 'active', 'seller_custom_field' => 'S-2'],
                     'MLMS3' => ['id' => 'MLMS3', 'seller_id' => 139184271, 'status' => 'active', 'seller_custom_field' => 'S-3'],
                     'MLMS4' => ['id' => 'MLMS4', 'seller_id' => 139184271, 'status' => 'active', 'seller_custom_field' => 'S-4'],
                 ];
+                if (! str_contains($url, '/items?ids=')) {
+                    $id = $m[1];
+
+                    return isset($map[$id]) ? Http::response($map[$id], 200) : Http::response(['message' => 'Not Found'], 404);
+                }
                 parse_str((string) parse_url($url, PHP_URL_QUERY), $q);
                 $out = [];
                 foreach (explode(',', (string) ($q['ids'] ?? '')) as $id) {
@@ -614,18 +623,17 @@ class R451TireMeliReviewFixesTest extends TestCase
             if (str_contains($url, '/items/search')) {
                 return Http::response(['results' => [], 'paging' => ['total' => 0]], 200);
             }
-            if (str_contains($url, '/items?ids=MLM9990001')) {
-                return Http::response([[
-                    'code' => 200,
-                    'body' => [
-                        'id' => 'MLM9990001',
-                        'seller_id' => 3546871162,
-                        'status' => 'active',
-                        'available_quantity' => 1,
-                        'price' => 2200.00,
-                        'attributes' => [['id' => 'SELLER_SKU', 'value_name' => 'NEW-TIRE-5MIN']],
-                    ],
-                ]], 200);
+            if ($request->method() === 'GET' && (str_contains($url, '/items/MLM9990001') || str_contains($url, '/items?ids=MLM9990001'))) {
+                $body = [
+                    'id' => 'MLM9990001',
+                    'seller_id' => 3546871162,
+                    'status' => 'active',
+                    'available_quantity' => 1,
+                    'price' => 2200.00,
+                    'attributes' => [['id' => 'SELLER_SKU', 'value_name' => 'NEW-TIRE-5MIN']],
+                ];
+
+                return Http::response(str_contains($url, '/items?ids=') ? [['code' => 200, 'body' => $body]] : $body, 200);
             }
 
             return Http::response([], 200);
