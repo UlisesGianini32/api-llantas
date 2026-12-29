@@ -26,6 +26,30 @@ class ProfitabilityPerformanceP0Test extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_syscom_modelo_lookup_is_indexed_without_restricting_duplicate_models(): void
+    {
+        $migration = require database_path('migrations/2026_12_29_000001_add_profitability_modelo_index_to_syscom_products_table.php');
+        $before = Schema::getIndexes('syscom_products');
+
+        // RefreshDatabase ya aplicó la migración. Volver a ejecutarla no crea otro índice.
+        $migration->up();
+        $this->assertSame($before, Schema::getIndexes('syscom_products'));
+
+        $this->assertTrue(collect($before)->contains(
+            static fn (array $index): bool => ($index['columns'][0] ?? null) === 'modelo' && ! $index['unique']
+        ));
+
+        // Distintos IDs del proveedor pueden compartir modelo; el índice no es UNIQUE.
+        foreach ([993199001, 993199002] as $syscomId) {
+            SyscomProduct::query()->create([
+                'syscom_producto_id' => $syscomId,
+                'modelo' => 'SYS-P0-LOOKUP',
+            ]);
+        }
+
+        $this->assertSame(2, SyscomProduct::query()->where('modelo', 'SYS-P0-LOOKUP')->count());
+    }
+
     private function createUser(string $role, string $email): User
     {
         $user = User::query()->create([
