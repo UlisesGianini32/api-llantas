@@ -308,6 +308,10 @@ export default function PedidosProcesar({
     selectedMeliAccountId = null,
     selectedMeliAccountLabel = '',
     openIssuesCount = 0,
+    orderSearchEnabled = false,
+    orderSearchActive = false,
+    orderSearch = '',
+    orderSearchError = null,
 }) {
     const android = esAndroid()
     const rawBtPreparingRef = useRef(false)
@@ -794,6 +798,12 @@ export default function PedidosProcesar({
         )
     }
 
+    const onSubmitPedido = (e) => {
+        e.preventDefault()
+        const value = String(new FormData(e.currentTarget).get('pedido') || '').trim()
+        queryNav({ pedido: value || undefined })
+    }
+
     const onSubmitFecha = (e) => {
         e.preventDefault()
         const form = new FormData(e.currentTarget)
@@ -805,11 +815,11 @@ export default function PedidosProcesar({
         if (nuevo === orden) {
             return
         }
-        queryNav({ orden: nuevo })
+        queryNav({ orden: nuevo, pedido: orderSearchActive ? orderSearch : undefined })
     }
 
     const setAlcance = (nuevo) => {
-        if (nuevo === alcance) {
+        if (nuevo === alcance && !orderSearchActive) {
             return
         }
         queryNav({ alcance: nuevo })
@@ -847,7 +857,7 @@ export default function PedidosProcesar({
                                 <h1 className="text-2xl font-bold text-white sm:text-3xl">{tituloPagina}</h1>
                                 <p className="mt-2 text-sm text-slate-300">
                                     {subtitulo}
-                                    {alcance === 'colecta' ? (
+                                    {alcance === 'colecta' && !orderSearchActive ? (
                                         <> {formatFechaCorta(fechaSeleccionada)}</>
                                     ) : null}
                                 </p>
@@ -926,7 +936,7 @@ export default function PedidosProcesar({
                                     <button
                                         type="button"
                                         onClick={onRefrescarMeli}
-                                        disabled={refrescandoMeli}
+                                        disabled={refrescandoMeli || orderSearchActive}
                                         className="rounded-lg border border-sky-500/60 bg-sky-700/20 px-4 py-2 text-sm font-semibold text-sky-100 transition hover:bg-sky-700/35 disabled:opacity-50"
                                         title="Consulta el estado actual de los envíos en tiempo real con la API de Mercado Libre"
                                     >
@@ -1024,6 +1034,40 @@ export default function PedidosProcesar({
                             </div>
                         </div>
 
+                        {orderSearchEnabled ? (
+                            <form onSubmit={onSubmitPedido} className="mt-6 rounded-lg border border-sky-700/60 bg-slate-900/50 p-4">
+                                <label htmlFor="pedido-buscar" className="mb-2 block text-sm font-semibold text-white">
+                                    Buscar pedido por número de etiqueta
+                                </label>
+                                <div className="flex flex-col gap-2 sm:flex-row">
+                                    <input
+                                        key={orderSearch}
+                                        id="pedido-buscar"
+                                        name="pedido"
+                                        type="text"
+                                        defaultValue={orderSearch}
+                                        maxLength={64}
+                                        autoComplete="off"
+                                        placeholder="Número de venta, paquete o envío"
+                                        className="min-w-0 flex-1 rounded-lg border border-slate-500 bg-slate-800 px-4 py-3 text-white placeholder-slate-400 outline-none focus:border-sky-400"
+                                    />
+                                    <button type="submit" className="rounded-lg bg-sky-600 px-6 py-3 text-sm font-bold text-white hover:bg-sky-500">
+                                        Buscar pedido
+                                    </button>
+                                    {orderSearchActive ? (
+                                        <button type="button" onClick={() => queryNav({ pedido: undefined })} className="rounded-lg border border-slate-500 px-4 py-3 text-sm text-slate-200 hover:bg-slate-700">
+                                            Limpiar búsqueda
+                                        </button>
+                                    ) : null}
+                                </div>
+                                <p className="mt-2 text-xs text-slate-400">Pega o escanea el número completo y pulsa Enter. Busca también en pedidos ya procesados.</p>
+                                {orderSearchError ? <p role="alert" className="mt-2 text-sm text-rose-300">{orderSearchError}</p> : null}
+                                {orderSearchActive && !orderSearchError ? (
+                                    <p role="status" className="mt-2 text-sm text-sky-200">Resultados para {orderSearch}: {totalPedidos} pedido(s).</p>
+                                ) : null}
+                            </form>
+                        ) : null}
+
                         <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2">
                             <div className="border border-slate-700 bg-slate-800/70 p-4">
                                 <div className="text-sm text-slate-300">Pedidos</div>
@@ -1039,14 +1083,18 @@ export default function PedidosProcesar({
                             {pedidos.length === 0 ? (
                                 <div className="border border-slate-700 bg-slate-800/60 px-6 py-16 text-center">
                                     <p className="text-3xl font-semibold text-white">
-                                        {alcance === 'ml_listado'
+                                        {orderSearchActive
+                                            ? (orderSearchError ? 'Número de pedido inválido' : 'No se encontró el pedido en AMS')
+                                            : alcance === 'ml_listado'
                                             ? 'No hay pedidos con etiqueta lista en la base'
                                             : alcance === 'procesados'
                                               ? 'No hay pedidos procesados para esta fecha'
                                               : 'No hay pedidos para esta fecha'}
                                     </p>
                                     <p className="mt-3 text-lg text-slate-300">
-                                        {alcance === 'ml_listado'
+                                        {orderSearchActive
+                                            ? 'Verifica el número de la etiqueta. La consulta incluye pedidos locales de la cuenta principal, excepto Full.'
+                                            : alcance === 'ml_listado'
                                             ? 'Sincronizá órdenes desde ML o revisá que no sean Full (esos no entran en AMS).'
                                             : alcance === 'procesados'
                                               ? 'Cambia la fecha o vuelve a entrar para actualizar el estado de los envíos.'
@@ -1062,6 +1110,14 @@ export default function PedidosProcesar({
                                         <div className="flex flex-col gap-2 border-b border-slate-500 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
                                             <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-white">
                                                 <span>Pedido #{pedido.display_id}</span>
+                                                {orderSearchActive ? (
+                                                    <div className="flex w-full flex-wrap gap-x-4 gap-y-1 text-xs font-normal text-slate-300">
+                                                        <span>Venta(s): {(pedido.orders || []).map((order) => order.order_id).join(', ') || pedido.order_id}</span>
+                                                        {pedido.pack_id ? <span>Paquete: {pedido.pack_id}</span> : null}
+                                                        {pedido.shipping_id ? <span>Envío: {pedido.shipping_id}</span> : null}
+                                                        <span>Estado venta: {pedido.order_status || 'Sin estado'}</span>
+                                                    </div>
+                                                ) : null}
                                                 <span
                                                     className={`rounded-md border px-2 py-0.5 text-xs font-semibold ${tipoBadgeClass(pedido.ams_tipo)}`}
                                                     title="Tipo de logística según datos de la orden y del envío"
@@ -1089,7 +1145,7 @@ export default function PedidosProcesar({
                                                 ) : null}
                                             </div>
                                             <div className="flex items-center gap-2">
-                                                {etiquetaUrl(pedido, labelBaseUrl) ? (
+                                                {(!orderSearchActive || (pedido.order_status === 'paid' && !(pedido.orders || []).some((order) => order.cancelled))) && etiquetaUrl(pedido, labelBaseUrl) ? (
                                                     <>
                                                         <a
                                                             href={etiquetaUrl(pedido, labelBaseUrl)}
@@ -1178,7 +1234,7 @@ export default function PedidosProcesar({
                                                         target="_blank"
                                                         rel="noreferrer"
                                                         className="rounded-md border border-amber-500/60 bg-amber-700/20 px-3 py-1.5 text-xs font-semibold text-amber-100 transition hover:bg-amber-700/35"
-                                                        title="Sin shipping_id; abre ventas de ML como respaldo"
+                                                        title={orderSearchActive ? "Abrir detalle en Mercado Libre" : "Sin shipping_id; abre ventas de ML como respaldo"}
                                                     >
                                                         Abrir en Mercado Libre
                                                     </a>

@@ -11,6 +11,7 @@ use App\Services\MercadoLibre\MeliAccountAccessService;
 use App\Services\MercadoLibre\MeliBusinessDayWindow;
 use App\Services\MercadoLibre\Orders\MeliAgreedDeliveryMessagingService;
 use App\Support\AmsMarcaPedidos;
+use App\Support\AmsOrderLookup;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -145,6 +146,37 @@ class AmsPedidosController extends Controller
         $fechaSeleccionada = $this->resolveFecha($request, false);
         $alcance = $this->resolveAlcanceProcesar($request);
 
+        // La búsqueda exacta es independiente de la fecha y del estado del lote.
+        // Nunca dispara el refresco masivo de envíos ni cambia los datos.
+        $searchInput = $request->query('pedido', '');
+        $orderSearch = is_string($searchInput) ? trim($searchInput) : '';
+        $searchActive = ! is_string($searchInput) || $orderSearch !== '';
+
+        if ($searchActive) {
+            $number = AmsOrderLookup::normalize($orderSearch);
+            $rows = $number === null
+                ? collect()
+                : $this->basePedidosQuery(false)
+                    ->whereIn('o.id', AmsOrderLookup::matchingIds($number, 1))
+                    ->get();
+
+            return $this->renderPedidosProcesarInertia(
+                $rows,
+                $fechaSeleccionada,
+                'AMS - Pedidos por procesar',
+                'Búsqueda en pedidos de la cuenta principal, sin filtro de fecha ni estado (no incluye Full).',
+                route('ams.pedidos.procesar'),
+                $this->resolveOrdenProcesar($request),
+                $alcance,
+                [
+                    'orderSearchEnabled' => true,
+                    'orderSearchActive' => true,
+                    'orderSearch' => substr($orderSearch, 0, 64),
+                    'orderSearchError' => $number === null ? 'Escribe el número completo de venta, paquete o envío.' : null,
+                ]
+            );
+        }
+
         $this->maybeRefreshProcesarShipments(
             $request,
             $fechaSeleccionada,
@@ -187,7 +219,8 @@ class AmsPedidosController extends Controller
             $subtitulo,
             route('ams.pedidos.procesar'),
             $this->resolveOrdenProcesar($request),
-            $alcance
+            $alcance,
+            ['orderSearchEnabled' => true]
         );
     }
 
@@ -851,7 +884,8 @@ class AmsPedidosController extends Controller
         string $subtitulo,
         string $formAction,
         string $orden = 'fecha',
-        string $alcance = 'colecta'
+        string $alcance = 'colecta',
+        array $extraProps = []
     ): Response {
         // En "procesar" conviene unir por pack_id para que un mismo pedido con varios ítems
         // se vea junto en una sola tarjeta (especialmente en tablet al empacar/imprimir).
@@ -872,6 +906,7 @@ class AmsPedidosController extends Controller
             'orden' => $orden,
             'alcance' => $alcance,
             'openIssuesCount' => \App\Models\AmsProductIssue::where('status', \App\Models\AmsProductIssue::STATUS_PENDING)->count(),
+            ...$extraProps,
         ]);
     }
 
